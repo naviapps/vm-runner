@@ -83,15 +83,23 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(query["per_page"], ["100"])
             if parts[-1] == "runs":
                 self.assertEqual(query["branch"], [self.identity.get("default_branch", "main")])
-                response = runs.get((repository, query["status"][0], page), [])
+                inventory, selection = runs, (repository, query["status"][0])
                 key = "workflow_runs"
             else:
                 self.assertEqual(parts[6:9:2], ["attempts", "jobs"])
-                response = jobs.get((repository, int(parts[5]), int(parts[7]), page), [])
+                inventory, selection = jobs, (repository, int(parts[5]), int(parts[7]))
                 key = "jobs"
+            response = inventory.get((*selection, page), [])
             if isinstance(response, BaseException):
                 raise response
-            return response if isinstance(response, dict) else {key: response}
+            if isinstance(response, dict):
+                return response
+            total = sum(
+                len(rows)
+                for k, rows in inventory.items()
+                if k[:-1] == selection and isinstance(rows, list)
+            )
+            return {key: response, "total_count": total}
 
         github = GitHub()
         github.request = Mock(side_effect=reply)
@@ -116,7 +124,7 @@ class DiscoveryTests(unittest.TestCase):
             try:
                 if "status=queued&" in endpoint:
                     barrier.wait(timeout=3)
-                return {"workflow_runs": []}
+                return {"workflow_runs": [], "total_count": 0}
             finally:
                 with lock:
                     active -= 1
@@ -153,7 +161,10 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_later_page_failure_never_exposes_an_earlier_candidate(self):
         jobs = {
-            ("test/repo", 123, 2, 1): [self.job | {"id": i} for i in range(1, 101)],
+            ("test/repo", 123, 2, 1): {
+                "jobs": [self.job | {"id": i} for i in range(1, 101)],
+                "total_count": 101,
+            },
             ("test/repo", 123, 2, 2): RuntimeError("page unavailable"),
         }
         github = self.github(jobs=jobs)
@@ -169,6 +180,18 @@ class DiscoveryTests(unittest.TestCase):
             next(github.queued(self.config))
         endpoints = [call.args[0] for call in github.request.call_args_list]
         self.assertEqual(sum("/attempts/2/jobs?" in endpoint for endpoint in endpoints), 2)
+
+    def test_jobs_without_a_reported_total_cannot_authorize_a_run(self):
+        jobs = {("test/repo", 123, 2, 1): {"jobs": [self.job]}}
+        with self.assertRaisesRegex(GitHubPaginationChanged, "invalid total_count"):
+            next(self.github(jobs=jobs).queued(self.config))
+
+    def test_reported_complete_full_page_does_not_request_an_empty_page(self):
+        jobs = [self.job | {"id": i} for i in range(1, 101)]
+        github = GitHub()
+        github.request = Mock(return_value={"jobs": jobs, "total_count": len(jobs)})
+        self.assertEqual(list(github.pages("jobs", "jobs", queue_discovery=True)), jobs)
+        github.request.assert_called_once_with("jobs?per_page=100&page=1")
 
     def test_incomplete_run_list_restarts_all_repositories_without_reusing_a_candidate(self):
         config = copy.deepcopy(self.config)
@@ -199,7 +222,8 @@ class DiscoveryTests(unittest.TestCase):
             nonlocal older_scans, primary_scans
             if endpoint.startswith("repos/test/older/actions/runs?status=queued&"):
                 older_scans += 1
-                return {"workflow_runs": [older] if older_scans == 1 else []}
+                items = [older] if older_scans == 1 else []
+                return {"workflow_runs": items, "total_count": len(items)}
             if endpoint == "repos/test/older":
                 older_seen.set()
             if endpoint.startswith("repos/test/repo/actions/runs?status=pending&"):
@@ -248,7 +272,7 @@ class DiscoveryTests(unittest.TestCase):
 
         def reply(endpoint):
             page = int(parse_qs(urlsplit(endpoint).query)["page"][0])
-            return {"jobs": [{"id": 100 * page + i} for i in range(100)]}
+            return {"jobs": [{"id": 100 * page + i} for i in range(100)], "total_count": 10001}
 
         github.request = Mock(side_effect=reply)
         with self.assertRaisesRegex(RuntimeError, "pagination limit exceeded") as raised:
@@ -264,6 +288,7 @@ class DiscoveryTests(unittest.TestCase):
         for mutation in (
             {"head_repository": {"id": 8}},
             {"repository": {"id": 8}},
+            {"repository": None},
             {"path": ".github/workflows/unapproved.yml"},
             {"head_branch": "feature"},
             {"event": "pull_request"},
@@ -314,8 +339,8 @@ class DiscoveryTests(unittest.TestCase):
                 github = self.github(runs={("test/repo", "queued", 1): [self.run | mutation]})
                 self.assertEqual(list(github.queued(self.config)), [])
 
-    def test_missing_branch_or_event_never_authorizes_a_run(self):
-        for field in ("head_branch", "event"):
+    def test_missing_repository_branch_or_event_never_authorizes_a_run(self):
+        for field in ("repository", "head_branch", "event"):
             with self.subTest(field=field):
                 run = dict(self.run)
                 del run[field]

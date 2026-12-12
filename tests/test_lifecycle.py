@@ -1354,6 +1354,7 @@ macAddress = "00:00:00:00:00:01"
         run = {
             "id": 123,
             "run_attempt": 1,
+            "repository": {"id": 7},
             "head_repository": {"id": 7},
             "path": ".github/workflows/check.yml",
             "status": "pending",
@@ -1371,8 +1372,9 @@ macAddress = "00:00:00:00:00:01"
                     "default_branch": "main",
                 }
             if "/actions/runs?" in endpoint:
-                return {"workflow_runs": [run] if "status=pending&" in endpoint else []}
-            return {"jobs": [job]}
+                runs = [run] if "status=pending&" in endpoint else []
+                return {"workflow_runs": runs, "total_count": len(runs)}
+            return {"jobs": [job], "total_count": 1}
 
         github = GitHub()
         github.request = Mock(side_effect=reply)

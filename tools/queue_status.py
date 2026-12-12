@@ -8,53 +8,35 @@ from urllib.parse import urlencode
 
 from tools._queue_state import observe_host
 from vm_runner.config import load, match_profile, repository_policy
-from vm_runner.github import QUEUE_DISCOVERY_STATUSES, GitHub, GitHubError
+from vm_runner.github import (
+    QUEUE_DISCOVERY_STATUSES,
+    GitHub,
+    GitHubError,
+    GitHubPaginationChanged,
+    GitHubPaginationLimit,
+    run_scope_reason,
+)
 
-PAGE_SIZE = 100
 MAX_PAGES = 3
 
 
 def scan(github, endpoint, key, *, target=None):
-    separator = "&" if "?" in endpoint else "?"
-    seen, rows, total = set(), [], None
-    for page in range(1, MAX_PAGES + 1):
-        response = github.request(f"{endpoint}{separator}per_page={PAGE_SIZE}&page={page}")
-        items, reported = response[key], response["total_count"]
-        ids = {item["id"] for item in items}
-        if (
-            type(reported) is not int
-            or reported < 0
-            or (total is not None and reported != total)
-            or len(items) > PAGE_SIZE
-            or len(ids) != len(items)
-            or seen & ids
-        ):
-            return rows, {"pages": page, "complete": False, "reason": "pagination_changed"}
-        seen.update(ids)
-        rows.extend(item for item in items if target is None or item["id"] == target)
-        total = reported
-        if len(seen) > total or (len(items) < PAGE_SIZE and len(seen) != total):
-            return rows, {"pages": page, "complete": False, "reason": "pagination_changed"}
-        if len(seen) == total:
-            return rows, {"pages": page, "complete": True}
-    return rows, {"pages": MAX_PAGES, "complete": False, "reason": "page_limit"}
+    rows = []
+    batches = github.page_batches(endpoint, key, queue_discovery=True, limit=MAX_PAGES)
+    try:
+        for page, items in enumerate(batches, 1):
+            rows.extend(item for item in items if target is None or item["id"] == target)
+    except GitHubPaginationChanged as error:
+        return rows, {"pages": error.page, "complete": False, "reason": "pagination_changed"}
+    except GitHubPaginationLimit:
+        return rows, {"pages": MAX_PAGES, "complete": False, "reason": "page_limit"}
+    return rows, {"pages": page, "complete": True}
 
 
 def scope_reason(run, expected_id, identity):
-    branch, _, events = repository_policy(identity)
-    if run["id"] != expected_id:
+    if run.get("id") != expected_id:
         return "run_identity_mismatch"
-    if (run.get("repository") or {}).get("id") != identity["id"]:
-        return "repository_identity_mismatch"
-    if (run.get("head_repository") or {}).get("id") != identity["id"]:
-        return "head_repository_mismatch"
-    if run["head_branch"] != branch:
-        return "branch_not_allowed"
-    if run["event"] not in events:
-        return "event_not_supported"
-    if run["path"] not in identity["workflows"]:
-        return "workflow_not_allowed"
-    return None
+    return run_scope_reason(run, identity)
 
 
 def summarize_jobs(config, repository, run, jobs):

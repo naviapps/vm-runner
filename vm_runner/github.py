@@ -12,6 +12,25 @@ from .config import enabled_repositories, repository_policy
 from .state import run_cancellable
 
 QUEUE_DISCOVERY_STATUSES = ("queued", "in_progress", "pending")
+PAGE_SIZE = 100
+
+
+def run_scope_reason(run, identity):
+    branch, _, events = repository_policy(identity)
+    for field, reason in (
+        ("repository", "repository_identity_mismatch"),
+        ("head_repository", "head_repository_mismatch"),
+    ):
+        repository = run.get(field)
+        if not isinstance(repository, dict) or repository.get("id") != identity["id"]:
+            return reason
+    if run.get("head_branch") != branch:
+        return "branch_not_allowed"
+    if run.get("event") not in events:
+        return "event_not_supported"
+    if run.get("path") not in identity["workflows"]:
+        return "workflow_not_allowed"
+    return None
 
 
 class GitHubError(RuntimeError):
@@ -22,10 +41,15 @@ class GitHubError(RuntimeError):
 
 class GitHubPaginationChanged(RuntimeError):
     def __init__(self, endpoint, page, reason):
+        self.page = page
         super().__init__(
             f"GitHub pagination {reason} for {endpoint} (page {page}); "
             "refusing an incomplete inventory"
         )
+
+
+class GitHubPaginationLimit(RuntimeError):
+    pass
 
 
 class GitHub:
@@ -98,40 +122,45 @@ class GitHub:
             raise GitHubError(method, endpoint, status, result.returncode)
 
     def pages(self, endpoint, key, *, queue_discovery=False):
+        for batch in self.page_batches(endpoint, key, queue_discovery=queue_discovery):
+            yield from batch
+
+    def page_batches(self, endpoint, key, *, queue_discovery=False, limit=100):
+        separator = "&" if "?" in endpoint else "?"
         count = 0
         expected = None
         seen = set()
-        for page in range(1, 101):
-            separator = "&" if "?" in endpoint else "?"
-            response = self.request(f"{endpoint}{separator}per_page=100&page={page}")
+        for page in range(1, limit + 1):
+            response = self.request(f"{endpoint}{separator}per_page={PAGE_SIZE}&page={page}")
             items = response[key]
             count += len(items)
-            last_page = len(items) < 100
+            last_page = len(items) < PAGE_SIZE
             if queue_discovery:
-                if "total_count" in response:
-                    reported = response["total_count"]
-                    if type(reported) is not int or reported < 0:
-                        raise ValueError(f"GitHub pagination total_count is invalid for {endpoint}")
-                    if expected is not None and expected != reported:
-                        raise GitHubPaginationChanged(endpoint, page, "total changed")
-                    expected = reported
+                if len(items) > PAGE_SIZE:
+                    raise GitHubPaginationChanged(endpoint, page, "exceeded the page size")
+                reported = response.get("total_count")
+                if type(reported) is not int or reported < 0:
+                    raise GitHubPaginationChanged(endpoint, page, "has an invalid total_count")
+                if expected is not None and expected != reported:
+                    raise GitHubPaginationChanged(endpoint, page, "total changed")
+                expected = reported
                 for item in items:
                     identity = item["id"]
                     if identity in seen:
                         raise GitHubPaginationChanged(endpoint, page, "repeated an item")
                     seen.add(identity)
-                if expected is not None and count > expected:
+                if count > expected:
                     raise GitHubPaginationChanged(endpoint, page, "exceeded the reported total")
-                if last_page and expected is not None and count < expected:
+                if last_page and count < expected:
                     raise GitHubPaginationChanged(endpoint, page, "truncated")
-            yield from items
-            if last_page:
-                if not queue_discovery and count < response.get("total_count", count):
-                    raise RuntimeError(
-                        "GitHub pagination truncated; refusing an incomplete inventory"
-                    )
+            elif last_page and count < response.get("total_count", count):
+                raise RuntimeError("GitHub pagination truncated; refusing an incomplete inventory")
+            yield items
+            if last_page or count == expected:
                 return
-        raise RuntimeError("GitHub pagination limit exceeded; refusing an incomplete inventory")
+        raise GitHubPaginationLimit(
+            "GitHub pagination limit exceeded; refusing an incomplete inventory"
+        )
 
     def verify_repository(self, repository, expected):
         branch, private, _ = repository_policy(expected)
@@ -191,7 +220,7 @@ class GitHub:
         return candidates
 
     def _queued_repository(self, repository, identity, cancel):
-        branch, _, events = repository_policy(identity)
+        branch, _, _ = repository_policy(identity)
         self._discovery.cancel = cancel
         try:
             runs = {}
@@ -202,15 +231,7 @@ class GitHub:
                     "workflow_runs",
                     queue_discovery=True,
                 ):
-                    if run.get("head_branch") != branch or run.get("event") not in events:
-                        continue
-                    head_repository = run.get("head_repository")
-                    if (
-                        not isinstance(head_repository, dict)
-                        or head_repository.get("id") != identity["id"]
-                        or run["path"] not in identity["workflows"]
-                        or run.get("repository", {}).get("id", identity["id"]) != identity["id"]
-                    ):
+                    if run_scope_reason(run, identity) is not None:
                         continue
                     # A run can move between status queries, or be rerun mid-poll.
                     previous = runs.get(run["id"])
