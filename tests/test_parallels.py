@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -1573,15 +1574,45 @@ class ParallelsTests(unittest.TestCase):
         self.assertEqual(calls[1].args, calls[2].args)
         self.assertIn("OpenRead", calls[1].args[0])
 
-    def test_pending_artifact_archive_is_bounded_and_never_claimed_complete(self):
+    def test_artifact_transport_reconciles_a_lost_archive_creation_response(self):
         self.profile["tools_root"] = "C:\\tools"
-        self.vm.powershell = Mock(return_value=Mock(stdout=b'{"pending":true}'))
-        output = Path(self.temporary.name) / "artifact.zip"
+        self.vm.log = io.BytesIO()
+        guest = Path(self.temporary.name) / "guest"
+        artifacts = guest / "artifacts"
+        artifacts.mkdir(parents=True)
+        (artifacts / "result.bin").write_bytes(b"native result")
+        guest_archive = guest / "artifacts.zip"
+        output = guest.parent / "retained.zip"
+        responses = []
+
+        def invoke(script, **_):
+            bootstrap = "b64decode(''"
+            if bootstrap not in script:
+                self.assertIn("OpenRead", script)
+                return Mock(stdout=base64.b64encode(guest_archive.read_bytes()))
+            source = base64.b64decode(script.split(bootstrap, 1)[1].split("''", 1)[0])
+            completion = subprocess.run(
+                [sys.executable, "-c", source, str(artifacts), str(guest_archive), "65536"],
+                check=True,
+                capture_output=True,
+            )
+            responses.append(completion.stdout)
+            if len(responses) == 1:
+                raise subprocess.CalledProcessError(255, "fixture")
+            return completion
+
+        self.vm.powershell = Mock(side_effect=invoke)
         with patch("vm_runner.parallels.time.sleep") as sleep:
-            with self.assertRaisesRegex(RuntimeError, "did not complete"):
-                self.vm.collect_artifacts("C:\\job", output)
-            self.assertEqual(sleep.call_count, 2)
-        self.assertFalse(output.exists())
+            result = self.vm.collect_artifacts("C:\\job", output)
+            sleep.assert_called_once_with(3)
+
+        self.assertEqual(responses, [responses[0], responses[0]])
+        self.assertEqual(result, {"path": str(output), **json.loads(responses[0])})
+        self.assertEqual(output.read_bytes(), guest_archive.read_bytes())
+        calls = self.vm.powershell.call_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0].args, calls[1].args)
+        self.assertEqual(set(guest.iterdir()), {artifacts, guest_archive})
 
     def test_artifact_failure_logs_diagnostics_without_encoded_contents(self):
         self.profile["tools_root"] = "C:\\tools"

@@ -91,10 +91,17 @@ class GuestArchiveTests(unittest.TestCase):
         limit = 2 * 1024 * 1024
         argv = ["guest", str(self.root), str(self.output), str(limit)]
         receipt = io.StringIO()
+        open_path = Path.open
+
+        def open_once(path, mode):
+            if not path.is_relative_to(self.root):
+                self.assertEqual(mode, "xb", "archive reread")
+            return open_path(path, mode)
+
         with (
             patch.object(sys, "argv", argv),
             patch.object(sys, "stdout", receipt),
-            patch.object(hashlib, "file_digest", side_effect=AssertionError("archive reread")),
+            patch.object(Path, "open", open_once),
         ):
             exec(WINDOWS_ARCHIVE, {})
 
@@ -148,10 +155,11 @@ class GuestArchiveTests(unittest.TestCase):
         result = self.archive(limit)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Guest artifact exceeds size limit", result.stderr)
-        self.assertLessEqual(self.output.stat().st_size, limit)
-        pending = self.archive(limit)
-        self.assertEqual(pending.returncode, 0, pending.stderr)
-        self.assertEqual(json.loads(pending.stdout), {"pending": True})
+        self.assertEqual(list(self.root.parent.iterdir()), [self.root])
+        retry = self.archive()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        with zipfile.ZipFile(self.output) as archive:
+            self.assertEqual(archive.read("result.bin"), b"x")
 
     def test_new_archive_rejects_source_changes_after_inventory(self):
         source = self.root / "result.bin"
@@ -159,7 +167,7 @@ class GuestArchiveTests(unittest.TestCase):
         open_path = Path.open
 
         def change_source(path, mode):
-            if path.suffix == ".owner" and mode == "xb":
+            if mode == "xb":
                 source.write_bytes(b"modified")
             return open_path(path, mode)
 
@@ -167,6 +175,7 @@ class GuestArchiveTests(unittest.TestCase):
         with patch.object(sys, "argv", argv), patch.object(Path, "open", change_source):
             with self.assertRaisesRegex(RuntimeError, "content changed"):
                 exec(WINDOWS_ARCHIVE, {})
+        self.assertEqual(list(self.root.parent.iterdir()), [self.root])
 
     def test_completed_archive_replay_binds_every_source_chunk(self):
         source = self.root / "result.bin"
@@ -186,50 +195,67 @@ class GuestArchiveTests(unittest.TestCase):
             stream.write(b"diff")
         changed = self.archive(limit=limit)
         self.assertNotEqual(changed.returncode, 0)
-        self.assertIn("cache source or ownership changed", changed.stderr)
+        self.assertIn("cache bytes or ownership changed", changed.stderr)
         self.assertEqual(self.output.read_bytes(), data)
         self.assertEqual(self.output.stat().st_mtime_ns, modified)
 
-    def test_completed_archive_with_legacy_owner_proof_is_reusable(self):
+    def test_overlapping_publish_reuses_exact_bytes_from_the_winner(self):
         (self.root / "result.bin").write_bytes(b"native result")
-        first = self.archive()
-        self.assertEqual(first.returncode, 0, first.stderr)
-        data = self.output.read_bytes()
-        owner = self.output.with_suffix(".zip.owner")
-        with zipfile.ZipFile(self.output) as archive:
-            marker = archive.comment
-        owner.write_bytes(marker)
+        publish = os.link
+        argv = ["guest", str(self.root), str(self.output), "65536"]
+        receipt = io.StringIO()
 
-        replay = self.archive()
+        def winner_publishes_first(staged, output, *, follow_symlinks):
+            self.assertFalse(follow_symlinks)
+            self.assertEqual(staged.parent.parent, self.output.parent)
+            with zipfile.ZipFile(staged) as archive:
+                self.assertEqual(archive.read("result.bin"), b"native result")
+            # Simulate a winning producer whose final ZIP is already complete.
+            output.write_bytes(staged.read_bytes())
+            publish(staged, output, follow_symlinks=False)
 
-        self.assertEqual(replay.returncode, 0, replay.stderr)
-        self.assertEqual(replay.stdout, first.stdout)
-        self.assertEqual(self.output.read_bytes(), data)
-        self.assertEqual(owner.read_bytes(), marker)
+        with (
+            tempfile.TemporaryDirectory() as alternate_temp,
+            patch.object(tempfile, "tempdir", alternate_temp),
+            patch.object(sys, "argv", argv),
+            patch.object(sys, "stdout", receipt),
+            patch.object(os, "link", winner_publishes_first),
+        ):
+            exec(WINDOWS_ARCHIVE, {})
+            self.assertEqual(list(Path(alternate_temp).iterdir()), [])
 
-    def test_replay_verifies_content_of_owned_archive_with_matching_manifest(self):
+        packed = self.output.read_bytes()
+        self.assertEqual(
+            json.loads(receipt.getvalue()),
+            {"bytes": len(packed), "sha256": hashlib.sha256(packed).hexdigest()},
+        )
+        self.assertEqual(set(self.root.parent.iterdir()), {self.root, self.output})
+
+    def test_replay_rejects_a_same_length_archive_for_another_destination(self):
         (self.root / "result.bin").write_bytes(b"original")
+        original = self.archive()
+        self.assertEqual(original.returncode, 0, original.stderr)
+        original_output = self.output
+        self.output = self.root.parent / "different.zip"
         self.assertEqual(self.archive().returncode, 0)
-        with zipfile.ZipFile(self.output) as archive:
-            marker = archive.comment
-        with zipfile.ZipFile(self.output, "w") as archive:
-            archive.comment = marker
-            archive.writestr("result.bin", b"modified")
-        data = self.output.read_bytes()
+        foreign = self.output.read_bytes()
+        self.assertEqual(len(foreign), original_output.stat().st_size)
+        original_output.write_bytes(foreign)
+        self.output = original_output
 
         replay = self.archive()
         self.assertNotEqual(replay.returncode, 0)
-        self.assertIn("cache content changed", replay.stderr)
-        self.assertEqual(self.output.read_bytes(), data)
+        self.assertIn("cache bytes or ownership changed", replay.stderr)
+        self.assertEqual(self.output.read_bytes(), foreign)
 
-    def test_partial_owned_archive_is_observed_without_rewriting_it(self):
+    def test_partial_existing_archive_is_rejected_without_rewriting_it(self):
         (self.root / "result.json").write_text("native result")
         self.assertEqual(self.archive().returncode, 0)
         partial = self.output.read_bytes()[:32]
         self.output.write_bytes(partial)
-        pending = self.archive()
-        self.assertEqual(pending.returncode, 0, pending.stderr)
-        self.assertEqual(json.loads(pending.stdout), {"pending": True})
+        replay = self.archive()
+        self.assertNotEqual(replay.returncode, 0)
+        self.assertIn("cache bytes or ownership changed", replay.stderr)
         self.assertEqual(self.output.read_bytes(), partial)
 
     def test_compressible_tree_over_raw_budget_is_rejected_before_creating_zip(self):
@@ -238,8 +264,7 @@ class GuestArchiveTests(unittest.TestCase):
         result = self.archive(limit=4096)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("6144 bytes exceed the 4096-byte limit", result.stderr)
-        self.assertFalse(self.output.exists())
-        self.assertFalse(self.output.with_suffix(".zip.owner").exists())
+        self.assertEqual(list(self.root.parent.iterdir()), [self.root])
 
     def test_links_size_limit_and_existing_destination_are_rejected(self):
         (self.root / "link").symlink_to(self.root.parent)

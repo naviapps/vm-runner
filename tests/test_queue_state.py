@@ -5,10 +5,13 @@ import subprocess
 import tempfile
 import unittest
 import uuid
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 from tools import _queue_state as state
+from vm_runner import state as runtime_state
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT
 
 REPO = "sample/private"
@@ -36,7 +39,7 @@ class QueueStateTests(unittest.TestCase):
 
     def action(self, name="vm-runner-test", **changes):
         directory = self.jobs / name
-        directory.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700, exist_ok=True)
         path = directory / "receipt.json"
         record = {
             "schema": 1,
@@ -206,6 +209,18 @@ class QueueStateTests(unittest.TestCase):
             self.assertEqual(self.observe()["status"], "recovery_pending")
         self.assertEqual(receipt.read_bytes(), prior)
 
+    def test_existing_parent_alias_identifies_the_same_state_but_a_linked_root_is_unknown(self):
+        self.action()
+        expected = self.observe()
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.host["state"] = str(alias / "state")
+        self.assertEqual(self.observe(), expected)
+        link = self.root / "linked-state"
+        link.symlink_to(self.state, target_is_directory=True)
+        self.host["state"] = str(link)
+        self.assertEqual(self.observe(), {"status": "unknown", "target_receipts": [], "active": []})
+
     def test_local_receipt_with_wrong_directory_identity_is_unknown(self):
         receipt = self.local()
         value = json.loads(receipt.read_bytes())
@@ -229,6 +244,77 @@ class QueueStateTests(unittest.TestCase):
         self.host["state"] = str(self.root / "missing")
         self.assertEqual(self.observe(), {"status": "unknown", "target_receipts": [], "active": []})
 
+    def test_one_inventory_keeps_valid_local_and_actions_evidence_with_a_broken_job(self):
+        broken = self.local()
+        broken.write_text("not JSON", encoding="utf-8")
+        broken.parent.rename(self.jobs / ("000-broken-" + broken.parent.name))
+        self.action("action-first", state="running", outcome=None)
+        self.local()
+        jobs = self.jobs.stat()
+        scans = 0
+
+        def listing(operation, path="."):
+            nonlocal scans
+            if os.path.samestat(os.stat(path), jobs):
+                scans += 1
+            return operation(path)
+
+        with (
+            patch("os.listdir", side_effect=partial(listing, os.listdir)),
+            patch("os.scandir", side_effect=partial(listing, os.scandir)),
+            patch.object(state, "_observed_process", return_value=OWNER["identity"]) as probe,
+        ):
+            result = self.observe()
+        summary = {"job_id": 76, "state": "running", "outcome": None}
+        self.assertEqual(scans, 1)
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["target_receipts"], [summary])
+        self.assertEqual(
+            result["active"],
+            [
+                summary | {"job_id": None, "kind": "local", "owner": "current"},
+                summary | {"kind": "actions", "owner": "current"},
+            ],
+        )
+        probe.assert_called_once_with(OWNER["pid"])
+
+    def test_oversized_inventory_stops_after_the_first_extra_directory(self):
+        for index in range(5):
+            self.action(f"job-{index}")
+        jobs = self.jobs.stat()
+        scandir = os.scandir
+        names = []
+
+        def record(entries):
+            for entry in entries:
+                names.append(entry.name)
+                yield entry
+
+        @contextmanager
+        def counted_scandir(path):
+            with scandir(path) as entries:
+                yield record(entries) if os.path.samestat(os.stat(path), jobs) else entries
+
+        with (
+            patch.object(state, "MAX_JOB_DIRECTORIES", 2),
+            patch("os.scandir", side_effect=counted_scandir),
+            patch.object(state, "_observed_process") as probe,
+        ):
+            self.assertEqual(
+                self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
+            )
+            probe.assert_not_called()
+        self.assertEqual(len(names), 3)
+
+    def test_mixed_local_and_actions_markers_are_unknown_without_an_owner_probe(self):
+        local = self.local()
+        self.action(local.parent.name, state="running", outcome=None)
+        with patch.object(state, "_observed_process") as probe:
+            self.assertEqual(
+                self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
+            )
+            probe.assert_not_called()
+
     def test_unsafe_symlink_or_hardlinked_receipt_is_not_read(self):
         path = self.action()
         external = self.root / "external.json"
@@ -242,7 +328,7 @@ class QueueStateTests(unittest.TestCase):
 
     def test_atomic_receipt_replacement_is_not_reported_as_stable(self):
         path = self.action()
-        original = state.read_state_json
+        original = runtime_state.read_state_json
 
         def replace_after_read(directory, name, **options):
             result = original(directory, name, **options)
@@ -252,7 +338,7 @@ class QueueStateTests(unittest.TestCase):
                 replacement.replace(path)
             return result
 
-        with patch.object(state, "read_state_json", side_effect=replace_after_read):
+        with patch.object(runtime_state, "read_state_json", side_effect=replace_after_read):
             self.assertEqual(
                 self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
             )

@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from tools.controller_release import ACTIVE_RUN_STATES, hold_idle, main
-from vm_runner.state import Lease, LeaseBusy
+from vm_runner.state import Lease, LeaseBusy, write_json
 
 
 class ReleaseGuardTests(unittest.TestCase):
@@ -56,7 +56,7 @@ class ReleaseGuardTests(unittest.TestCase):
             hold_idle(self.config, self.github, wait)
         receipt = self.state / "jobs/fixture/receipt.json"
         receipt.parent.mkdir(parents=True)
-        receipt.write_text('{"state": "cleanup-required"}')
+        write_json(receipt, {"state": "cleanup-required"})
         with self.assertRaisesRegex(RuntimeError, "Unfinished Actions receipt"):
             hold_idle(self.config, self.github, wait)
         with Lease(self.state):

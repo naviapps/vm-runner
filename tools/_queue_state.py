@@ -1,21 +1,16 @@
 """Read-only evidence of local controller execution; never reserve the host."""
 
-import os
-import stat
 import subprocess
-from pathlib import Path
 
-from vm_runner.job_identity import valid_vm_name
 from vm_runner.state import (
+    ACTIVE_LOCAL_RECEIPT,
     MAX_RECEIPT_BYTES,
-    absolute_state_directory,
+    job_inventory,
     process_identity,
     process_matches_identity,
-    read_state_json,
-    require_stable_directory,
-    state_directory,
-    unfinished_local_receipts,
+    read_job_receipt,
     valid_process_identity,
+    validate_local_receipt,
 )
 
 MAX_JOB_DIRECTORIES = 4096
@@ -96,42 +91,23 @@ def _summary(receipt):
     return {"job_id": None, "state": state, "outcome": outcome}
 
 
-def _action_receipt(jobs, name):
-    if not valid_vm_name(name):
-        raise ValueError("Invalid job directory name")
-    with state_directory(jobs, name, owned=True, private=True) as (descriptor, initial):
-        receipt = read_state_json(descriptor, "receipt.json", absent=True)
-        if receipt is None:
-            terminal = os.stat("lease.json", dir_fd=descriptor, follow_symlinks=False)
-            if (
-                not stat.S_ISREG(terminal.st_mode)
-                or terminal.st_uid != os.getuid()
-                or terminal.st_mode & 0o077
-                or terminal.st_nlink != 1
-            ):
-                raise ValueError("Invalid terminal local job receipt")
-            require_stable_directory(descriptor, initial)
-            return None
-        if receipt.get("name") != name:
-            raise ValueError("Receipt directory identity differs")
-        summary = _summary(receipt)
-        if any(key in receipt for key in ("repository", "runID", "jobID")):
-            repository = receipt.get("repository")
-            if (
-                not isinstance(repository, str)
-                or not repository
-                or not all(_positive_int(receipt.get(key)) for key in ("runID", "attempt", "jobID"))
-            ):
-                raise ValueError("Invalid Actions receipt identity")
-            summary["job_id"] = receipt["jobID"]
-        elif "attempt" in receipt and (
-            summary["state"] != "finished" or not _positive_int(receipt["attempt"])
+def _action_summary(receipt):
+    summary = _summary(receipt)
+    if any(key in receipt for key in ("repository", "runID", "jobID")):
+        repository = receipt.get("repository")
+        if (
+            not isinstance(repository, str)
+            or not repository
+            or not all(_positive_int(receipt.get(key)) for key in ("runID", "attempt", "jobID"))
         ):
-            # Historical local diagnostics can have a terminal attempt number
-            # without GitHub routing fields. They cannot identify a target run.
-            raise ValueError("Invalid standalone receipt attempt")
-        require_stable_directory(descriptor, initial)
-    return receipt, summary
+            raise ValueError("Invalid Actions receipt identity")
+        summary["job_id"] = receipt["jobID"]
+    elif "attempt" in receipt and (
+        summary["state"] != "finished" or not _positive_int(receipt["attempt"])
+    ):
+        # Historical terminal local diagnostics can have an attempt without a GitHub job.
+        raise ValueError("Invalid standalone receipt attempt")
+    return summary
 
 
 _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
@@ -139,66 +115,48 @@ _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, Recurs
 
 def observe_host(config, repository, run_id, attempt):
     """Summarize observed receipts without opening a lease or declaring the host idle."""
-    target_receipts, active = [], []
+    target_receipts, local, actions = [], [], []
     observations = {}
     uncertain = False
     try:
         host = config["host"]
-        with absolute_state_directory(Path(host["state"])) as (state, state_initial):
-            with state_directory(state, "jobs", owned=True) as (jobs, jobs_initial):
-                names = sorted(os.listdir(jobs))
-                if len(names) > MAX_JOB_DIRECTORIES:
-                    raise ValueError("Too many job directories for bounded diagnosis")
-                local_names = set()
-                for path, receipt in unfinished_local_receipts(
-                    host, maximum_bytes=MAX_RECEIPT_BYTES
-                ):
-                    local_names.add(path.parent.name)
-                    active.append(
-                        dict(
-                            _summary(receipt),
-                            kind="local",
-                            owner=_owner_status(
-                                receipt.get("owner"),
-                                observations,
-                                allow_digest=receipt["backend"] == "tart",
-                            ),
-                        )
-                    )
-                for name in names:
-                    if name in local_names:
+        with job_inventory(host["state"], maximum_jobs=MAX_JOB_DIRECTORIES) as (_, jobs, names):
+            for name in names:
+                try:
+                    row = read_job_receipt(jobs, name, maximum_bytes=MAX_RECEIPT_BYTES)
+                    if row is None:
                         continue
-                    try:
-                        result = _action_receipt(jobs, name)
-                    except _READ_ERRORS:
-                        uncertain = True
-                        continue
-                    if result is None:
-                        continue
-                    receipt, summary = result
-                    if (
-                        receipt.get("repository"),
-                        receipt.get("runID"),
-                        receipt.get("attempt"),
-                    ) == (
-                        repository,
-                        run_id,
-                        attempt,
-                    ):
-                        target_receipts.append(summary)
-                    if summary["state"] != "finished":
-                        active.append(
-                            dict(
-                                summary,
-                                kind="actions",
-                                owner=_owner_status(receipt.get("owner"), observations),
+                    filename, receipt = row
+                    if filename == ACTIVE_LOCAL_RECEIPT:
+                        validate_local_receipt(host, name, receipt)
+                        local.append(
+                            (
+                                _summary(receipt) | {"kind": "local"},
+                                receipt["owner"],
+                                receipt["backend"] == "tart",
                             )
                         )
-                require_stable_directory(jobs, jobs_initial)
-            require_stable_directory(state, state_initial)
+                    else:
+                        summary = _action_summary(receipt)
+                        if (
+                            receipt.get("repository"),
+                            receipt.get("runID"),
+                            receipt.get("attempt"),
+                        ) == (repository, run_id, attempt):
+                            target_receipts.append(summary)
+                        if summary["state"] != "finished":
+                            actions.append(
+                                (summary | {"kind": "actions"}, receipt.get("owner"), False)
+                            )
+                except _READ_ERRORS:
+                    uncertain = True
     except _READ_ERRORS:
         uncertain = True
 
+    active = [
+        summary | {"owner": _owner_status(owner, observations, allow_digest=digest)}
+        for summary, owner, digest in local + actions
+    ]
     if uncertain or any(item["owner"] == "unknown" for item in active):
         status = "unknown"
     elif any(item["owner"] == "current" and item["state"] != "cleanup-required" for item in active):

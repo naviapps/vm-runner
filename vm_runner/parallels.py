@@ -527,8 +527,8 @@ class Parallels:
         diagnostics=None,
         retry_timeouts=False,
     ):
-        # Only inspections or an exclusive, source-bound artifact cache may use
-        # this path. Never retry runner launch, input or another native effect.
+        # Only inspections or no-replacement artifact publication may use this
+        # path. Never retry runner launch, input or another native effect.
         if retry_timeouts and deadline is None:
             raise ValueError("Inspection timeout retries require a shared deadline")
         for attempt in range(3):
@@ -1052,16 +1052,12 @@ class Parallels:
                     f"Windows artifact collection failed (exit {error.returncode}); see vm.log"
                 ) from None
 
-        for attempt in range(3):
-            result = json.loads(execute(script))
-            if result != {"pending": True}:
-                break
-            if attempt == 2:
-                raise RuntimeError("Owned artifact archive did not complete")
-            time.sleep(3 if deadline is None else min(3, max(0, deadline - time.monotonic())))
+        result = json.loads(execute(script))
         if result is None:
             check_deadline()
             return None
+        if not isinstance(result, dict) or set(result) != {"bytes", "sha256"}:
+            raise RuntimeError("Unexpected Windows artifact collection result")
         size = result["bytes"]
 
         def chunks():

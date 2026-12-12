@@ -221,8 +221,9 @@ Recovered jobs are failures. A live owner retains its lease, and a pending
 Actions receipt requires the CI service. If a prior version left a
 `local-job.json` entry, finish its recovery with that version before upgrading.
 Recovery checks disk identity and PID/start-time/command identity before stopping
-anything. Local recovery and queue diagnostics open the canonical job directory
-before verifying the active receipt. Linked or replaced receipts invalidate that read.
+anything. Recovery and queue diagnostics read receipts from the private jobs
+directory and reject linked, replaced or conflicting records. Actions recovery
+checks all pending receipts before it begins cleanup.
 An unverified partial clone or changed identity needs inspection. Keep one state
 directory per host.
 If GitHub identity verification fails, recovery still cleans up its verified
