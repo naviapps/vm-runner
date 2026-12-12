@@ -84,6 +84,41 @@ class GuestArchiveTests(unittest.TestCase):
         self.assertIsNone(json.loads(result.stdout))
         self.assertFalse(self.output.exists())
 
+    def test_fresh_archive_hash_covers_final_bytes_without_rereading(self):
+        content = os.urandom(1024 * 1024 + 17)
+        (self.root / "result.bin").write_bytes(content)
+        limit = 2 * 1024 * 1024
+        argv = ["guest", str(self.root), str(self.output), str(limit)]
+        receipt = io.StringIO()
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(sys, "stdout", receipt),
+            patch.object(hashlib, "file_digest", side_effect=AssertionError("archive reread")),
+        ):
+            exec(WINDOWS_ARCHIVE, {})
+
+        packed = self.output.read_bytes()
+        self.assertEqual(
+            json.loads(receipt.getvalue()),
+            {"bytes": len(packed), "sha256": hashlib.sha256(packed).hexdigest()},
+        )
+        with zipfile.ZipFile(self.output) as archive:
+            self.assertEqual(archive.read("result.bin"), content)
+        replay = self.archive(limit)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(replay.stdout, receipt.getvalue())
+
+    def test_zip_footer_stays_within_output_limit(self):
+        (self.root / "result.bin").write_bytes(b"x")
+        limit = 96
+        result = self.archive(limit)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Guest artifact exceeds size limit", result.stderr)
+        self.assertLessEqual(self.output.stat().st_size, limit)
+        pending = self.archive(limit)
+        self.assertEqual(pending.returncode, 0, pending.stderr)
+        self.assertEqual(json.loads(pending.stdout), {"pending": True})
+
     def test_new_archive_rejects_source_changes_after_inventory(self):
         source = self.root / "result.bin"
         source.write_bytes(b"original")

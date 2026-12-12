@@ -92,6 +92,29 @@ def content_marker(digests):
         fingerprint.update(name.encode() + b"\0" + digest)
     return content_prefix + fingerprint.hexdigest().encode()
 
+class ArchiveWriter:
+    # With no seek method, ZipFile emits final headers and data descriptors in order.
+    def __init__(self, stream):
+        self.stream = stream
+        self.size = 0
+        self.digest = hashlib.sha256()
+
+    def tell(self):
+        return self.size
+
+    def write(self, data):
+        if self.size + len(data) > limit:
+            raise RuntimeError("Guest artifact exceeds size limit")
+        count = self.stream.write(data)
+        if count != len(data):
+            raise OSError("Incomplete write while collecting guest artifacts")
+        self.size += count
+        self.digest.update(data)
+        return count
+
+    def flush(self):
+        self.stream.flush()
+
 owner = output.with_suffix(output.suffix + ".owner")
 if output.exists() and not owner.exists():
     raise RuntimeError("Refusing an unowned artifact destination")
@@ -120,7 +143,7 @@ except FileExistsError:
             raise RuntimeError("Artifact cache source or ownership changed")
 
 try:
-    archive_stream = output.open("x+b")
+    archive_stream = output.open("xb")
     fresh = True
 except FileExistsError:
     checked(output)
@@ -128,15 +151,14 @@ except FileExistsError:
     fresh = False
 with archive_stream as stream:
     if fresh:
+        writer = ArchiveWriter(stream)
         written = {}
-        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(writer, "w", zipfile.ZIP_DEFLATED) as archive:
             for name in files:
                 info = zipfile.ZipInfo.from_file(root / name, name, strict_timestamps=False)
                 info.compress_type = archive.compression
                 with archive.open(info, "w") as destination:
                     written[name] = content_digest(name, destination)
-                if stream.tell() > limit:
-                    raise RuntimeError("Guest artifact exceeds size limit")
             for name in files:
                 verify_source(name, checked(root / name))
             marker = content_marker(written)
@@ -149,7 +171,11 @@ with archive_stream as stream:
     size = info.st_size
     if size > limit:
         raise RuntimeError("Guest artifact exceeds size limit")
-    if not fresh:
+    if fresh:
+        if size != writer.size:
+            raise RuntimeError("Guest artifact archive size changed during collection")
+        digest = writer.digest.hexdigest()
+    else:
         stream.seek(0)
         prefix = stream.read(4)
         if prefix and not b"PK\x03\x04".startswith(prefix):
@@ -172,8 +198,8 @@ with archive_stream as stream:
                 with cached.open(name) as member:
                     if hashlib.file_digest(member, "sha256").digest() != digest:
                         raise RuntimeError("Artifact cache content changed")
-    stream.seek(0)
-    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
 print(json.dumps({"sha256": digest, "bytes": size}))
 """
 

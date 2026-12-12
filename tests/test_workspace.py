@@ -1155,6 +1155,7 @@ class WorkspaceTests(unittest.TestCase):
         }
         with (
             patch.object(workspace, "_payload", wraps=workspace._payload) as build_payload,
+            patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as file_digest,
             patch(
                 "vm_runner.local_windows._source_snapshot",
                 side_effect=AssertionError("Workspace ZIP is already private"),
@@ -1170,6 +1171,8 @@ class WorkspaceTests(unittest.TestCase):
                 command=[r"{tools_root}\python\python.exe", "script.py", "{workspace}", "{lease}"],
                 on_job_ready=check_archive_unlinked,
             )
+        payload = build_payload.call_args.args[1]
+        self.assertFalse(any(call.args[0] is payload for call in file_digest.call_args_list))
         spec, options = self.argv[0]
         self.assertEqual(spec["argv"][0], r"C:\Tools\python\python.exe")
         self.assertEqual(spec["cwd"], "C:\\w\\" + receipt["name"])

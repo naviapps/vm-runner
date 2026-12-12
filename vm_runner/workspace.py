@@ -365,6 +365,8 @@ def _windows_omitted_links(files):
 
 
 class _HashingWriter:
+    """Hash sequential writes, including ZIP data descriptors and the directory."""
+
     def __init__(self, stream):
         self.stream = stream
         self.digest = hashlib.sha256()
@@ -376,11 +378,14 @@ class _HashingWriter:
         self.digest.update(data)
         return written
 
+    def flush(self):
+        self.stream.flush()
+
 
 def _payload(source, archive_file, windows, maximum_bytes, files, selection, omitted):
-    digest = None
+    writer = _HashingWriter(archive_file)
     if windows:
-        with zipfile.ZipFile(archive_file, "w", zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(writer, "w", zipfile.ZIP_DEFLATED) as archive:
             for name in sorted(files.keys() - set(omitted)):
                 archive.write(source / name, name)
             metadata = zipfile.ZipInfo(SOURCE_FILES_NAME, date_time=(2000, 1, 1, 0, 0, 0))
@@ -394,13 +399,11 @@ def _payload(source, archive_file, windows, maximum_bytes, files, selection, omi
             ):
                 raise ValueError("Source file selection metadata changed")
     else:
-        writer = _HashingWriter(archive_file)
         with tarfile.open(fileobj=writer, mode="w|", bufsize=TRANSFER_BYTES) as archive:
             archive.add(source, arcname="source", recursive=True, filter=_tar_metadata)
             metadata = tarfile.TarInfo("source/" + SOURCE_FILES_NAME)
             metadata.size, metadata.mode = len(selection), 0o600
             archive.addfile(_tar_metadata(metadata), io.BytesIO(selection))
-        digest = writer.digest.hexdigest()
         archive_file.seek(0)
         expected_files = files | {SOURCE_FILES_NAME: {}}
         with tarfile.open(fileobj=archive_file, mode="r:") as archive:
@@ -452,11 +455,7 @@ def _payload(source, archive_file, windows, maximum_bytes, files, selection, omi
     if size > maximum_bytes:
         raise ValueError("Source archive exceeds size limit")
     archive_file.seek(0)
-    if digest is None:
-        # ZIP headers are backpatched while writing, so digest the finished archive.
-        digest = hashlib.file_digest(archive_file, "sha256").hexdigest()
-        archive_file.seek(0)
-    return size, digest
+    return size, writer.digest.hexdigest()
 
 
 def _tar_metadata(member):
