@@ -951,14 +951,19 @@ class GuestChunkTests(unittest.TestCase):
         spec = self.specification(b"source bytes")
         self.assertEqual(guest.store_chunk(spec), 0)
         part = self.work / "chunks/0"
+        payload = self.work / "payload.zip"
         before = part.stat()
+        before_payload = payload.stat()
         self.assertEqual(guest.store_chunk(spec), 0)
         self.assertEqual(part.stat().st_ino, before.st_ino)
         self.assertEqual(part.stat().st_mtime_ns, before.st_mtime_ns)
-        self.assertEqual((self.work / "payload.zip").stat().st_size, 0)
-        part.write_bytes(b"foreign data")
+        self.assertEqual(payload.stat().st_mtime_ns, before_payload.st_mtime_ns)
+        self.assertEqual(payload.read_bytes(), b"source bytes")
+        self.assertEqual(json.loads(part.read_text()), len(b"source bytes"))
+        payload.write_bytes(b"foreign data")
         with self.assertRaisesRegex(ValueError, "Previously transferred"):
             guest.store_chunk(spec)
+        payload.write_bytes(b"source bytes")
         part.unlink()
         (self.root / "external").write_bytes(b"source bytes")
         part.symlink_to(self.root / "external")
@@ -991,8 +996,8 @@ class GuestChunkTests(unittest.TestCase):
 
         def opening(path, mode="r", *args, **options):
             if path == pending and mode == "xb":
-                with original(part, "wb") as stream:
-                    stream.write(b"source bytes")
+                with patch.object(Path, "open", original):
+                    self.assertEqual(guest.store_chunk(spec), 0)
                 published.append(part.stat().st_ino)
             return original(path, mode, *args, **options)
 
@@ -1008,13 +1013,14 @@ class GuestChunkTests(unittest.TestCase):
             archive.writestr("src/日本語.rs", data)
             archive.writestr(".hidden", b"fixture")
         raw = payload.read_bytes()
-        for offset in range(0, len(raw), guest.SOURCE_CHUNK_BYTES):
+        for offset in reversed(range(0, len(raw), guest.SOURCE_CHUNK_BYTES)):
             self.assertEqual(
                 guest.store_chunk(
                     self.specification(raw[offset : offset + guest.SOURCE_CHUNK_BYTES], offset)
                 ),
                 0,
             )
+        self.assertEqual((self.work / "payload.zip").read_bytes(), raw)
         identity = {
             "lease": "fixture",
             "bytes": len(raw),
@@ -1030,6 +1036,30 @@ class GuestChunkTests(unittest.TestCase):
         self.assertEqual((self.source / "src/日本語.rs").read_bytes(), data)
         self.assertEqual((self.source / ".hidden").read_bytes(), b"fixture")
         self.assertEqual(json.loads((self.source / ".source-upload.json").read_text()), identity)
+        self.assertEqual(guest.store_chunk(self.specification(raw[: guest.SOURCE_CHUNK_BYTES])), 0)
+        with self.assertRaisesRegex(ValueError, "Source extraction already claimed"):
+            guest.store_chunk(self.specification(b"late", 2 * guest.SOURCE_CHUNK_BYTES))
+
+    def test_pending_writer_blocks_extraction_even_when_expected_ranges_are_complete(self):
+        archive = self.work / "payload.zip"
+        payload = self.root / "fixture.zip"
+        write_zip(payload, [("source.bin", b"source")])
+        raw = payload.read_bytes()
+        spec = {
+            "archive": str(archive),
+            "workspace": str(self.source),
+            "lease": "fixture",
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "chunks": True,
+        }
+        self.assertEqual(guest.store_chunk(self.specification(raw)), 0)
+        (self.work / "chunks" / (str(guest.SOURCE_CHUNK_BYTES) + ".pending")).touch()
+        with self.assertRaisesRegex(ValueError, "Source assembly chunk changed"):
+            guest.extract(spec)
+        self.assertEqual(archive.read_bytes(), raw)
+        self.assertEqual(guest.source_extraction_state(spec), guest.EXTRACT_INCOMPLETE)
+        self.assertEqual([path.name for path in self.source.iterdir()], ["lease.json"])
 
     def test_late_original_extraction_cannot_write_after_the_retry_claims(self):
         payload = self.root / "fixture.zip"

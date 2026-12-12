@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 MAXIMUM_BYTES = 64 * 1024 * 1024
@@ -16,6 +17,7 @@ SOURCE_CHUNK_BYTES = 8 * 1024 * 1024
 SOURCE_UPLOAD_RECORD = ".source-upload.json"
 SOURCE_UPLOAD_PENDING = SOURCE_UPLOAD_RECORD + ".pending"
 SOURCE_RECORDS = {"lease.json", SOURCE_UPLOAD_RECORD, SOURCE_UPLOAD_PENDING}
+EXTRACTION_CLAIM = ".source-extract.json"
 EXTRACT_NOT_STARTED = 75
 EXTRACT_INCOMPLETE = 76
 
@@ -137,8 +139,7 @@ def confirm_initialized(spec):
 
 def store_chunk(spec):
     work = Path(spec["work"])
-    if json.loads((work / "lease.json").read_text()) != {"lease": spec["lease"]}:
-        raise ValueError("Source transfer lease changed")
+    _require_leases(spec["lease"], work, message="Source transfer lease changed")
     offset = spec["offset"]
     data = base64.b64decode(spec["data"], validate=True)
     if (
@@ -154,21 +155,26 @@ def store_chunk(spec):
     if not _ordinary(directory.lstat(), directory=True):
         raise ValueError("Source chunk directory changed")
     complete = directory / str(offset)
+    archive = work / "payload.zip"
+    claim = work / EXTRACTION_CLAIM
 
     def confirmed():
-        if not complete.exists() and not complete.is_symlink():
+        if not _present(complete):
             return False
-        metadata = complete.lstat()
-        if (
-            not _ordinary(metadata)
-            or metadata.st_size != len(data)
-            or complete.read_bytes() != data
-        ):
-            raise ValueError("Previously transferred chunk changed")
-        return True
+        try:
+            if _source_record(complete) == len(data):
+                with _open_payload(archive, "rb") as payload:
+                    payload.seek(offset)
+                    if payload.read(len(data)) == data:
+                        return True
+        except ValueError:
+            pass
+        raise ValueError("Previously transferred chunk changed")
 
     if confirmed():
         return 0
+    if _present(claim):
+        raise ValueError("Source extraction already claimed")
     pending = directory / (str(offset) + ".pending")
     try:
         stream = pending.open("xb")
@@ -178,14 +184,22 @@ def store_chunk(spec):
         # Publication can race the initial lookup and the exclusive claim.
         already_complete = confirmed()
         if not already_complete:
-            stream.write(data)
+            # Extraction requires all range markers and no pending writers.
+            if _present(claim):
+                raise ValueError("Source extraction already claimed")
+            with _open_payload(archive, "r+b") as payload:
+                payload.seek(offset)
+                if payload.write(data) != len(data):
+                    raise OSError("Incomplete source chunk write")
+                payload.flush()
+                os.fsync(payload.fileno())
+            stream.write(str(len(data)).encode("ascii"))
             stream.flush()
             os.fsync(stream.fileno())
     if already_complete:
         pending.unlink()
         return 0
-    # The exclusive pending claim prevents duplicate publication. No archive
-    # append or product command is replayed after an acknowledgement is lost.
+    # A durable marker certifies that this range has no writer left.
     pending.replace(complete)
     return 0
 
@@ -234,12 +248,24 @@ def _upload_record(spec):
     return {key: spec[key] for key in ("lease", "bytes", "sha256")}
 
 
-def _verify_archive(source, spec):
-    if _plain_source(source).st_size != spec["bytes"] or not 0 < spec["bytes"] <= MAXIMUM_BYTES:
-        raise ValueError("Source archive byte count changed")
-    with source.open("rb") as stream:
+@contextmanager
+def _open_payload(path, mode):
+    before = _plain_source(path)
+    with path.open(mode) as stream:
+        if not os.path.samestat(before, os.fstat(stream.fileno())):
+            raise ValueError("Source archive changed while opening")
+        yield stream
+
+
+@contextmanager
+def _verified_archive(source, spec):
+    with _open_payload(source, "rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size != spec["bytes"] or not 0 < size <= MAXIMUM_BYTES:
+            raise ValueError("Source archive byte count changed")
         if hashlib.file_digest(stream, "sha256").hexdigest() != spec["sha256"]:
             raise ValueError("Source archive checksum changed")
+        yield stream
 
 
 def source_extraction_state(spec):
@@ -250,19 +276,20 @@ def source_extraction_state(spec):
     _require_leases(
         spec["lease"], source.parent, destination, message="Source extraction lease changed"
     )
-    metadata = _plain_source(source)
-    claim = source.parent / ".source-extract.json"
+    _plain_source(source)
+    claim = source.parent / EXTRACTION_CLAIM
     completed = destination / SOURCE_UPLOAD_RECORD
     if _present(completed):
         expected = _upload_record(spec)
         if _source_record(claim) != expected or _source_record(completed) != expected:
             raise ValueError("Source extraction completion identity changed")
-        _verify_archive(source, spec)
+        with _verified_archive(source, spec):
+            pass
         return 0
     if _present(claim):
         _plain_source(claim)
         return EXTRACT_INCOMPLETE
-    if metadata.st_size or {entry.name for entry in destination.iterdir()} != {"lease.json"}:
+    if {entry.name for entry in destination.iterdir()} != {"lease.json"}:
         raise ValueError("Source extraction already changed the leased paths")
     return EXTRACT_NOT_STARTED
 
@@ -274,29 +301,26 @@ def extract(spec):
     state = source_extraction_state(spec)
     if state != EXTRACT_NOT_STARTED:
         return state
-    # Claim before writing. The original request may arrive after an
-    # inspection saw pristine paths, but only one request can assemble.
+    # The original request may arrive after an inspection saw pristine paths.
     try:
-        claim = (source.parent / ".source-extract.json").open("x", encoding="utf-8")
+        claim = (source.parent / EXTRACTION_CLAIM).open("x", encoding="utf-8")
     except FileExistsError:
         return EXTRACT_INCOMPLETE
     with claim:
         json.dump(_upload_record(spec), claim)
         claim.flush()
         os.fsync(claim.fileno())
-    _plain_source(source.parent / "chunks", directory=True)
-    with source.open("r+b") as stream:
-        for offset in range(0, spec["bytes"], SOURCE_CHUNK_BYTES):
-            part = source.parent / "chunks" / str(offset)
-            metadata = part.lstat()
-            expected = min(SOURCE_CHUNK_BYTES, spec["bytes"] - offset)
-            if not _ordinary(metadata) or metadata.st_size != expected:
-                raise ValueError("Source assembly chunk changed")
-            stream.write(part.read_bytes())
-        stream.flush()
-        os.fsync(stream.fileno())
-    _verify_archive(source, spec)
-    with zipfile.ZipFile(source) as archive:
+    directory = source.parent / "chunks"
+    _plain_source(directory, directory=True)
+    ranges = {
+        str(offset): min(SOURCE_CHUNK_BYTES, spec["bytes"] - offset)
+        for offset in range(0, spec["bytes"], SOURCE_CHUNK_BYTES)
+    }
+    if {path.name for path in directory.iterdir()} - ranges.keys() or any(
+        _source_record(directory / name) != size for name, size in ranges.items()
+    ):
+        raise ValueError("Source assembly chunk changed")
+    with _verified_archive(source, spec) as stream, zipfile.ZipFile(stream) as archive:
         members = source_members(archive, reserve_ownership=True)
         for member in members:
             target = destination.joinpath(*PurePosixPath(member.filename).parts)
