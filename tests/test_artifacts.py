@@ -84,6 +84,21 @@ class GuestArchiveTests(unittest.TestCase):
         self.assertIsNone(json.loads(result.stdout))
         self.assertFalse(self.output.exists())
 
+    def test_new_archive_rejects_source_changes_after_fingerprinting(self):
+        source = self.root / "result.bin"
+        source.write_bytes(b"original")
+        open_path = Path.open
+
+        def change_source(path, mode):
+            if path.suffix == ".owner" and mode == "xb":
+                source.write_bytes(b"modified")
+            return open_path(path, mode)
+
+        argv = ["guest", str(self.root), str(self.output), "65536"]
+        with patch.object(sys, "argv", argv), patch.object(Path, "open", change_source):
+            with self.assertRaisesRegex(RuntimeError, "content changed"):
+                exec(WINDOWS_ARCHIVE, {})
+
     def test_completed_archive_replay_binds_every_source_chunk(self):
         source = self.root / "result.bin"
         source.write_bytes(b"a" * (1024 * 1024) + b"tail")
@@ -105,6 +120,21 @@ class GuestArchiveTests(unittest.TestCase):
         self.assertIn("cache source or ownership changed", changed.stderr)
         self.assertEqual(self.output.read_bytes(), data)
         self.assertEqual(self.output.stat().st_mtime_ns, modified)
+
+    def test_replay_verifies_content_of_owned_archive_with_matching_manifest(self):
+        (self.root / "result.bin").write_bytes(b"original")
+        self.assertEqual(self.archive().returncode, 0)
+        with zipfile.ZipFile(self.output) as archive:
+            marker = archive.comment
+        with zipfile.ZipFile(self.output, "w") as archive:
+            archive.comment = marker
+            archive.writestr("result.bin", b"modified")
+        data = self.output.read_bytes()
+
+        replay = self.archive()
+        self.assertNotEqual(replay.returncode, 0)
+        self.assertIn("cache content changed", replay.stderr)
+        self.assertEqual(self.output.read_bytes(), data)
 
     def test_partial_owned_archive_is_observed_without_rewriting_it(self):
         (self.root / "result.json").write_text("native result")
