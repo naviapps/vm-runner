@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests._parallels_fixtures import parallels_config
 from vm_runner.config import load, match_profile, repository_policy, run_label
 
 
@@ -165,21 +166,7 @@ memory = 2048
 
     def windows_config(self, extra_host=""):
         path = self.root / "windows.toml"
-        path.write_text(f"""[host]
-state = {json.dumps(str(self.root / "state"))}
-prlctl = "/tools/prlctl"
-{extra_host}
-[profiles.windows]
-provider = "parallels"
-vm_id = "11111111-1111-1111-1111-111111111111"
-vm_name = "vm-runner-windows"
-home = {json.dumps(str(self.root / "Windows.pvm"))}
-baseline = "{{22222222-2222-2222-2222-222222222222}}"
-os_build = 26300
-tools_root = 'C:\\tools'
-work_root = 'C:\\work'
-workspace_root = 'C:\\w'
-""")
+        path.write_text(parallels_config(self.root, extra_host=extra_host))
         return load(path)
 
     def test_parallels_only_local_config_requires_no_tart_or_actions_resources(self):
@@ -190,6 +177,9 @@ workspace_root = 'C:\\w'
         path = self.root / "windows.toml"
         path.write_text(path.read_text().replace('prlctl = "/tools/prlctl"\n', ""))
         with self.assertRaisesRegex(ValueError, "host.prlctl is required"):
+            load(path)
+        path.write_text(parallels_config(self.root) + "clone_timeout = 300\n")
+        with self.assertRaisesRegex(ValueError, "unknown settings 'clone_timeout'"):
             load(path)
 
     def test_tart_requires_its_resources_and_validates_optional_paths(self):
