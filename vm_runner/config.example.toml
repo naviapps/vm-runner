@@ -6,7 +6,7 @@ tart_home = "~/.tart"
 # Set tart_home = "${TART_HOME}" for an explicit environment override.
 # Optional on external APFS storage: tart_volume_uuid = "<APFS Volume UUID>".
 tart = "/opt/homebrew/opt/tart/libexec/tart.app/Contents/MacOS/tart"
-prlctl = "/usr/local/bin/prlctl"
+utmctl = "/Applications/UTM.app/Contents/MacOS/utmctl"
 # gh = "/absolute/path/to/gh"  # Select a particular host GitHub CLI for Actions.
 poll_seconds = 60
 runner_label = "vm-runner"
@@ -60,17 +60,19 @@ job_timeout = 3600
 
 [profiles.windows-11]
 enabled = false
-provider = "parallels"
-# Enroll the dedicated machine after provisioning and sealing a stopped baseline.
+provider = "utm"
+# Inspect the stopped base with `python3 -m vm_runner.utm <UUID>`.
 vm_id = "00000000-0000-0000-0000-000000000000"
 vm_name = "vm-runner-windows-11-arm64"
-home = "~/Parallels/vm-runner-windows-11-arm64.pvm"
+home = "~/Library/Containers/com.utmapp.UTM/Data/Documents/vm-runner-windows-11-arm64.utm"
 # Use home = "${VM_RUNNER_WINDOWS_VM_HOME}" to read the registered path from the environment.
-# For a dedicated CI VM whose name does not start with vm-runner-, set dedicated = true.
-baseline = "{00000000-0000-0000-0000-000000000000}"
+dedicated = true
+baseline = "0000000000000000000000000000000000000000000000000000000000000000"
 os_build = 26300
 tools_root = 'C:\vm-runner\tools'
 work_root = 'C:\vm-runner\work'
 workspace_root = 'C:\w'
 boot_timeout = 300
 job_timeout = 3600
+# Optional: clone_timeout = 1800
+# provisioning_sha256 = "<SHA-256 of windows-provisioning.json>"

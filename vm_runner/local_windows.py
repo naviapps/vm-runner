@@ -13,11 +13,13 @@ from functools import partial
 from pathlib import Path, PureWindowsPath
 
 from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, copy_with_digest
+from .local_receipt import validate_windows_build_evidence
 from .parallels import (
     private_directory_acl,
     python_stdin_script,
     validate_machine,
 )
+from .providers import WINDOWS_HOST_PATHS
 from .vm import DEFAULT_JOB_TIMEOUT
 from .windows_local_guest import (
     EXTRACT_INCOMPLETE,
@@ -25,7 +27,7 @@ from .windows_local_guest import (
     SOURCE_CHUNK_BYTES,
     source_members,
 )
-from .windows_provisioning import GUEST_ROOT_FIELDS
+from .windows_provisioning import GUEST_ROOT_FIELDS, is_sha256
 
 GUEST_SOURCE = Path(__file__).with_name("windows_local_guest.py")
 SOURCE_UPLOAD_TIMEOUT = 300
@@ -90,9 +92,19 @@ def environment_values(value):
 
 def validate(host, profile):
     """Validate static settings and return the normalized guest roots."""
-    if not Path(host["prlctl"]).is_absolute():
-        raise ValueError("Parallels executable must be absolute")
-    validate_machine(profile)
+    provider = profile.get("provider", "parallels")
+    path_key = WINDOWS_HOST_PATHS.get(provider)
+    if path_key is None or not Path(host.get(path_key, "")).is_absolute():
+        raise ValueError("Windows VM provider executable must be absolute")
+    if provider == "utm":
+        from .utm import validate_utm_machine
+
+        validate_utm_machine(profile)
+        validate_windows_build_evidence(profile)
+        if "provisioning_sha256" in profile and not is_sha256(profile["provisioning_sha256"]):
+            raise ValueError("UTM provisioning receipt requires a full lowercase SHA-256")
+    else:
+        validate_machine(profile)
     roots = {}
     for key in GUEST_ROOT_FIELDS:
         try:

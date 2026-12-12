@@ -16,13 +16,13 @@ Install [VM Runner](../README.md#install) for normal operation. Use the
 [development checks](../README.md#develop-vm-runner) when working from a checkout.
 Install only the host tools for the jobs you will run:
 
-| Use                                          | Host tools                                          |
-| -------------------------------------------- | --------------------------------------------------- |
-| Checkout and checks                          | Git and `mise` for Python and check tools.          |
-| Actions management and private source export | Authenticated `gh`.                                 |
-| macOS workers                                | Native Tart on Apple Silicon.                       |
-| Rebuild macOS bases                          | Pinned Xcode; Packer only for the macOS 26 restore. |
-| Windows workers                              | Parallels Desktop and `prlctl`.                     |
+| Use                                          | Host tools                                                          |
+| -------------------------------------------- | ------------------------------------------------------------------- |
+| Checkout and checks                          | Git and `mise` for Python and check tools.                          |
+| Actions management and private source export | Authenticated `gh`.                                                 |
+| macOS workers                                | Native Tart on Apple Silicon.                                       |
+| Rebuild macOS bases                          | Pinned Xcode; Packer only for the macOS 26 restore.                 |
+| Windows workers                              | UTM and its `utmctl` CLI. Existing Parallels profiles use `prlctl`. |
 
 Set `host.tart` to the native [Tart executable](https://github.com/openai/tart/releases/tag/2.41.1).
 The Apple base builders require this exact 2.41.1 release and its guest-agent
@@ -66,17 +66,17 @@ The example puts state, leases and receipts under
 `~/Library/Application Support/vm-runner/state`. Keep this directory on internal
 storage. Actions and direct verification must share its exact path. The example
 Tart inventory is `~/.tart`; an Apple build uses the `tart/` directory under its
-work directory. Windows storage is set separately by the Parallels profile's
+work directory. Windows storage is set separately by the Windows profile's
 `home`.
 
 On an existing host, retain its configured state path when upgrading or renaming
 the controller. A new package name or example default does not create a separate
 execution domain for the same VMs.
 
-Keep only the profiles and host resources you intend to use. A Parallels-only
-configuration needs `host.state` and `host.prlctl`, without Tart paths or tools.
-Set each Parallels profile's `os_build` to the integer Windows build number
-expected in its configured baseline.
+Keep only the profiles and host resources you intend to use. A UTM-only
+configuration needs `host.state` and `host.utmctl`, without Tart paths or tools.
+Existing Parallels profiles use `host.prlctl`. Set each Windows profile's
+`os_build` to the integer Windows build measured in its base.
 Local verification needs neither repository enrollment nor Actions runner assets;
 omit `repositories` and `runner` when using only `verify-workspace` or `probe`.
 
@@ -86,7 +86,7 @@ Export absolute paths before running the controller or generating its LaunchAgen
 
 ```sh
 export TART_HOME='/Volumes/CI Storage/Tart'
-export VM_RUNNER_WINDOWS_VM_HOME='/Volumes/CI Storage/Parallels/Windows 11.pvm'
+export VM_RUNNER_WINDOWS_VM_HOME='/Volumes/CI Storage/UTM/Windows 11.utm'
 ```
 
 The generated LaunchAgent records only the path variables that the configuration
@@ -191,8 +191,8 @@ vm-runner --config local.toml recover
 
 `serve --once` processes one currently queued eligible job and exits; without an
 eligible job it exits immediately. `serve` waits for more jobs. Stop with Ctrl-C
-or SIGTERM; the controller stops its worker, deletes a Tart clone or restores the
-designated Windows baseline, and deregisters its runner. SIGKILL/power loss requires
+or SIGTERM. The controller stops its worker, discards the Tart or UTM clone or
+restores the designated Parallels baseline, and deregisters its runner. SIGKILL/power loss requires
 `recover` (also run before every serve/probe). Local jobs additionally publish a
 durable `local-job.json` pointer before creating a VM. A new local job or controller
 recovery cleans up a dead owner through that exact receipt; changed identities or
@@ -331,10 +331,10 @@ failure, with probe diagnostics in `vm.log`.
 
 If a controller dies during a Windows Actions job, recovery checks the exact
 GitHub job, run attempt, commit and runner. For a verified terminal job, it can
-retain enabled artifacts before restoring the VM if the recorded guest runner
+retain enabled artifacts before cleaning up the VM if the recorded guest runner
 is also verified to have exited. Recovery limits the transfer to three minutes
 and preserves the server conclusion if artifacts cannot be retained. It then
-restores the baseline and removes the runner.
+discards the UTM clone or restores the Parallels baseline and removes the runner.
 
 See [Windows transport and acceptance](WINDOWS-TRANSPORT.md) for guest runner
 ownership, loss recovery, and the opt-in lifecycle fixture.
@@ -486,6 +486,63 @@ lifecycle checks; the Apple 27 recipe installs Xcode. Follow the
 [readiness checks](#start-and-recover-the-controller) before enabling a profile.
 
 ### Windows ARM64
+
+#### UTM worker
+
+Use a dedicated, registered [UTM](https://getutm.app/) QEMU VM with hardware
+virtualization, Windows 11 ARM64, UEFI, TPM 2.0 and an activated Windows license.
+Install UTM Guest Tools and verify that the guest agent runs. Set `host.utmctl`
+to the executable in the UTM app bundle, normally
+`/Applications/UTM.app/Contents/MacOS/utmctl`. Open UTM as the controller user
+and complete any macOS Automation prompts before unattended use.
+
+Use a Windows account reserved for this VM and configure it to reach an unlocked
+console when the VM boots. VM Runner waits for the console and installs its
+command bridge only inside the job clone. Prepare native ARM64 `python.exe` and
+`pythonw.exe` in `tools_root/python` as described in the
+[Windows provisioning recipe](../provisioning/windows/README.md). Keep the
+configured `work_root` present and empty. Keep `workspace_root` short, for
+example `C:\w`, and empty if present. Prepare Git, Rust, .NET and MSVC for jobs
+that use them. Do not save project sources or runner credentials in the base.
+
+Before shutdown, remove the installer and Guest Tools media, keeping only
+internal writable QCOW2 disks without backing images. Disable directory sharing,
+clipboard sharing, USB sharing and audio. Remove custom QEMU arguments. Select
+emulated networking without port forwarding. The stopped bundle must retain its
+EFI and TPM data and belong to the controller user. Keep day-to-day interactive
+work in a separate VM.
+
+Find the stopped VM's UUID with `utmctl list`, then inspect its registered
+identity and full bundle digest from the reviewed VM Runner environment:
+
+```sh
+python3 -m vm_runner.utm "$vm_id"
+```
+
+Use the reported `vm_id`, `vm_name`, `home` and `baseline` in the UTM profile.
+The ID is a lowercase UUID, `home` is the canonical absolute `.utm` path, and
+`baseline` is the digest of the stopped bundle, including EFI and TPM files.
+Set `dedicated = true` for names without the `vm-runner-` prefix. Set
+`clone_timeout` if the default 1800 seconds is insufficient. For a toolchain
+profile, record `provisioning_sha256` and follow the
+[build evidence procedure](LOCAL-VERIFICATION.md#seal-a-windows-baseline-with-build-evidence).
+
+Start from the disabled `[profiles.windows-11]` block in the
+[bundled example](../vm_runner/config.example.toml). Use the inspector's fields
+and the actual guest paths and build number.
+
+Each job uses a fresh clone and leaves the base stopped. VM Runner verifies the
+clone's registered identity and isolation settings, then removes the clone and
+checks the original base digest during cleanup. Run `probe windows-11` using the
+candidate configuration, followed by a representative local job. Before
+switching an enrolled controller, verify the intended Actions job and its
+cleanup. Use the same state directory and the
+[idle release switch procedure](CONTROLLER-RELEASE.md#switch-an-idle-host).
+
+#### Existing Parallels worker
+
+Recover existing Parallels leases with their original host profile and `prlctl`.
+The existing configuration can remain in service while validating a UTM base.
 
 Use a **dedicated Parallels VM** with stable hardware identity, a licensed and
 activated OS, installed tools and a clean, powered-off baseline. Use a

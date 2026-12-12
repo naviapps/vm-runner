@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from . import local
 from .artifacts import MAXIMUM_BYTES, copy_with_digest
 from .guest_environment import guest_environment, reject_reserved_environment
+from .providers import VM_PROVIDERS, WINDOWS_PROVIDERS
 from .sources import _offline_git, validate_archive
 from .tart import Tart
 from .vm import DEFAULT_JOB_TIMEOUT
@@ -502,8 +503,8 @@ def verify_workspace(
     ):
         raise ValueError("--expect-content-sha256 requires a lowercase SHA-256 digest")
     selected = copy.deepcopy(config["profiles"][profile])
-    windows = selected.get("provider", "tart") == "parallels"
-    if selected.get("provider", "tart") not in {"tart", "parallels"}:
+    windows = selected.get("provider", "tart") in WINDOWS_PROVIDERS
+    if selected.get("provider", "tart") not in VM_PROVIDERS:
         raise ValueError("Unsupported local VM provider")
     if type(guest_offline) is not bool or guest_offline and windows:
         raise ValueError("--guest-offline requires Tart")

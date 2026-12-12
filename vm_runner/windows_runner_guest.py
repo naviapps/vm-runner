@@ -136,6 +136,9 @@ def launch(spec):
     plain(directory / "run.cmd")
     source = spec.pop("source")
     secret = spec.pop("secret")
+    breakaway = spec.pop("breakawayFromJob", True)
+    if type(breakaway) is not bool:
+        raise ValueError("Invalid Windows runner process flags")
     if hashlib.sha256(source.encode()).hexdigest() != spec["sourceSHA256"]:
         raise ValueError("Runner supervisor checksum differs")
     control = directory / ".runner-control"
@@ -155,6 +158,9 @@ def launch(spec):
     except FileNotFoundError:
         with configuration.open("x", encoding="utf-8") as stream:
             stream.write(_GIT_CONFIGURATION)
+    flags = subprocess.DETACHED_PROCESS
+    if breakaway:
+        flags |= subprocess.CREATE_BREAKAWAY_FROM_JOB
     with (control / "runner.log").open("xb") as output:
         child = subprocess.Popen(
             [sys.executable, "-I", str(helper), "supervise"],
@@ -163,7 +169,7 @@ def launch(spec):
             stderr=output,
             cwd=directory,
             close_fds=True,
-            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+            creationflags=flags,
         )
     # The only copy of the JIT input passed to the detached supervisor is this
     # private anonymous pipe. The helper, owner, argv and state contain no JIT.

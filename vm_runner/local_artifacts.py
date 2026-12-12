@@ -13,6 +13,7 @@ import zlib
 from pathlib import PurePosixPath
 
 from .artifacts import MAXIMUM_BYTES
+from .providers import WINDOWS_PROVIDERS
 from .windows_local_guest import source_members
 
 CHUNK_BYTES = 1024 * 1024
@@ -188,18 +189,15 @@ def verify_artifact_archive(directory, record, *, members=()):
     if not isinstance(artifact, dict):
         raise ValueError("No retained artifact archive is recorded")
     backend = record.get("backend")
-    filename = (
-        {"tart": "guest-results.tar", "parallels": "artifacts.zip"}.get(backend)
-        if isinstance(backend, str)
-        else None
-    )
+    windows = isinstance(backend, str) and backend in WINDOWS_PROVIDERS
+    filename = "artifacts.zip" if windows else "guest-results.tar" if backend == "tart" else None
     size, expected = artifact.get("bytes"), artifact.get("sha256")
     if (
         filename is None
         or artifact.get("file") != filename
         or type(size) is not int
         or size <= 0
-        or backend == "parallels"
+        or windows
         and size > MAXIMUM_BYTES
         or not isinstance(expected, str)
         or not re.fullmatch(r"[a-f0-9]{64}", expected)
@@ -233,7 +231,7 @@ def verify_artifact_archive(directory, record, *, members=()):
         # Tar iteration stops at the end marker; the raw archive digest also covers its padding.
         if reader.finish() != expected:
             raise ValueError("Retained artifact archive SHA-256 differs from the receipt")
-        if backend == "parallels" and requested:
+        if windows and requested:
             found = _zip_member_digests(descriptor, set(requested))
         verified = []
         for name, parts in zip(members, requested):

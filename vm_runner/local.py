@@ -21,6 +21,7 @@ from pathlib import Path
 from .artifacts import copy_with_digest, staged_output, synced_artifact_output
 from .local_artifacts import tart_artifact_members
 from .parallels import Parallels
+from .providers import VM_PROVIDERS, WINDOWS_PROVIDERS
 from .state import (
     LOCAL_RECEIPT_IDENTITY_FIELDS,
     ExecutionInterrupted,
@@ -263,12 +264,20 @@ def recover_local(host):
             if log_path.exists() or log_path.is_symlink():
                 _owned_path(log_path)
             with log_path.open("ab") as log:
-                factory = Parallels if receipt["backend"] == "parallels" else TartVM
+                factory = _local_provider(receipt["backend"])
                 vm = factory(host, receipt["vmProfile"], receipt, save, log)
                 with phase(receipt, "cleanup-vm"):
                     vm.cleanup()
     if receipt["state"] != "finished":
         raise RuntimeError("Local cleanup incomplete: " + receipt["cleanupError"])
+
+
+def _local_provider(provider):
+    if provider == "utm":
+        from .windows_utm import UTMWindows
+
+        return UTMWindows
+    return Parallels if provider == "parallels" else TartVM
 
 
 def execute_job(
@@ -296,19 +305,19 @@ def execute_job(
     digest_owner_identity preserves exact owner matching without persisting its argv.
     """
     provider = profile.get("provider", "tart")
-    if provider not in ("tart", "parallels"):
+    if provider not in VM_PROVIDERS:
         raise ValueError("Unsupported local VM provider")
     if type(guest_offline) is not bool or guest_offline and provider != "tart":
         raise ValueError("Guest offline mode requires an explicit boolean and Tart")
     if type(digest_owner_identity) is not bool or digest_owner_identity and provider != "tart":
         raise ValueError("Digesting the owner identity requires an explicit boolean and Tart")
     settings = local_host_settings(host, provider)
-    if provider == "parallels":
+    if provider in WINDOWS_PROVIDERS:
         from .local_windows import WindowsSession, validate
 
         validate(host, profile)
         if clone_source is not None:
-            raise ValueError("Prepared Tart clones cannot be used with Parallels")
+            raise ValueError("Prepared Tart clones cannot be used for Windows")
     else:
         validate_tart_source(profile, clone_source)
         validate_tart_resources(profile)
@@ -363,8 +372,8 @@ def execute_job(
             vm = None
             session = None
             try:
-                factory = provider_factory or (Parallels if provider == "parallels" else TartVM)
-                if provider == "parallels":
+                factory = provider_factory or _local_provider(provider)
+                if provider in WINDOWS_PROVIDERS:
                     vm = factory(host, profile, receipt, save, log)
                     session = WindowsSession(directory, receipt, save, vm, log)
                 else:
@@ -384,7 +393,7 @@ def execute_job(
                             vm.start(guest_offline=True)
                         else:
                             vm.start()
-                    if provider == "parallels":
+                    if provider in WINDOWS_PROVIDERS:
                         with phase(receipt, "inspect-guest"):
                             receipt["guest"] = vm.info()
                     receipt["state"] = "running"

@@ -1,9 +1,11 @@
 # Prepare an activated Windows ARM64 worker
 
-Use an existing dedicated Parallels candidate with Windows 11 ARM64 installed
-and activated. Complete the [Windows isolation, login and Parallels setup](../../docs/OPERATIONS.md#windows-arm64)
-first. The recipe checks the OS build in [toolchain.toml](toolchain.toml), takes
-no product key and leaves the enrolled worker unchanged.
+Prepare a dedicated Windows 11 ARM64 UTM candidate with an activated Windows
+license and working UTM Guest Tools. Follow the
+[Windows login and isolation setup](../../docs/OPERATIONS.md#utm-worker).
+The recipe checks the OS build in [toolchain.toml](toolchain.toml), takes no
+product key and leaves the enrolled worker unchanged. The same recipe also
+supports an existing dedicated Parallels candidate.
 
 Stage the pinned inputs from a VM Runner checkout with Python 3.11 or later.
 From an existing Windows Python installation:
@@ -98,13 +100,16 @@ $receipt = 'C:\vm-runner\tools\windows-provisioning.json'
 A version 1 receipt contains no recorded target capabilities. Older version 2
 receipts may contain only the developer-shell and standard-library checks. See
 [baseline sealing and offline verification](../../docs/LOCAL-VERIFICATION.md#seal-a-windows-baseline-with-build-evidence)
-to bind the build checks to a selected VM and snapshot.
+to bind the build checks to the selected UTM bundle or Parallels snapshot.
 
 If an installer fails, inspect the failure before reusing any partially prepared
 paths. If the candidate already has the exact Build Tools,
 `-UseInstalledBuildTools` verifies them and skips the installer. Disconnect
 setup media and follow the [profile setup and acceptance steps](../../docs/OPERATIONS.md#windows-arm64)
-to record the powered-off baseline, probe it and verify the candidate.
+to record the stopped base, probe it and verify the candidate. For UTM, record
+the stopped bundle digest separately and set `provisioning_sha256` to the
+provisioning receipt's file digest printed above. VM Runner stages its command
+bridge inside each clone.
 
 An offline Build Tools install additionally needs a separately prepared
 [Microsoft layout](https://learn.microsoft.com/en-us/visualstudio/install/create-a-network-installation-of-visual-studio).

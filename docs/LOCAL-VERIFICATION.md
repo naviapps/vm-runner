@@ -246,14 +246,11 @@ archives may be prewarmed only after checking the selected lockfile checksums.
 Project outputs belong in their source/toolchain-bound developer workspace.
 
 For Windows, follow the [baseline setup and acceptance requirements](OPERATIONS.md#windows-arm64).
-Before sealing, disconnect setup media. Parallels device edits can reset omitted
-settings: include `--auto-share-gamepad off` when changing media and verify all
-isolation settings after every edit. Never relax the provider guard to accept drift.
-`session.vm.publish_baseline(name, description)` checks the owned guest against
-the baseline policy, stops it and checks policy again before creating the
-powered-off snapshot. It returns the new UUID without adopting it. Retain the
-prior accepted baseline until native acceptance passes. Source-only caches and
-public tool bases have separate provenance and must not be interchanged.
+Before sealing a UTM base, remove setup media and shut down the dedicated VM.
+Inspect the stopped bundle and record its digest with the
+[Windows build evidence procedure](#seal-a-windows-baseline-with-build-evidence).
+Keep the prior verified base until native acceptance passes. Keep source-only
+caches separate from public tool bases.
 
 `tools_root/cargo-home` holds the worker-local public Cargo cache; cleanup discards
 all job changes. macOS additionally exposes its prepared Python, Rust, Node and
@@ -266,7 +263,7 @@ wrapper may use `VM_RUNNER_PATH` to select a source checkout to import and
 `VM_RUNNER_CONFIG` to select a settings file. Both variables belong to the wrapper.
 
 `vm_runner.local.execute_job` runs caller-defined local work with the same
-`state.Lease` and existing Tart or designated Parallels lifecycle used by Actions.
+`state.Lease` and provider lifecycle used by Actions.
 Supply the host's exact absolute state directory and explicit provider resources.
 When an Actions controller is present, use its same state directory. An active
 native execution prevents local execution before result creation or VM operations;
@@ -274,8 +271,8 @@ an idle polling daemon does not occupy that lease. The local API
 never stops or restarts the controller and does not read `local.toml` or use GitHub
 authentication.
 
-The command-line entry point below selects Tart. The Python API also selects the
-existing Windows backend with `profile["provider"] = "parallels"`.
+The Python module command below selects Tart. Use `profile["provider"] = "utm"`
+with the Python API for the [Windows configuration](#local-windows-arm64-acceptance).
 
 ```sh
 python3 -m vm_runner.local \
@@ -370,7 +367,7 @@ extracted the transferred ZIP. The project supplies its own build and test evide
 On Tart, `--expect-source-sha256` compares `payloadSHA256` for an App run or
 `contentSha256` for a direct workspace. Use the prepared App archive digest or
 the workspace content digest used with `verify-workspace --expect-content-sha256`.
-On Parallels, the option requires a completed upload and compares
+On Windows, the option requires a completed upload and compares
 `sourceArchive.sha256` from the transferred ZIP, including when the receipt
 contains App or workspace source context. The workspace provenance fingerprint
 also includes Git metadata and differs from the workspace content digest.
@@ -394,7 +391,7 @@ Successful recovery clears the active cleanup error. The phase list keeps
 failed cleanup attempts, and the recovered job retains its failing exit code.
 
 To check a retained archive, add `--verify-artifact-archive`. It streams the
-job directory's `guest-results.tar` (Tart) or `artifacts.zip` (Parallels), checks
+job directory's `guest-results.tar` (Tart) or `artifacts.zip` (Windows), checks
 its recorded size and SHA-256, and includes the verified `artifactArchive`
 descriptor in the JSON. A missing archive or mismatch fails the command.
 It works on failed jobs that retained an archive.
@@ -423,8 +420,31 @@ paths. Pass the copied receipt explicitly with `--verify-artifact-member`.
 
 The Windows bootstrap records its verified native ARM64 MSVC host and the
 ARM64 and x64 build targets in `ToolsRoot\windows-provisioning.json`.
-Record the file SHA-256 during the trusted provisioning session. Pass that
-recorded lowercase digest to the publication operation for the owned guest.
+Record the file's lowercase SHA-256 during the trusted provisioning session.
+
+#### UTM bundle
+
+Follow the [UTM setup](OPERATIONS.md#utm-worker) to shut down the base and obtain
+its exact UUID and bundle SHA-256. Set that digest as `baseline` and the file
+digest as `provisioning_sha256` in the UTM profile. Run a representative local
+job with the profile and retain its `lease.json`. VM Runner checks the provisioning
+receipt in the clone, records the evidence and rechecks the stopped base after
+removing the clone. Verify the retained lease against its expected build target:
+
+```sh
+python3 -B -m vm_runner.local_receipt /path/to/finished-job/lease.json \
+  --expect-executed-windows-build "$vm_id" "$baseline_sha256" x86_64-pc-windows-msvc
+```
+
+Keep the base stopped when it is enrolled. If you change its tools or settings,
+inspect the updated bundle and record new evidence before using it for Actions.
+
+#### Existing Parallels snapshot
+
+Pass the recorded provisioning digest to the publication operation for the
+owned Parallels guest. Before publication, disconnect setup media and verify
+isolation settings. When using `prlctl` to change media, include
+`--auto-share-gamepad off` because device edits can reset omitted settings.
 
 ```python
 baseline = session.vm.publish_baseline(
@@ -450,15 +470,18 @@ with the same arguments to require that execution evidence. Older baselines
 sealed without target checks have unknown capabilities. Run the product gate
 for the app and package results.
 
+#### Require build evidence
+
 For a baseline staged with `--include-dotnet-x64`, the summary reports the
 checked SDK version as `dotnetX64`. Add `--expect-dotnet-x64` to either Windows
 build expectation to require that exact SDK version on the selected baseline.
 The check fails if the version differs or the retained evidence has no x64 SDK.
-Set `dotnet_version` to the SDK version required by the caller.
+Use the UTM bundle digest or Parallels snapshot UUID as `baseline_id`. Set
+`dotnet_version` to the SDK version required by the caller.
 
 ```sh
 python3 -B -m vm_runner.local_receipt /path/to/finished-job/lease.json \
-  --expect-executed-windows-build "$vm_id" "$snapshot_id" x86_64-pc-windows-msvc \
+  --expect-executed-windows-build "$vm_id" "$baseline_id" x86_64-pc-windows-msvc \
   --expect-dotnet-x64 "$dotnet_version"
 ```
 
@@ -475,8 +498,8 @@ target = "x86_64-pc-windows-msvc"
 ```
 
 For `execute_job`, pass the same `build_evidence` mapping in the profile.
-Admission checks the finished lease, VM identity, powered-off snapshot ID,
-guest OS build and tool/work paths before restoring the baseline. The new
+Admission checks the finished lease, VM identity, baseline identifier,
+guest OS build and tool/work paths before starting a worker. The new
 job receipt records the checked target and lease, provisioning and bundle digests
 under `windowsBuildEvidence`. An unavailable or mismatched lease blocks new
 jobs using that profile. Recovery of a previously claimed VM uses the original
@@ -486,8 +509,8 @@ job receipt.
 
 Pass explicit host and profile dictionaries to `execute_job` for a
 [prepared Windows ARM64 worker](OPERATIONS.md#windows-arm64). The host dictionary
-requires `state` and `prlctl`. Local jobs use the same VM checks and snapshot
-restoration as Actions jobs.
+requires `state` and `utmctl`. Local jobs use the same UTM clone checks and
+cleanup as Actions jobs.
 
 The host owner fills in the following JSON descriptor with the designated VM's
 identity and paths. Use separate, non-nested work, workspace and tools roots.
@@ -497,14 +520,15 @@ identity and paths. Use separate, non-nested work, workspace and tools roots.
 {
   "host": {
     "state": "/absolute/path/to/controller-state",
-    "prlctl": "/absolute/path/to/prlctl"
+    "utmctl": "/Applications/UTM.app/Contents/MacOS/utmctl"
   },
   "profile": {
-    "provider": "parallels",
-    "vm_id": "REPLACE_WITH_DESIGNATED_UUID",
+    "provider": "utm",
+    "vm_id": "00000000-0000-0000-0000-000000000000",
     "vm_name": "vm-runner-windows-11-arm64",
-    "home": "/absolute/path/to/designated.pvm",
-    "baseline": "{REPLACE_WITH_POWERED_OFF_BASELINE_UUID}",
+    "home": "/absolute/path/to/designated.utm",
+    "dedicated": true,
+    "baseline": "REPLACE_WITH_STOPPED_BUNDLE_SHA256",
     "os_build": 26300,
     "tools_root": "C:\\vm-runner\\tools",
     "work_root": "C:\\vm-runner\\work",
@@ -613,7 +637,14 @@ It contains a fixed `kind` (`exit` or `timeout`) and the numeric `exitStatus` fo
 an exit. Use the [local Windows observation contract](WINDOWS-TRANSPORT.md#local-native-commands)
 when a response is lost.
 
-The runner saves `windowsStopAttempt` before submitting the Parallels stop and
+UTM records `baseIdentity` before starting its clone attempt, then records the
+owned clone as `vmIdentity` before starting it. When cleanup succeeds,
+`discardedWindowsClone` identifies the removed clone and `cleanBaseline`
+contains the verified digest of the original stopped base. An ambiguous clone
+attempt or unconfirmed stop or removal leaves a recovery receipt. Use the
+original recorded identities when inspecting the outcome.
+
+For existing Parallels leases, the runner saves `windowsStopAttempt` before submitting the Parallels stop and
 records its outcome in the lease receipt. It observes the same VM for up to
 180 seconds to confirm it is stopped and the recorded process has exited
 before restoring the pinned baseline. Read-only probes are individually
@@ -659,7 +690,7 @@ Set `allow_download=True` to stage a job-private SDK when no installed x64 SDK
 is available. The resolver uses the exact pinned version for both installed and
 downloaded SDKs. It verifies the Microsoft archive and bounds extraction under
 the leased work directory.
-Baseline restoration discards the staged SDK after artifact collection, including
+Worker cleanup discards the staged SDK after artifact collection, including
 when a resident helper still holds files open. Save the returned receipt in the
 job's `artifacts` directory to retain the selected executable hash, SDK version,
 and source. A staged download also records the verified archive hash. These

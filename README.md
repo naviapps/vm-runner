@@ -1,9 +1,10 @@
 # VM Runner
 
 Run a project's commands inside an isolated macOS or Windows VM, then collect its
-results and restore or discard the worker. VM Runner runs on an Apple Silicon Mac using
-Tart or a dedicated Parallels machine. It needs Python 3.11.4 or later and has no
-Python runtime dependencies.
+results and clean up the worker. VM Runner runs on an Apple Silicon Mac, using
+Tart for macOS and UTM for Windows ARM64. Existing Parallels profiles can continue
+running while a UTM replacement is verified. VM Runner needs Python 3.11.4 or
+later and has no Python runtime dependencies.
 
 Local verification takes any Git workspace and explicit command. GitHub Actions
 integration registers a one-job worker for an enrolled repository and workflow;
@@ -46,7 +47,8 @@ Verify the installation.
 The examples below use `vm-runner` from that environment's `bin/` directory. You
 can use its absolute path or activate the environment for an interactive shell.
 Installation does not create a VM, register a runner or install a background
-service. Tart, Parallels CLI and GitHub CLI are used by their selected integrations.
+service. The selected integrations use Tart, `utmctl` and GitHub CLI. Existing
+Parallels profiles require `prlctl`.
 
 ## Run an independent project
 
