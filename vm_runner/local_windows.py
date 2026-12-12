@@ -12,7 +12,12 @@ from functools import partial
 from pathlib import Path, PureWindowsPath
 
 from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, copy_with_digest
-from .guest_environment import environment_values, validate_guest_path, windows_path
+from .guest_environment import (
+    environment_values,
+    validate_guest_path,
+    windows_path,
+    windows_tool_path,
+)
 from .parallels import (
     private_directory_acl,
     python_stdin_script,
@@ -26,7 +31,8 @@ from .windows_local_guest import (
     source_members,
 )
 
-GUEST_ROOT_FIELDS = ("tools_root", "work_root", "workspace_root")
+REQUIRED_GUEST_PATHS = ("python", "work_root", "workspace_root")
+OPTIONAL_GUEST_PATHS = ("git", "runner_cache", "tools_root")
 GUEST_SOURCE = Path(__file__).with_name("windows_local_guest.py")
 SOURCE_UPLOAD_TIMEOUT = 300
 
@@ -52,23 +58,31 @@ def _source_snapshot(payload, *, deadline=None):
 
 
 def validate(host, profile):
-    """Validate static settings and return the normalized guest roots."""
+    """Validate static settings and return the normalized guest paths."""
     if not Path(host["prlctl"]).is_absolute():
         raise ValueError("Parallels executable must be absolute")
     validate_machine(profile)
-    roots = {}
-    for key in GUEST_ROOT_FIELDS:
+    paths = {}
+    for key in REQUIRED_GUEST_PATHS + OPTIONAL_GUEST_PATHS:
+        if key in OPTIONAL_GUEST_PATHS and key not in profile:
+            continue
         try:
-            roots[key] = windows_path(profile.get(key))
+            paths[key] = windows_path(profile.get(key))
         except ValueError as error:
             raise ValueError(f"{key}: {error}") from error
-    paths = [PureWindowsPath(root) for root in roots.values()]
-    if any(
-        a.is_relative_to(b) or b.is_relative_to(a)
-        for index, a in enumerate(paths)
-        for b in paths[index + 1 :]
-    ):
-        raise ValueError("Windows tools, work and workspace roots must not overlap")
+    work, workspace = (PureWindowsPath(paths[key]) for key in ("work_root", "workspace_root"))
+    if work.is_relative_to(workspace) or workspace.is_relative_to(work):
+        raise ValueError("Windows work and workspace roots must not overlap")
+    for key in ("python", *OPTIONAL_GUEST_PATHS):
+        if key not in paths:
+            continue
+        path = PureWindowsPath(paths[key])
+        if key in ("python", "git") and path.suffix.lower() != ".exe":
+            raise ValueError(f"{key}: Windows tools require an absolute .exe path")
+        if any(
+            path.is_relative_to(root) or root.is_relative_to(path) for root in (work, workspace)
+        ):
+            raise ValueError(f"{key}: Windows tools must not overlap work or workspace roots")
     validate_guest_path(profile.get("path", []))
     for key in ("boot_timeout", "job_timeout"):
         timeout = profile.get(key, 300)
@@ -76,7 +90,7 @@ def validate(host, profile):
             raise ValueError(
                 f"{key}: Windows execution deadlines must be integers from 1 to 86400 seconds"
             )
-    return roots
+    return paths
 
 
 class WindowsSession:
@@ -336,7 +350,7 @@ class WindowsSession:
                     "argv": [executable, *command[1:]],
                     "cwd": directory,
                     "environment": environment,
-                    "path": self.vm.profile.get("path", []),
+                    "path": windows_tool_path(self.vm.profile),
                     "timeout": timeout,
                     "input": base64.b64encode(input).decode() if input is not None else None,
                 },

@@ -67,6 +67,8 @@ class WorkspaceTests(unittest.TestCase):
                     "home": str(self.root / "fixture.pvm"),
                     "os_build": 26300,
                     "tools_root": r"C:\Tools",
+                    "python": r"C:\Tools\python\python.exe",
+                    "git": r"C:\Tools\git\cmd\git.exe",
                     "work_root": r"C:\jobs",
                     "workspace_root": r"C:\w",
                 },

@@ -332,7 +332,7 @@ restoring the guest. Only a complete archive is published; an existing destinati
 including a symbolic link, is never replaced. Transfers are limited to 64 MiB. The host never extracts or
 executes those guest outputs. This is local retention, not a GitHub artifact upload
 or proof that a particular packaged runtime passed acceptance.
-Windows collection requires the provisioned Python runtime under `tools_root`;
+Windows collection uses the executable configured as `python`;
 it supports long paths and hidden files, rejects links and transfers bounded chunks.
 The ZIP clamps modification times to its supported date range while leaving the
 original files untouched.
@@ -383,8 +383,8 @@ archives against the configured digest and repairs a mismatched cache with a
 verified download. An interrupted download or a mismatched replacement leaves the
 existing cache file in place.
 
-Prepared guests can supply the official archive at `tools_root/runner-cache/<sha256>.zip`
-(Windows) or `.tar.gz` (macOS). A hit avoids transfer from the host, but the worker
+Prepared guests can supply the official archive at `runner_cache\<sha256>.zip`
+on Windows or `tools_root/runner-cache/<sha256>.tar.gz` on macOS. A hit avoids transfer from the host, but the worker
 still copies the archive into a fresh private job directory and verifies its hash
 before extraction. Only an absent guest cache allows transfer; an unsafe or corrupt
 guest cache fails. Runner registration is ephemeral for every Actions job.
@@ -561,18 +561,24 @@ control. An early PowerShell response alone does not make the desktop ready.
 The controller checks the native session; it does not unlock
 Windows or change passwords, lock or sleep policies. It keeps the system awake
 only for the lifetime of a job. Install [Python for Windows ARM64](https://www.python.org/downloads/windows/)
-at `tools_root\python\python.exe` for the transport helpers. For private-source
-delivery or workflows that use Git, install [Git for Windows](https://gitforwindows.org/)
-at `tools_root\git\cmd\git.exe`. With the example profile, create empty work and
-workspace directories and verify that Python runs natively.
+and set `python` to its absolute executable path in the profile. For offline Git
+source delivery, install [Git for Windows](https://gitforwindows.org/) and set
+`git` to the executable's absolute path. Local checks without Git sources need
+only Python. With the example profile, create empty work and workspace directories
+and verify that Python runs natively.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path 'C:\vm-runner\work', 'C:\w'
-& 'C:\vm-runner\tools\python\python.exe' -I -c "import platform; assert platform.machine().lower() in ('arm64', 'aarch64')"
+& 'C:\Tools\Python\python.exe' -I -c "import platform; assert platform.machine().lower() in ('arm64', 'aarch64')"
 ```
 
-Windows workspace checks and Actions jobs prepend the baseline Python and Git
-directories. Install any additional tools the project requires and use the
+When upgrading an existing profile, complete any pending recovery with its
+previous controller first. Set `python` to the existing `python.exe`, and set
+`git` and `runner_cache` to their existing paths if you use them. Keep
+`tools_root` only if your local commands use the `{tools_root}` placeholder.
+
+Windows workspace checks and Actions jobs prepend the configured Python and, when
+present, Git directories. Install any additional tools the project requires and use the
 profile's `path` and `environment` for local and Actions jobs. For example,
 this profile adds an operator-installed bin directory and enables Python UTF-8
 mode for project commands.
@@ -601,6 +607,6 @@ The provider refuses a running machine or a changed identity and restores that
 same baseline after each job.
 Do not clone an active human VM or create a chain of job snapshots. Run
 `vm-runner --config local.toml probe windows-11` to check the transport Python
-at the configured `tools_root`. Run the [independent project example](../examples/minimal/README.md)
+at the configured `python` path. Run the [independent project example](../examples/minimal/README.md)
 or a representative local command before adopting a profile. For Actions use,
 also verify an actual self-hosted job.

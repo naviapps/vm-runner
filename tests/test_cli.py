@@ -387,19 +387,19 @@ prlctl = {json.dumps(str(root / "missing-prlctl"))}
             ("os_build = 26300\n", "", "profiles.windows-11: Windows os_build"),
             ("os_build = 26300", 'os_build = "26300"', "profiles.windows-11: Windows os_build"),
             (
-                r"tools_root = 'C:\vm-runner\tools'",
-                "tools_root = []",
-                "profiles.windows-11: tools_root:",
+                r"python = 'C:\Tools\Python\python.exe'",
+                "python = []",
+                "profiles.windows-11: python:",
             ),
             (
-                r"tools_root = 'C:\vm-runner\tools'",
-                r"tools_root = '\\example\share\tools'",
-                "profiles.windows-11: tools_root: Windows paths must be absolute local-drive paths",
+                r"python = 'C:\Tools\Python\python.exe'",
+                r"python = '\\example\share\python.exe'",
+                "profiles.windows-11: python: Windows paths must be absolute local-drive paths",
             ),
             (
                 r"workspace_root = 'C:\w'",
                 r"workspace_root = 'C:\vm-runner\work\source'",
-                "profiles.windows-11: Windows tools, work and workspace roots must not overlap",
+                "profiles.windows-11: Windows work and workspace roots must not overlap",
             ),
             (
                 'provider = "parallels"',

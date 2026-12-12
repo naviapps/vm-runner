@@ -176,7 +176,7 @@ vm_name = "vm-runner-windows"
 home = {json.dumps(str(self.root / "Windows.pvm"))}
 baseline = "{{22222222-2222-2222-2222-222222222222}}"
 os_build = 26300
-tools_root = 'C:\\tools'
+python = 'C:\\Python\\python.exe'
 work_root = 'C:\\work'
 workspace_root = 'C:\\w'
 """)

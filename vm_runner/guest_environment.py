@@ -88,6 +88,12 @@ def validate_guest_path(paths):
     return [windows_path(path) for path in paths]
 
 
+def windows_tool_path(profile):
+    tools = (PureWindowsPath(profile[key]).parent for key in ("python", "git") if key in profile)
+    paths = (*tools, *map(PureWindowsPath, validate_guest_path(profile.get("path", []))))
+    return [str(path) for path in dict.fromkeys(paths)]
+
+
 def environment_values(value):
     if not isinstance(value, dict) or any(
         not isinstance(key, str)

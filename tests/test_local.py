@@ -1319,6 +1319,7 @@ class LocalRecoveryTests(unittest.TestCase):
             "baseline": "{" + str(uuid.uuid4()) + "}",
             "os_build": 26300,
             "tools_root": r"C:\Tools",
+            "python": r"C:\Tools\python\python.exe",
             "work_root": r"C:\jobs",
             "workspace_root": r"C:\w",
         }

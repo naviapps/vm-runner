@@ -71,7 +71,11 @@ home = "~/Parallels/vm-runner-windows-11-arm64.pvm"
 # For a dedicated CI VM whose name does not start with vm-runner-, set dedicated = true.
 baseline = "{00000000-0000-0000-0000-000000000000}"
 os_build = 26300
-tools_root = 'C:\vm-runner\tools'
+python = 'C:\Tools\Python\python.exe'
+# Required only when installing offline Git sources.
+# git = 'C:\Tools\Git\cmd\git.exe'
+# Optional cache for the pinned GitHub runner archive.
+# runner_cache = 'C:\Tools\runner-cache'
 work_root = 'C:\vm-runner\work'
 workspace_root = 'C:\w'
 boot_timeout = 300

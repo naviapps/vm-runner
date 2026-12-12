@@ -40,7 +40,7 @@ On a configured Windows profile with a prepared Python, use:
 vm-runner --config /absolute/path/to/local.toml verify-workspace windows-11 \
   --workspace "$example_project" \
   --results /absolute/path/to/results \
-  -- '{tools_root}\python\python.exe' check.py --result '{artifacts}\sample.json'
+  -- 'C:\Tools\Python\python.exe' check.py --result '{artifacts}\sample.json'
 ```
 
 No GitHub Actions registration or repository enrollment is needed for local execution.

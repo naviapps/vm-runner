@@ -12,7 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
 
 from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, WINDOWS_ARCHIVE, store_chunks
-from .guest_environment import guest_environment, validate_guest_path, windows_profile_environment
+from .guest_environment import guest_environment, windows_profile_environment, windows_tool_path
 from .state import ExecutionInterrupted, process_identity
 from .vm import DEFAULT_BOOT_TIMEOUT
 from .windows_runner_guest import (
@@ -318,7 +318,7 @@ def private_directory_acl(*directories, failure="Private job ACL failed"):
 
 
 def transport_python(profile):
-    return PureWindowsPath(profile["tools_root"]) / "python/python.exe"
+    return PureWindowsPath(profile["python"])
 
 
 def python_stdin_script(profile, source, *, isolated):
@@ -740,20 +740,22 @@ class Parallels:
         content = Path(path).read_bytes()
         if hashlib.sha256(content).hexdigest() != digest:
             raise RuntimeError("Runner archive differs from its configured checksum")
-        cache = str(
-            PureWindowsPath(self.profile["tools_root"]) / "runner-cache" / (digest + ".zip")
-        )
-        checks = RUNNER_PATH_CHECK + "$h=" + quote(digest) + ";$c=" + quote(cache) + ";"
-        probe = (
-            checks + "if(Test-RunnerPath $c $false){Assert-RunnerArchive $c;'hit'}else{'missing'}"
-        )
-        cache_state = (
-            self._idempotent_powershell(probe, "runner cache inspection").stdout.decode().strip()
-        )
-        # Only absence permits a transfer; an invalid baseline cache is fatal.
-        if cache_state not in ("hit", "missing"):
-            raise RuntimeError("Unexpected runner cache inspection result")
-        cache_hit = cache_state == "hit"
+        checks = RUNNER_PATH_CHECK + "$h=" + quote(digest) + ";"
+        cache_hit = False
+        if cache_root := self.profile.get("runner_cache"):
+            cache = PureWindowsPath(cache_root) / (digest + ".zip")
+            checks += "$c=" + quote(cache) + ";"
+            probe = (
+                checks
+                + "if(Test-RunnerPath $c $false){Assert-RunnerArchive $c;'hit'}else{'missing'}"
+            )
+            cache_state = self._idempotent_powershell(
+                probe, "runner cache inspection"
+            ).stdout.strip()
+            # A configured cache must be valid. Only a missing archive permits a transfer.
+            if cache_state not in (b"hit", b"missing"):
+                raise RuntimeError("Unexpected runner cache inspection result")
+            cache_hit = cache_state == b"hit"
         payload = b"" if cache_hit else base64.b64encode(content)
         directory = str(PureWindowsPath(self.profile["work_root"]) / self.name)
         archive = directory + "\\runner.zip"
@@ -826,12 +828,7 @@ class Parallels:
             raise RuntimeError("Runner launch requires its exact unclaimed private job directory")
         self.verify()
         job = PureWindowsPath(directory)
-        tools = PureWindowsPath(self.profile["tools_root"])
-        paths = [
-            str(tools / "python"),
-            str(tools / "git/cmd"),
-            *validate_guest_path(self.profile.get("path", [])),
-        ]
+        paths = windows_tool_path(self.profile)
         environment = windows_profile_environment(self.profile.get("environment", {})) | {
             "GH_TOKEN": None,
             "GITHUB_TOKEN": None,
@@ -915,6 +912,8 @@ class Parallels:
         # share this provider and its single stop/restore boundary.
         from .local_windows import WindowsSession, _source_snapshot
 
+        if not (git := self.profile.get("git")):
+            raise ValueError("Windows profile git is required to install offline Git sources")
         if (
             directory != str(PureWindowsPath(self.profile["work_root"]) / self.name)
             or "sourceTransfer" in self.receipt
@@ -942,7 +941,7 @@ class Parallels:
             "lease": session.lease,
             "sha256": digest,
             "bytes": size,
-            "git": str(PureWindowsPath(self.profile["tools_root"]) / "git/cmd/git.exe"),
+            "git": git,
         }
         script = python_stdin_script(self.profile, RUNNER_SOURCE.read_bytes(), isolated=True)
         deadline, failures = time.monotonic() + 120, 0

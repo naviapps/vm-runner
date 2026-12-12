@@ -442,7 +442,7 @@ identity and paths. Use separate, non-nested work, workspace and tools roots.
     "home": "/absolute/path/to/designated.pvm",
     "baseline": "{REPLACE_WITH_POWERED_OFF_BASELINE_UUID}",
     "os_build": 26300,
-    "tools_root": "C:\\vm-runner\\tools",
+    "python": "C:\\Tools\\Python\\python.exe",
     "work_root": "C:\\vm-runner\\work",
     "workspace_root": "C:\\w",
     "boot_timeout": 300,
@@ -476,7 +476,7 @@ payload, results = Path(sys.argv[2]), Path(sys.argv[3])
 
 def operation(session):
     session.upload_archive(payload, timeout=300)
-    python = str(PureWindowsPath(configuration["profile"]["tools_root"]) / "python/python.exe")
+    python = configuration["profile"]["python"]
     session.execute([python, str(PureWindowsPath(session.guest) / "checks.py"),
                      "--results", session.artifacts],
                     cwd=session.guest, timeout=900,

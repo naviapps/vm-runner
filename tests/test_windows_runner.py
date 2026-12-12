@@ -22,7 +22,11 @@ class RunnerTransportTests(unittest.TestCase):
     def setUp(self):
         self.receipt = {"name": "vm-runner-fixture"}
         self.log = io.BytesIO()
-        profile = {"vm_id": "fixture", "tools_root": r"C:\tools", "work_root": r"C:\work"}
+        profile = {
+            "vm_id": "fixture",
+            "python": r"C:\tools\python\python.exe",
+            "work_root": r"C:\work",
+        }
         self.vm = Parallels(
             {"prlctl": "never-execute"}, profile, self.receipt, Mock(), io.BytesIO()
         )

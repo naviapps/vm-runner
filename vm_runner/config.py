@@ -6,7 +6,7 @@ import tomllib
 from pathlib import Path
 
 from .guest_environment import posix_profile_environment, posix_profile_path
-from .local_windows import GUEST_ROOT_FIELDS
+from .local_windows import OPTIONAL_GUEST_PATHS, REQUIRED_GUEST_PATHS
 from .local_windows import validate as validate_windows
 from .sources import manifest_path, valid_repository
 from .vm import (
@@ -38,7 +38,8 @@ PROVIDER_FIELDS = {
         "dedicated",
         "baseline",
         "os_build",
-        *GUEST_ROOT_FIELDS,
+        *REQUIRED_GUEST_PATHS,
+        *OPTIONAL_GUEST_PATHS,
     },
 }
 
@@ -276,11 +277,14 @@ def load(path, *, path_environment=None):
             _seconds(profile.get(key, default), f"{field}.{key}", 1, 86400)
     for _, identity in enabled_repositories(config):
         for name in identity["profiles"]:
-            platform = "windows" if profiles[name]["provider"] == "parallels" else "macos"
+            profile = profiles[name]
+            platform = "windows" if profile["provider"] == "parallels" else "macos"
             if platform not in runner:
                 raise ValueError(
                     f"Enabled Actions profiles require a pinned {platform} runner archive"
                 )
+            if platform == "windows" and identity.get("source_manifest") and "git" not in profile:
+                raise ValueError(f"profiles.{name}.git is required to install offline Git sources")
     return config
 
 

@@ -517,6 +517,8 @@ def verify_workspace(
         raise ValueError("--guest-offline requires Tart")
     if (sources is None) != (source_manifest is None):
         raise ValueError("--sources and --source-manifest must be supplied together")
+    if windows and sources is not None and not selected.get("git"):
+        raise ValueError("Windows profile git is required with --sources")
     if guest_stdin is not None and windows:
         raise ValueError("--guest-stdin requires Tart")
     expected_snapshot = None
@@ -577,8 +579,6 @@ def verify_workspace(
             or ".." in path_type(tools).parts
         ):
             raise ValueError("Guest tools_root must be absolute")
-        if windows:
-            paths = [str(path_type(tools) / "python"), str(path_type(tools) / "git/cmd"), *paths]
     selected["path"] = paths
     if not tools and any(
         "{tools_root}" in value

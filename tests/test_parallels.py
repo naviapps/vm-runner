@@ -34,6 +34,9 @@ class ParallelsTests(unittest.TestCase):
             "vm_name": "vm-runner-windows",
             "home": self.temporary.name,
             "baseline": "baseline",
+            "python": r"C:\tools\python\python.exe",
+            "git": r"C:\tools\git\cmd\git.exe",
+            "runner_cache": r"C:\tools\runner-cache",
         }
         self.receipt = {"name": "vm-runner-job"}
         self.vm = Parallels(
@@ -97,7 +100,8 @@ class ParallelsTests(unittest.TestCase):
         tools = PureWindowsPath(r"C:\CI worker's tools")
         payload = "$(not a command)\n'still literal'"
         self.profile.update(
-            tools_root=str(tools),
+            python=str(tools / "python/python.exe"),
+            git=str(tools / "git/cmd/git.exe"),
             work_root=r"C:\worker's jobs",
             path=[r"C:\extra/path"],
             environment={"custom Value": payload, "another": None},
@@ -851,7 +855,7 @@ class ParallelsTests(unittest.TestCase):
         with zipfile.ZipFile(archive, "a") as fixture:
             fixture.writestr("bin/fixture.bin", b"x" * (1024 * 1024))
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        self.profile["tools_root"] = r"D:\CI tools' [private]"
+        self.profile["runner_cache"] = r"D:\CI tools' [private]\runner-cache"
         self.vm.powershell = Mock(return_value=Mock(stdout=b"complete\r\n"))
         self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"hit\r\n"))
         with patch("vm_runner.parallels.base64.b64encode") as encode:
@@ -888,6 +892,18 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertIs(self.receipt["runnerCacheHit"], False)
         self.vm.save.assert_called_once()
+
+    def test_unconfigured_runner_cache_never_probes_a_guest_path(self):
+        archive, digest = self.runner_archive()
+        del self.profile["runner_cache"]
+        self.vm.powershell = Mock(return_value=Mock(stdout=b"complete\r\n"))
+        self.vm._idempotent_powershell = Mock()
+        self.vm.install_runner(archive, digest, io.BytesIO())
+        self.vm._idempotent_powershell.assert_not_called()
+        self.assertEqual(
+            self.vm.powershell.call_args.kwargs["input"], base64.b64encode(archive.read_bytes())
+        )
+        self.assertIs(self.receipt["runnerCacheHit"], False)
 
     def test_cache_and_job_paths_reject_links_and_unexpected_types_before_use(self):
         archive, digest = self.runner_archive()
@@ -1194,7 +1210,7 @@ class ParallelsTests(unittest.TestCase):
         self.profile.update(
             workspace_root="C:\\w",
             work_root="C:\\work",
-            tools_root=r"D:\CI tools' [candidate]",
+            python=r"D:\CI tools' [candidate]\python\python.exe",
             os_build=26300,
         )
         value = guest_inspection()
