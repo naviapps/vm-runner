@@ -476,6 +476,7 @@ def verify_workspace(
     timeout=None,
     maximum_bytes=MAXIMUM_BYTES,
     sources=None,
+    source_manifest=None,
     expect_content_sha256=None,
     expect_snapshot=None,
     expect_receipt=None,
@@ -488,11 +489,11 @@ def verify_workspace(
     argv accepts {workspace}, {artifacts}, {lease} and {tools_root} placeholders.
     Windows requires an absolute native .exe/.com, as WindowsSession does.
     Read-only profile environment/path overrides are copied, never mutated.
-    Optional sources is an offline controller-format ZIP checked against captured pins.
+    An offline sources ZIP requires a workspace-relative source_manifest of repository pins.
     An optional expected content digest is checked before packaging or VM execution.
     expect_snapshot accepts a Tart workspace_snapshot JSON file instead of a digest.
     expect_receipt accepts a finished direct Tart job's lease.json instead.
-    on_job_ready(directory) runs after recording the lease and before creating the VM.
+    on_job_ready(directory) receives the active job's state directory before VM creation.
     guest_offline disconnects the Tart guest's Ethernet while preserving its agent.
     guest_stdin freezes a Tart command's input file before acquiring a lease.
     """
@@ -507,6 +508,8 @@ def verify_workspace(
         raise ValueError("Unsupported local VM provider")
     if type(guest_offline) is not bool or guest_offline and windows:
         raise ValueError("--guest-offline requires Tart")
+    if (sources is None) != (source_manifest is None):
+        raise ValueError("--sources and --source-manifest must be supplied together")
     if guest_stdin is not None and windows:
         raise ValueError("--guest-stdin requires Tart")
     expected_snapshot = None
@@ -669,7 +672,11 @@ def verify_workspace(
         source_options = {}
         if sources is not None:
             verified = context["sources"] = validate_archive(
-                sources, source, source_archive, maximum_bytes=maximum_bytes
+                sources,
+                source,
+                source_archive,
+                source_manifest=source_manifest,
+                maximum_bytes=maximum_bytes,
             )
             if windows:
                 # The verified copy is private. Keep the same read-only inode
@@ -689,7 +696,8 @@ def verify_workspace(
                 session.receipt["sourceArchiveSHA256"] = context["sources"]["sha256"]
             session.save()
             if on_job_ready is not None:
-                on_job_ready(session.directory)
+                state = Path(config["host"]["state"]).resolve()
+                on_job_ready(state / "jobs" / session.receipt["name"])
 
         def operation(session):
             if windows:
@@ -848,12 +856,17 @@ def add_parser(subparsers):
         help="Require the source recorded in a finished direct Tart lease.json",
     )
     parser.add_argument(
-        "--sources", type=Path, help="Offline source ZIP verified against the captured SDK pins"
+        "--sources", type=Path, help="Offline Git bundle archive to install before execution"
+    )
+    parser.add_argument(
+        "--source-manifest",
+        metavar="RELATIVE_PATH",
+        help="Workspace-relative JSON file pinning the repositories in --sources",
     )
     parser.add_argument(
         "--announce-job-directory",
         action="store_true",
-        help="Print the job directory to stderr before creating the VM",
+        help="Print the active job's state directory to stderr before creating the VM",
     )
     parser.add_argument(
         "--guest-offline",
@@ -887,6 +900,7 @@ def run_from_args(config, args):
         timeout=args.timeout,
         maximum_bytes=args.maximum_bytes,
         sources=args.sources,
+        source_manifest=args.source_manifest,
         expect_content_sha256=args.expect_content_sha256,
         expect_snapshot=args.expect_snapshot,
         expect_receipt=args.expect_receipt,

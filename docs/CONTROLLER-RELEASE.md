@@ -18,21 +18,11 @@ the release archive.
 
 ## Stage and identify the release
 
-Set `repo` to an absolute path to the controller Git repository, `commit` to
-the reviewed full commit ID, `python` to the absolute pinned host interpreter,
-and `config` to the absolute path of the reviewed host configuration. A new host
-can obtain the reviewed commit using the [source checkout steps](../README.md#develop-vm-runner)
-or a verified Git bundle. The interpreter must remain available independently of
-the checkout and release directories, for example in the retained virtual environment
-used to install VM Runner.
-Do not stage a dirty checkout, an abbreviated SHA, or a moving branch name.
-
-Prepare the pinned Rust toolchain and fetch the verifier's locked dependencies
-once from the reviewed checkout before running the offline commands.
-
-```sh
-mise run prepare-release-tree
-```
+Build a wheel from a [reviewed full commit](../README.md#build-distributions).
+Keep its SHA-256 with the commit. On the execution host, set `wheel` to its
+absolute path, `wheel_sha256` to the reviewed digest, `commit` to the full
+commit ID, and `config` to the absolute path of the private host configuration.
+Use the same Python version as the verified runtime.
 
 ```sh
 set -eu
@@ -41,78 +31,66 @@ releases="$HOME/Library/Application Support/vm-runner/controller-releases"
 release="$releases/$commit"
 launch_dir="$HOME/Library/LaunchAgents"
 mkdir -p "$releases" "$launch_dir" "$HOME/Library/Logs/vm-runner"
-archive="$releases/$commit.tar"
-digests=$(cd "$repo" && mise run release-tree stage-with-fingerprint "$repo" "$commit" "$releases")
-archive_sha256=${digests%% *}
-controller_fingerprint=${digests#* }
-printf '%s  %s\n' "$archive_sha256" "$archive"
-printf '%s\n' "$controller_fingerprint"
-```
-
-Review the tree for tracked host data before staging. The offline Rust command
-requires a full Git commit ID, creates a new private directory and archive, and
-checks every staged Git blob and executable bit without importing the candidate.
-Existing paths and partial outputs from a failed staging attempt require inspection.
-Record both digests with the source commit. The second digest matches the module
-fingerprint the running controller records in receipts. To recheck an existing
-release, use `mise run release-tree fingerprint "$repo" "$commit" "$release"`
-from the reviewed checkout. The maintainer check `mise run check-release-tree` covers
-local Git fixtures and stages the checkout's committed controller. It compares
-the archived controller's fingerprint and launch arguments using the selected
-Python interpreter without starting the service. It also checks that the archived
-idle-switch command refuses nonterminal input before creating host state.
-
-```sh
+printf '%s  %s\n' "$wheel_sha256" "$wheel" | shasum -a 256 -c -
+mkdir "$release"
+python3 -m venv "$release"
+"$release/bin/python" -m pip install --no-index --no-deps "$wheel"
+"$release/bin/vm-runner" --config "$config" preflight --config-only
+controller_fingerprint=$("$release/bin/python" -I -B -c \
+  'from vm_runner.state import controller_fingerprint; print(controller_fingerprint())')
+printf 'Installed fingerprint %s\n' "$controller_fingerprint"
 staged_plist=$(mktemp "$launch_dir/.vm-runner-stage.XXXXXX")
-(cd "$release" && "$python" -B -m vm_runner --config "$config" launch-agent) >"$staged_plist"
+"$release/bin/vm-runner" --config "$config" launch-agent >"$staged_plist"
 plutil -lint "$staged_plist"
 launch_label=$(/usr/libexec/PlistBuddy -c 'Print :Label' "$staged_plist")
 live_plist="$launch_dir/$launch_label.plist"
-/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' "$staged_plist"
-printf 'Launch label: %s\nStaged plist: %s\nLive plist: %s\n' "$launch_label" "$staged_plist" "$live_plist"
 ```
 
-The generated service preserves the selected virtual-environment interpreter and
-disables bytecode writes, keeping the verified release tree unchanged.
+Keep each installed environment at the path used to generate its launch agent.
+Record the wheel digest and installed fingerprint. The service runs with the
+selected interpreter, disables bytecode writes, and records the same fingerprint
+with each job.
 
-On an existing host, compare both parsed plists. A code-only switch changes only
-`WorkingDirectory`; the interpreter, absolute configuration path, environment,
-and label must agree. Keep the configuration and its recorded SHA-256 unchanged.
+On an existing host, compare both parsed plists. A code-only switch points
+`WorkingDirectory` and the interpreter to the new installation. The absolute
+configuration path, environment, and label must agree. Keep the configuration
+and its recorded SHA-256 unchanged.
 For a [Tart storage migration](OPERATIONS.md#macos-profile-adoption-and-storage-migration),
 stage a separate private configuration and generate the plist with that path.
 Review its storage and macOS profile changes before switching. The execution
 state and Windows profile must be unchanged. Keep the previous configuration
 and its hash with the old plist; the prior service still needs both.
 Before a switch, verify the old code against its receipt fingerprint and keep a
-private, exact copy of the old plist. If its working directory is mutable, also
-stage an exact archive of the previous code and a fallback plist pointing to it.
+private, exact copy of the old plist. Keep its versioned environment to
+support rollback.
 
 ## Switch an idle host
 
 Keep an operator terminal holding the execution lease for the entire stop,
 replace, and bootstrap sequence. Keep the daemon lease free for launchd's new
-process. The following guard must run as the same user as the launch agent, from
-the verified release directory. It fails if another process owns execution or
+process. Run the guard as the launch agent's user from a verified source
+checkout matching the live controller. It fails if another process owns execution or
 if GitHub cannot establish an idle configured branch queue for enabled
 repositories. It takes only the execution lease, refuses unfinished local or
 Actions recovery, and performs read-only GitHub checks. It does not change the
 service or the configuration. Use an interactive terminal and leave it open.
-Set `release`, `python`, and `config` explicitly in the guard terminal. For a
+Set `live_source` to that checkout, `live_python` to the live interpreter
+and `config` to the live configuration in the guard terminal. For a
 storage migration, use the live configuration for the guard and confirm the
 candidate shares its state directory. In the second terminal, set `staged_plist`
 and `live_plist` to the exact paths from staging. Use the same `launch_label`.
 
 ```sh
 set -eu
-cd "$release"
-"$python" -B -m tools.controller_release hold-idle --config "$config"
+cd "$live_source"
+"$live_python" -B -m tools.controller_release hold-idle --config "$config"
 ```
 
 While the guard holds the lease, use a second terminal:
 
 1. Verify each configured Windows worker and any owned Tart guests are stopped.
    Check the old process identity, the live and candidate configuration hashes,
-   the plist hashes and the staged release fingerprint. Stop if any have changed.
+   the plist hashes and the installed runtime fingerprint. Stop if any have changed.
 2. Save the current plist to a new private backup file; keep the prior runtime.
    `launchctl bootout "gui/$(id -u)" "$live_plist"` unloads the idle service.
    Confirm it is gone before changing the file. Install the checked plist with a

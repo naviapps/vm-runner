@@ -1655,17 +1655,14 @@ macAddress = "00:00:00:00:00:01"
 
     def test_source_transfer_failure_restores_vm_before_any_jit_or_native_runner(self):
         args, vm, process, github, events, clock = self.runner_fixture(guest=True)
-        candidate = {"repository": "example/build-tools", "revision": "c" * 40}
-        self.config["repositories"]["example/desktop-app"]["windows_x64_sdk_tooling"] = candidate
         archive = self.root / "sources.zip"
         archive.write_bytes(b"source archive fixture")
         github.request.return_value = {"status": "queued"}
         vm.install_sources.side_effect = RuntimeError("source setup remains incomplete")
         prepared_source = nullcontext((archive, [], None))
-        with patch("vm_runner.controller.prepare_sources", return_value=prepared_source) as prepare:
+        with patch("vm_runner.controller.prepare_sources", return_value=prepared_source):
             with self.assertRaisesRegex(RuntimeError, "source setup remains incomplete"):
                 run_job(*args)
-        self.assertEqual(prepare.call_args.kwargs["windows_x64_sdk_tooling"], candidate)
         github.jit.assert_not_called()
         github.remove.assert_not_called()
         vm.launch_runner.assert_not_called()
@@ -1676,13 +1673,14 @@ macAddress = "00:00:00:00:00:01"
         )
         self.assertEqual(receipt["outcome"], "controller-failed")
         self.assertEqual(receipt["state"], "finished")
-        self.assertEqual(receipt["windowsX64SDKTooling"], candidate)
         self.assertNotIn("registrationAttempted", receipt)
 
     def test_windows_upload_and_receipt_reuse_the_prepared_source_snapshot(self):
         args, vm, _, github, _, _ = self.runner_fixture(guest=True)
         repository = args[1]
-        self.config["repositories"][repository]["swift_sources"] = {"example/source": {"id": 7}}
+        self.config["repositories"][repository].update(
+            source_manifest="ci/sources.json", sources={"example/source": {"id": 7}}
+        )
         pins = b'{"example/source":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
         github.request.side_effect = [
             {"status": "queued"},

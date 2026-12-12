@@ -23,8 +23,6 @@ RUNNER_EXIT_PHASES = ("exited", "failed")
 RUNNER_STATE_PHASES = ("starting", "running", *RUNNER_EXIT_PHASES)
 MONITOR_TERMINAL_PHASES = (*RUNNER_EXIT_PHASES, "lost")
 MONITOR_PHASES = ("absent", *RUNNER_STATE_PHASES, "lost")
-X64_TOOLING_REF = "refs/heads/ci-x64-sdk-tooling"
-X64_TOOLING_CHECKOUT = "sdk-tooling-x64"
 _GIT_CONFIGURATION = "[core]\nlongpaths = true\nautocrlf = false\n"
 
 
@@ -300,9 +298,6 @@ def prepare_sources(spec):
     """Publish one leased upload and prepare the job's local Git sources."""
     directory = plain(Path(spec["directory"]), True)
     expected = {key: spec[key] for key in ("work", "workspace", "lease", "sha256", "bytes")}
-    candidate = spec.get("windowsX64SDKTooling")
-    if candidate is not None:
-        expected["windowsX64SDKTooling"] = candidate
     control = directory / ".source-setup"
 
     def publish_record(name, value):
@@ -387,7 +382,6 @@ def prepare_sources(spec):
             raise RuntimeError("Source mirror setup failed")
         return result.stdout.decode("utf-8").strip()
 
-    candidate_mirror = None
     for index, item in enumerate(manifest):
         if (
             item.get("bundle") != str(index) + ".bundle"
@@ -407,42 +401,6 @@ def prepare_sources(spec):
         if git("-C", mirror, "rev-parse", "--verify", "HEAD^{commit}") != item["revision"]:
             raise ValueError("Source mirror revision differs")
         configuration += '[url "' + mirror.as_uri() + '"]\n insteadOf = ' + item["url"] + "\n"
-        if candidate is not None and item.get("repository") == candidate["repository"]:
-            if (
-                candidate_mirror is not None
-                or item["url"] != "https://github.com/" + candidate["repository"] + ".git"
-            ):
-                raise ValueError("Windows x64 SDK tooling source identity differs")
-            candidate_mirror = mirror
-    if candidate is not None:
-        revision = candidate["revision"]
-        if (
-            candidate_mirror is None
-            or not re.fullmatch(r"[a-f0-9]{40}", revision)
-            or git("-C", candidate_mirror, "rev-parse", "--verify", X64_TOOLING_REF + "^{commit}")
-            != revision
-        ):
-            raise ValueError("Windows x64 SDK tooling ref differs from the approved commit")
-        checkout = source / X64_TOOLING_CHECKOUT
-        if complete is None:
-            git(
-                "clone",
-                "--no-local",
-                "--no-checkout",
-                "--config",
-                "core.autocrlf=false",
-                "--config",
-                "core.longpaths=true",
-                "--",
-                candidate_mirror,
-                checkout,
-            )
-            git("-C", checkout, "checkout", "--detach", revision)
-        plain(checkout, True)
-        if git("-C", checkout, "rev-parse", "--verify", "HEAD^{commit}") != revision or git(
-            "-C", checkout, "status", "--porcelain=v1", "--untracked-files=all"
-        ):
-            raise ValueError("Windows x64 SDK tooling checkout changed")
     content = configuration.encode("utf-8")
     marker = dict(upload, configurationSHA256=hashlib.sha256(content).hexdigest())
     target = directory / "gitconfig"

@@ -19,7 +19,6 @@ from tools.prepared_base import (
     verify_archive,
 )
 from vm_runner.artifacts import copy_with_digest
-from vm_runner.windows_job_dotnet import _dotnet_pin
 
 RUST_SERVER = "https://static.rust-lang.org"
 RUST_DIST = "rust-dist/dist"
@@ -46,6 +45,19 @@ def asset(pin, host, destination):
         "algorithm": algorithm,
         "digest": digest,
     }
+
+
+def dotnet_asset(pin, architecture):
+    host = "builds.dotnet.microsoft.com"
+    version = pin["version"]
+    url = f"https://{host}/dotnet/Sdk/{version}/dotnet-sdk-{version}-win-{architecture}.zip"
+    if (
+        not re.fullmatch(r"[1-9][0-9]*(?:\.(?:0|[1-9][0-9]*)){2}", version)
+        or pin["url"] != url
+        or "sha512" not in pin
+    ):
+        raise ValueError(f"Windows {architecture} .NET SDK archive does not match its pin")
+    return asset(pin, host, "assets")
 
 
 def windows_contract(root):
@@ -83,18 +95,11 @@ def windows_contract(root):
         != f"{RUST_SERVER}/rustup/archive/{windows['rustupVersion']}/{windows['rustHost']}/rustup-init.exe"
     ):
         raise ValueError("Rust installer and manifest do not match the selected release")
-    for name, architecture in (("dotnet", "arm64"), ("dotnet-x64", "x64")):
-        try:
-            _dotnet_pin(runtime[name], architecture=architecture)
-        except ValueError:
-            raise ValueError(
-                f"Windows {architecture} .NET SDK archive does not match its pin"
-            ) from None
     assets = {
         "python": asset(runtime["python"], "www.python.org", "assets"),
         "git": asset(runtime["git"], "github.com", "assets"),
-        "dotnet": asset(runtime["dotnet"], "builds.dotnet.microsoft.com", "assets"),
-        "dotnet-x64": asset(runtime["dotnet-x64"], "builds.dotnet.microsoft.com", "assets"),
+        "dotnet": dotnet_asset(runtime["dotnet"], "arm64"),
+        "dotnet-x64": dotnet_asset(runtime["dotnet-x64"], "x64"),
         "rustup": asset(tools["rustup"], "static.rust-lang.org", "assets"),
         "build-tools": asset(tools["build-tools"], "download.visualstudio.microsoft.com", "assets"),
         "rust-manifest": asset(tools["rust-manifest"], "static.rust-lang.org", RUST_DIST),

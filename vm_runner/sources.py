@@ -9,90 +9,86 @@ import stat
 import subprocess
 import tempfile
 import threading
-import tomllib
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
 from .state import run_cancellable
 from .windows_local_guest import source_members
-from .windows_runner_guest import X64_TOOLING_REF
+from .workspace_source import _safe_name
 
-SOURCE = re.compile(
-    r"git\+https://github\.com/([\w.-]+/[\w.-]+)\.git\?rev=([a-f0-9]{40})#([a-f0-9]{40})"
-)
 SOURCE_BRANCH = "ci-source"
 SOURCE_REF = f"refs/heads/{SOURCE_BRANCH}"
 SOURCE_BUNDLE_WORKERS = 4
 MAXIMUM_PIN_BYTES = 1024 * 1024
 
 
-def locked_sources(data, allowed=None):
+def valid_repository(name):
+    return (
+        isinstance(name, str)
+        and re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9._-]+", name) is not None
+        and ".." not in name
+        and not name.endswith("/.")
+    )
+
+
+def manifest_path(name):
+    if not isinstance(name, str) or name == ".":
+        raise ValueError("Source manifest must be a workspace-relative file path")
+    return _safe_name(name)
+
+
+def read_pins(workspace, relative_path):
+    """Open the declared file beneath the captured workspace without following links."""
+    path = manifest_path(os.fspath(relative_path))
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as opened:
+        directory = os.open(workspace, directory_flags)
+        opened.callback(os.close, directory)
+        for component in path.parts[:-1]:
+            directory = os.open(component, directory_flags, dir_fd=directory)
+            opened.callback(os.close, directory)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        opened.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAXIMUM_PIN_BYTES:
+            raise ValueError("Source manifest must be a bounded regular file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(MAXIMUM_PIN_BYTES + 1)
+        if len(data) > MAXIMUM_PIN_BYTES:
+            raise ValueError("Source manifest exceeds size limit")
+        return data
+
+
+def pinned_sources(data, allowed=None):
+    def unique_names(entries):
+        pins = dict(entries)
+        if len(pins) != len(entries):
+            raise ValueError("Duplicate repository in source manifest")
+        return pins
+
+    pins = json.loads(data, object_pairs_hook=unique_names)
+    if not isinstance(pins, dict) or not pins:
+        raise ValueError("Source manifest must map repository names to immutable revisions")
     result = {}
-    for package in tomllib.loads(data).get("package", []):
-        source = package.get("source", "")
-        if not source.startswith("git+"):
-            continue
-        match = SOURCE.fullmatch(source)
+    for name, revision in pins.items():
         if (
-            not match
-            or ".." in match[1]
-            or allowed is not None
-            and match[1] not in allowed
-            or match[2] != match[3]
-        ):
-            raise RuntimeError("Cargo Git dependency is not an allowlisted immutable source")
-        repository, revision = match[1], match[3]
-        if repository in result and result[repository]["revision"] != revision:
-            raise RuntimeError(
-                "Cargo sources currently require one immutable revision per repository"
-            )
-        result[repository] = {
-            "repository": repository,
-            "revision": revision,
-            "url": "https://github.com/" + repository + ".git",
-        }
-    return list(result.values())
-
-
-def _pinned_sources(data, allowed, label, *, exact=False):
-    pins = json.loads(data)
-    if (
-        not isinstance(pins, dict)
-        or not pins
-        or any(
-            not re.fullmatch(r"[\w.-]+/[\w.-]+", name)
-            or ".." in name
+            not valid_repository(name)
             or not isinstance(revision, str)
             or not re.fullmatch(r"[a-f0-9]{40}", revision)
-            for name, revision in pins.items()
-        )
-    ):
-        raise RuntimeError(label + " pins require repository names and immutable revisions")
-    if allowed is not None and exact and pins.keys() != allowed.keys():
-        raise RuntimeError(label + " pins differ from the enrolled private dependencies")
-    return [
-        {"repository": name, "revision": revision, "url": "https://github.com/" + name + ".git"}
-        for name, revision in pins.items()
-        if allowed is None or name in allowed
-    ]
-
-
-def swift_sources(data, allowed=None):
-    return _pinned_sources(data, allowed, "Swift package")
-
-
-def tooling_sources(data, allowed=None):
-    return _pinned_sources(data, allowed, "Tooling", exact=True)
-
-
-SOURCE_PINS = {
-    "Cargo.lock": ("cargo_sources", locked_sources),
-    "tools/swift-packages.json": ("swift_sources", swift_sources),
-    "tools/tooling-sources.json": ("tooling_sources", tooling_sources),
-}
+        ):
+            raise ValueError("Source manifest must map repository names to immutable revisions")
+        result[name] = {
+            "repository": name,
+            "revision": revision,
+            "url": f"https://github.com/{name}.git",
+        }
+    if allowed is not None and result.keys() != allowed.keys():
+        raise ValueError("Source manifest must match the enrolled repositories")
+    return result
 
 
 def _git_output(command, env, cancel):
@@ -105,7 +101,7 @@ def _git_output(command, env, cancel):
     return os.fsdecode(result.stdout).strip()
 
 
-def _export_bundle(git, bare, origin, destination, refs):
+def _export_bundle(git, bare, origin, destination, revision):
     git("init", "--bare", "--template=", "--initial-branch=" + SOURCE_BRANCH, bare)
     git(
         "-C",
@@ -116,15 +112,14 @@ def _export_bundle(git, bare, origin, destination, refs):
         "--no-recurse-submodules",
         "--",
         origin,
-        *(f"{revision}:{ref}" for ref, revision in refs.items()),
+        f"{revision}:{SOURCE_REF}",
     )
-    for ref, revision in refs.items():
-        if git("-C", bare, "rev-parse", f"{ref}^{{commit}}") != revision:
-            raise RuntimeError("Source Git revision changed")
-    git("-C", bare, "bundle", "create", destination, "HEAD", *refs)
+    if git("-C", bare, "rev-parse", "HEAD^{commit}") != revision:
+        raise RuntimeError("Source Git revision changed")
+    git("-C", bare, "bundle", "create", destination, "HEAD", SOURCE_REF)
 
 
-def bundle(source, destination, *, cancel=None, windows_x64_revision=None, gh="gh"):
+def bundle(source, destination, *, cancel=None, gh="gh"):
     # No checkout or repository code runs on the host. The helper asks the existing
     # host gh session for authentication; it stores neither the response nor a token.
     cancel = cancel if cancel is not None else threading.Event()
@@ -147,11 +142,8 @@ def bundle(source, destination, *, cancel=None, windows_x64_revision=None, gh="g
         def git(*args):
             return _git_output([*command, *map(str, args)], env, cancel)
 
-        refs = {SOURCE_REF: source["revision"]}
-        if windows_x64_revision is not None:
-            refs[X64_TOOLING_REF] = windows_x64_revision
         destination = destination.resolve()
-        _export_bundle(git, bare, source["url"], destination, refs)
+        _export_bundle(git, bare, source["url"], destination, source["revision"])
         git("-C", bare, "bundle", "verify", destination)
 
 
@@ -176,7 +168,7 @@ def _write_archive(pending, bundles, *, remaining=None):
     return manifest
 
 
-def _download_bundles(staging, sources, github, allowed, windows_x64_sdk_tooling, *, gh):
+def _download_bundles(staging, sources, github, allowed, *, gh):
     cancel = threading.Event()
     pool = ThreadPoolExecutor(max_workers=SOURCE_BUNDLE_WORKERS)
     try:
@@ -186,10 +178,7 @@ def _download_bundles(staging, sources, github, allowed, windows_x64_sdk_tooling
                 repository = source["repository"]
                 github.verify_repository(repository, allowed[repository])
                 path = staging / f"{index}.bundle"
-                options = {"cancel": cancel, "gh": gh}
-                if windows_x64_sdk_tooling and repository == windows_x64_sdk_tooling["repository"]:
-                    options["windows_x64_revision"] = windows_x64_sdk_tooling["revision"]
-                batch[pool.submit(bundle, source, path, **options)] = (source, path)
+                batch[pool.submit(bundle, source, path, cancel=cancel, gh=gh)] = (source, path)
             # Observe all completed tasks before writing the members in pin order.
             for task in as_completed(batch):
                 task.result()
@@ -200,55 +189,28 @@ def _download_bundles(staging, sources, github, allowed, windows_x64_sdk_tooling
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-def _remote_pins(github, repository, head, paths):
-    for path in paths:
-        document = github.request(f"repos/{repository}/contents/{path}?ref={head}")
-        if (
-            document.get("encoding") != "base64"
-            or not 0 <= document.get("size", -1) <= MAXIMUM_PIN_BYTES
-        ):
-            raise RuntimeError(path + " response is not a bounded source file")
-        content = base64.b64decode("".join(document["content"].split()), validate=True)
-        if len(content) != document["size"]:
-            raise RuntimeError(path + " source length differs")
-        yield path, content.decode("utf-8")
-
-
 @contextmanager
-def prepared(
-    config,
-    repository,
-    head,
-    github,
-    directory,
-    *,
-    windows_upload=False,
-    windows_x64_sdk_tooling=None,
-):
+def prepared(config, repository, head, github, directory, *, windows_upload=False):
     """Keep a frozen Windows upload independent of its retained archive path."""
     identity = config["repositories"][repository]
-    selections = {
-        path: selection
-        for path, (key, _) in SOURCE_PINS.items()
-        if (selection := identity.get(key, {}))
-    }
-    if not selections:
+    allowed = identity.get("sources", {})
+    if not allowed:
         yield None, [], None
         return
     if not re.fullmatch(r"[a-f0-9]{40}", head):
         raise RuntimeError("Source job must have an exact Git commit")
-    allowed = {}
-    for selection in selections.values():
-        for name, expected in selection.items():
-            if allowed.setdefault(name, expected) != expected:
-                raise RuntimeError("Dependency repository identity conflicts")
-    sources, _ = _resolve_pins(
-        _remote_pins(github, repository, head, selections),
-        allowlists=selections,
-        conflict=RuntimeError("Dependency manifests require one immutable revision per repository"),
-    )
-    if windows_x64_sdk_tooling and windows_x64_sdk_tooling["repository"] not in sources:
-        raise RuntimeError("Windows x64 SDK tooling requires a captured tooling source")
+    path = manifest_path(identity["source_manifest"]).as_posix()
+    document = github.request(f"repos/{repository}/contents/{quote(path)}?ref={head}")
+    if (
+        document.get("encoding") != "base64"
+        or type(document.get("size")) is not int
+        or not 0 <= document["size"] <= MAXIMUM_PIN_BYTES
+    ):
+        raise RuntimeError("Source manifest response must be a bounded file")
+    content = base64.b64decode("".join(document["content"].split()), validate=True)
+    if len(content) != document["size"]:
+        raise RuntimeError("Source manifest length differs")
+    sources = pinned_sources(content, allowed)
     archive = directory / "sources.zip"
     gh = config.get("host", {}).get("gh", "gh")
     with ExitStack() as resources:
@@ -256,9 +218,7 @@ def prepared(
         with tempfile.TemporaryDirectory(prefix="bundles-", dir=directory) as temporary:
             staging = Path(temporary)
             pending = staging / archive.name
-            bundles = _download_bundles(
-                staging, list(sources.values()), github, allowed, windows_x64_sdk_tooling, gh=gh
-            )
+            bundles = _download_bundles(staging, list(sources.values()), github, allowed, gh=gh)
             manifest = _write_archive(pending, bundles)
             if windows_upload:
                 from .local_windows import _source_snapshot
@@ -266,36 +226,6 @@ def prepared(
                 snapshot = resources.enter_context(_source_snapshot(pending))
             pending.replace(archive)
         yield archive, manifest, snapshot
-
-
-def prepare(config, repository, head, github, directory, *, windows_x64_sdk_tooling=None):
-    with prepared(
-        config, repository, head, github, directory, windows_x64_sdk_tooling=windows_x64_sdk_tooling
-    ) as (archive, manifest, _):
-        return archive, manifest
-
-
-def _resolve_pins(pins, *, allowlists=None, conflict=None):
-    expected, required = {}, set()
-    for name, content in pins:
-        key, resolver = SOURCE_PINS[name]
-        allowed = None if allowlists is None else allowlists[name]
-        for source in resolver(content, allowed):
-            repository = source["repository"]
-            if expected.setdefault(repository, source) != source:
-                raise conflict or ValueError("Captured source pins conflict")
-            if key == "tooling_sources":
-                required.add(repository)
-    return expected, required
-
-
-def _captured_pins(captured):
-    for name in SOURCE_PINS:
-        path = captured / name
-        if path.is_file():
-            if path.stat().st_size > MAXIMUM_PIN_BYTES:
-                raise ValueError("Captured source pins exceed size limit")
-            yield name, path.read_text(encoding="utf-8")
 
 
 def _offline_git(*options, path, timeout, error, metadata_only=False):
@@ -338,9 +268,11 @@ def _offline_git(*options, path, timeout, error, metadata_only=False):
     return git
 
 
-def validate_archive(archive, captured, destination, *, maximum_bytes=MAXIMUM_BYTES):
+def validate_archive(
+    archive, captured, destination, *, source_manifest, maximum_bytes=MAXIMUM_BYTES
+):
     """Freeze offline bundles and verify the captured pins before any VM operation."""
-    expected, required = _resolve_pins(_captured_pins(captured))
+    expected = pinned_sources(read_pins(captured, source_manifest))
     with staged_output(destination, prefix=".source-intake-") as staged:
         descriptor = os.open(archive, os.O_RDONLY | os.O_NONBLOCK)
         try:
@@ -350,11 +282,11 @@ def validate_archive(archive, captured, destination, *, maximum_bytes=MAXIMUM_BY
                 size, digest = copy_with_digest(stream, output, maximum_bytes=maximum_bytes)
         finally:
             os.close(descriptor)
-        manifest = _verify_archive(staged, expected, required, maximum_bytes=maximum_bytes)
+        manifest = _verify_archive(staged, expected, maximum_bytes=maximum_bytes)
     return {"sha256": digest, "bytes": size, "manifest": manifest}
 
 
-def _verify_archive(archive, expected, required, *, maximum_bytes=MAXIMUM_BYTES):
+def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
     """Verify every bundle in a ZIP already held in private staging."""
     with zipfile.ZipFile(archive) as packed:
         members = source_members(packed, limit=maximum_bytes)
@@ -383,8 +315,8 @@ def _verify_archive(archive, expected, required, *, maximum_bytes=MAXIMUM_BYTES)
             if expected.get(repository) != identity:
                 raise ValueError("Source manifest differs from captured pins")
             seen.add(repository)
-        if not required <= seen:
-            raise ValueError("Source archive omits captured tooling pins")
+        if seen != expected.keys():
+            raise ValueError("Source archive omits captured pins")
         if {member.filename for member in members} != {
             "manifest.json",
             *(item["bundle"] for item in manifest),

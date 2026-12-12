@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools import _queue_state as state
+from vm_runner.state import ACTIVE_LOCAL_RECEIPT
 
 REPO = "sample/private"
 OWNER = {"pid": 122, "identity": "private process identity"}
@@ -54,9 +55,9 @@ class QueueStateTests(unittest.TestCase):
     def local(self, **changes):
         lease = str(uuid.uuid4())
         name = f"workspace-{lease}"
-        directory = self.root / name
+        directory = self.jobs / name
         directory.mkdir(mode=0o700)
-        path = directory / "lease.json"
+        path = directory / ACTIVE_LOCAL_RECEIPT
         tart = changes.get("backend") == "tart"
         record = {
             "schema": 1,
@@ -66,25 +67,13 @@ class QueueStateTests(unittest.TestCase):
             "host": self.host,
             "owner": OWNER,
             "state": "running",
-            "receiptPath": str(path),
             "vmProfile": {"provider": "tart"}
             if tart
             else {"provider": "parallels", "vm_name": "private VM name"},
             "vmName": name if tart else "private VM name",
         } | changes
         write_json(path, record)
-        info = directory.stat()
-        pointer = self.state / "local-job.json"
-        write_json(
-            pointer,
-            {key: record[key] for key in ("schema", "name", "lease", "backend", "host", "owner")}
-            | {
-                "state": "registered",
-                "path": str(path),
-                "directoryIdentity": {"device": info.st_dev, "inode": info.st_ino},
-            },
-        )
-        return pointer, path
+        return path
 
     def test_exact_finished_receipt_and_legacy_terminal_attempt_do_not_imply_idle(self):
         exact = self.action(error="not a diagnostic field")
@@ -193,9 +182,9 @@ class QueueStateTests(unittest.TestCase):
             self.assertEqual(result["status"], status)
             self.assertEqual(result["active"][0]["owner"], ownership)
 
-    def test_registered_local_receipt_is_observed_without_altering_its_pointer(self):
-        pointer, receipt = self.local(error="private detail")
-        prior = (pointer.read_bytes(), receipt.read_bytes())
+    def test_active_local_receipt_is_observed_without_altering_it(self):
+        receipt = self.local(error="private detail")
+        prior = receipt.read_bytes()
         with patch.object(state, "_observed_process", return_value=OWNER["identity"]):
             self.assertEqual(
                 self.observe(),
@@ -215,24 +204,23 @@ class QueueStateTests(unittest.TestCase):
             )
         with patch.object(state, "_observed_process", return_value=None):
             self.assertEqual(self.observe()["status"], "recovery_pending")
-        self.assertEqual((pointer.read_bytes(), receipt.read_bytes()), prior)
+        self.assertEqual(receipt.read_bytes(), prior)
 
-    def test_local_pointer_with_wrong_directory_identity_is_unknown(self):
-        pointer, _ = self.local()
-        value = json.loads(pointer.read_bytes())
-        value["directoryIdentity"]["inode"] += 1
-        write_json(pointer, value)
+    def test_local_receipt_with_wrong_directory_identity_is_unknown(self):
+        receipt = self.local()
+        value = json.loads(receipt.read_bytes())
+        write_json(receipt, dict(value, name=f"workspace-{uuid.uuid4()}"))
         with patch.object(state, "_observed_process") as probe:
             self.assertEqual(self.observe()["status"], "unknown")
             probe.assert_not_called()
 
     def test_large_local_receipt_is_unknown_to_bounded_observation(self):
-        pointer, receipt = self.local(context={"inventory": "x" * 1024**2})
-        before = (pointer.read_bytes(), receipt.read_bytes())
+        receipt = self.local(context={"inventory": "x" * 1024**2})
+        before = receipt.read_bytes()
         with patch.object(state, "_observed_process") as probe:
             self.assertEqual(self.observe()["status"], "unknown")
             probe.assert_not_called()
-        self.assertEqual((pointer.read_bytes(), receipt.read_bytes()), before)
+        self.assertEqual(receipt.read_bytes(), before)
 
     def test_missing_or_malformed_state_is_unknown(self):
         path = self.action()

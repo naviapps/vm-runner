@@ -32,7 +32,6 @@ from .windows_runner_guest import (
     MONITOR_TERMINAL_PHASES,
     RUNNER_OWNER_FIELDS,
     RUNNER_PROCESS_FIELDS,
-    X64_TOOLING_CHECKOUT,
 )
 
 RUNNER_SOURCE = Path(__file__).with_name("windows_runner_guest.py")
@@ -1250,24 +1249,13 @@ class Parallels:
             "VM_RUNNER_ARTIFACTS_DIR": quote(job / "artifacts"),
             "VM_RUNNER_SOURCE_MANIFEST": quote(job / "sources/manifest.json"),
         }
-        verify_tool_paths = []
-        has_x64_dotnet = "dotnetX64" in self.receipt.get("windowsBuildEvidence", {})
-        if has_x64_dotnet:
-            verify_tool_paths.append(
+        verify_dotnet_x64 = ""
+        if "dotnetX64" in self.receipt.get("windowsBuildEvidence", {}):
+            verify_dotnet_x64 = (
                 "$dotnetX64=" + quote(tools / "dotnet-x64/dotnet.exe") + ";"
                 "if(-not(Test-RunnerPath $dotnetX64 $false)){throw 'Missing verified Windows x64 .NET SDK'};"
             )
             runner_environment["VM_RUNNER_DOTNET_X64_BIN"] = "$dotnetX64"
-        if "windowsX64SDKTooling" in self.receipt:
-            source_complete = self.receipt.get("sourceTransfer", {}).get("setupComplete")
-            if source_complete is not True or not has_x64_dotnet:
-                raise RuntimeError("Windows x64 SDK tooling checkout was not verified")
-            checkout = job / "sources" / X64_TOOLING_CHECKOUT
-            verify_tool_paths.append(
-                "$sdkToolingX64=" + quote(checkout) + ";"
-                "if(-not(Test-RunnerPath $sdkToolingX64 $true)){throw 'Missing verified Windows x64 SDK tooling'};"
-            )
-            runner_environment["VM_RUNNER_SDK_TOOLING_X64_SOURCE"] = "$sdkToolingX64"
         source = RUNNER_SOURCE.read_text()
         record = {
             "directory": directory,
@@ -1298,7 +1286,7 @@ class Parallels:
             "$env:DOTNET_BIN="
             + quote(tools / "dotnet/dotnet.exe")
             + ";"
-            + "".join(verify_tool_paths)
+            + verify_dotnet_x64
             + environment_setup
             + "$env:PYTHONUTF8='1';$env:DOTNET_CLI_TELEMETRY_OPTOUT='1';$env:DOTNET_NOLOGO='1';"
             "$env:DOTNET_CLI_UI_LANGUAGE='en';Set-Location " + quote(directory) + ";"
@@ -1355,9 +1343,6 @@ class Parallels:
             or "guestRunner" in self.receipt
         ):
             raise RuntimeError("Source setup requires its exact unused runner directory")
-        candidate = self.receipt.get("windowsX64SDKTooling")
-        if candidate and "dotnetX64" not in self.receipt.get("windowsBuildEvidence", {}):
-            raise RuntimeError("Windows x64 SDK tooling requires sealed x64 .NET SDK evidence")
         # A direct workspace can hand over an already verified, unlinked archive.
         source = (
             _source_snapshot(archive) if verified_archive is None else nullcontext(verified_archive)
@@ -1381,8 +1366,6 @@ class Parallels:
             "bytes": size,
             "git": str(PureWindowsPath(self.profile["tools_root"]) / "git/cmd/git.exe"),
         }
-        if candidate:
-            value["windowsX64SDKTooling"] = candidate
         script = python_stdin_script(self.profile, RUNNER_SOURCE.read_bytes(), isolated=True)
         deadline, failures = time.monotonic() + 120, 0
         while time.monotonic() < deadline:

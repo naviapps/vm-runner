@@ -38,8 +38,10 @@ modification times, file modes or ownership.
 
 For long runs, add `--announce-job-directory` before `--`. After recording the
 lease and before creating the VM, the runner prints `Job directory: PATH` to
-standard error. Use that directory to follow `vm.log` from another terminal.
-Standard output still prints the final job directory when the run ends.
+standard error. Use that state directory to follow `vm.log` from another
+terminal. Once cleanup finishes, standard output prints the exported job
+directory under `--results`. If cleanup fails, it prints the active state
+directory with the recovery journal and log.
 For a lost Windows command response, see [local native commands](WINDOWS-TRANSPORT.md#local-native-commands).
 
 ### Supply standard input
@@ -84,7 +86,7 @@ python3 -B -m vm_runner.workspace_snapshot /absolute/path/to/sdk \
 python3 -m vm_runner --config local.toml verify-workspace macos-26 \
   --workspace /absolute/path/to/sdk --results /absolute/path/to/results \
   --expect-snapshot /absolute/path/outside/sdk/snapshot.json \
-  --sources /absolute/path/to/sources.zip -- /usr/bin/make check
+  -- /usr/bin/make check
 ```
 
 This read-only command prints the commit, dirty flag, `contentSha256`, captured
@@ -128,17 +130,15 @@ macOS preserves validated internal framework links. Windows explicitly omits tho
 macOS framework links and records each omission; it cannot validate the macOS
 framework receipt. Other Windows source links, submodules and unresolved Git index
 entries are rejected. Direct execution does not fetch private Git dependencies or
-inject credentials. Pass `--sources /absolute/path/to/sources.zip` before `--` to
-supply an existing offline source archive. The archive uses the same `manifest.json`
+inject credentials. For offline Git dependencies, pass `--sources` and
+`--source-manifest` together before `--`. The archive uses the same `manifest.json`
 and numbered Git bundles as controller source preparation. Before any VM operation,
 the host freezes the ZIP, checks its bounded contents and bundle hashes, and imports
 each bundle into temporary bare Git metadata to verify its actual pinned commit.
-No dependency checkout or project code runs on the host. Pins come from the captured
-workspace's `Cargo.lock`, `tools/swift-packages.json` and `tools/tooling-sources.json`,
-including dirty edits. Every supplied source must match a captured pin, and every
-tooling pin must be supplied. Both the workspace payload and dependency ZIP must
-fit `--maximum-bytes` independently.
-Repositories that need no private dependency or tooling bundle may omit `--sources`.
+Pins come from the declared JSON file in the captured workspace, including dirty
+edits. The archive must contain exactly the declared repositories at their pinned
+commits. Both the workspace payload and dependency ZIP must fit
+`--maximum-bytes` independently.
 
 An owned Tart acceptance recipe that checks source integrity before and after a
 command can use `workspace_source.verify_selected_source`. Supply the exact
@@ -154,16 +154,23 @@ Windows transport can omit framework links and has a different filesystem contra
 
 ## Prepare private source inputs
 
-Reuse a matching ZIP when you already have one. With the installed VM Runner
-environment and a source workspace, prepare it on the host without sibling
-checkouts. Use `--fetch` to retrieve the exact revisions in the source pin files
-over GitHub HTTPS. For
-private pins, sign in with `gh auth login` and use an account with read access
-to those repositories:
+Create a JSON file inside the workspace that maps GitHub repository names to full
+lowercase commit SHAs. The project chooses the path and the revisions. For example,
+`ci/git-pins.json` could contain the following entry. Replace the sample SHA with
+the dependency's actual commit.
+
+```json
+{
+  "example/build-tools": "0123456789abcdef0123456789abcdef01234567"
+}
+```
+
+To prepare the ZIP with the installed VM Runner, use the host's GitHub CLI
+account with read access to each dependency.
 
 ```sh
 python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
-  --fetch --output /absolute/path/to/sources.zip
+  --source-manifest ci/git-pins.json --fetch --output /absolute/path/to/sources.zip
 ```
 
 This uses the host's GitHub CLI credential helper and temporary bare Git
@@ -171,38 +178,27 @@ repositories. The archive contains only source and its manifest, so no token
 enters the guest. The guest does not fetch these pinned sources. Keep an archive
 that contains private source in private storage.
 
-For offline preparation, use existing local Git checkouts or bare mirrors:
+For offline preparation, supply a checkout or bare mirror for each declared
+repository. Each local repository must contain the pinned commit, which can be
+unpublished. VM Runner exports its Git objects regardless of the current checkout.
 
 ```sh
 python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
+  --source-manifest ci/git-pins.json \
   --repository example/build-tools=/absolute/path/to/build-tools \
   --output /absolute/path/to/sources.zip
 ```
 
-Repeat `--repository OWNER/REPO=LOCAL_PATH` for every tooling pin and each
-private Cargo or Swift pin needed. Those repositories must contain the exact
-pinned commits and the objects needed to export them. Offline export reads the
-workspace's current pins and uses only those repositories without credentials or
-fetches, regardless of their checkout HEAD or edits. The command checks the ZIP as
-`verify-workspace` does and prints its path for `--sources`. Keep it outside
-the workspace and dependency repositories. An existing file is never replaced.
-
-For a caller that accepts only the Cargo dependency graph, pass `--cargo-only`.
-This reads the workspace's `Cargo.lock` and produces the exact source archive
-for a downstream Windows wrapper that takes Cargo sources. When preparing offline,
-map every pinned GitHub source in that graph to a local repository. Local
-mappings can include unpublished commits.
+Both preparation modes verify the archive before publishing it to a new path
+outside the workspace and dependency repositories. Run the project with that
+archive and the same workspace-relative pin file.
 
 ```sh
-python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/app \
-  --cargo-only --output /absolute/path/to/cargo-sources.zip \
-  --repository example/first-sdk=/absolute/path/to/first-sdk \
-  --repository example/second-sdk=/absolute/path/to/second-sdk
+vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
+  --workspace /absolute/path/to/sdk --results /absolute/path/to/results \
+  --sources /absolute/path/to/sources.zip --source-manifest ci/git-pins.json \
+  -- /usr/bin/make check
 ```
-
-Use the resulting ZIP with that caller's `--sources` option. General
-`verify-workspace` for apps with tooling pins uses the complete source archive
-described above.
 
 Inside the existing execution lease, each provider installs the verified archive
 with its existing `install_sources` protocol before executing the local command.
@@ -220,7 +216,7 @@ network access. Tart must support `tart run --net-fd`; the command checks before
 cloning and fails if the option is unavailable. The guest's Ethernet has one
 private local endpoint that discards frames. The Tart guest agent still carries
 commands, source archives and artifacts. Supply tools and dependencies ahead
-of time using a prepared base and, when needed, `--sources`.
+of time using a prepared base and, when needed, a [Git bundle archive](#prepare-private-source-inputs).
 
 This option affects the guest Ethernet only; host image retrieval is unchanged.
 The lease receipt records `guestNetwork` after the guest agent is ready, including
@@ -273,6 +269,11 @@ native execution prevents local execution before result creation or VM operation
 an idle polling daemon does not occupy that lease. The local API
 never stops or restarts the controller and does not read `local.toml` or use GitHub
 authentication.
+
+Keep the results directory outside controller state. The executor stages result
+files privately beside the requested export and publishes them after cleanup.
+Recovery reads the canonical journal and log under controller state, including
+when the requested results directory is unavailable.
 
 The command-line entry point below selects Tart. The Python API also selects the
 existing Windows backend with `profile["provider"] = "parallels"`.
@@ -639,29 +640,13 @@ argv, ownership, deadlines, interruption and artifact failures without a VM.
 
 ### Use x64 .NET in a Windows ARM64 job
 
-An owned Windows job can call `vm_runner.windows_job_dotnet.resolve_x64_dotnet`
-before running an x64-only build. On the host, load the Microsoft SDK pin with
-`read_x64_dotnet_pin(repo / "provisioning/runtime-inputs.toml")` from the VM Runner
-checkout. Send the result as JSON to the native guest Python process. A caller
-can prepend the module source to the guest Python `-c` script using
-`importlib.resources.files("vm_runner").joinpath("windows_job_dotnet.py")`.
+Use `--include-dotnet-x64` when staging the
+[Windows provisioning inputs](../provisioning/windows/README.md) for a worker
+that needs both SDKs. Provisioning installs and verifies the x64 executable
+under `tools_root\dotnet-x64\dotnet.exe` and records its SDK version.
 
-Pass the configured Windows `tools_root`, current job's `artifacts` path,
-lease ID, and decoded pin to the resolver. The direct workspace verifier
-expands `{tools_root}`, `{artifacts}`, and `{lease}` in command arguments.
-Pass the returned absolute executable to the build and use its parent for
-`DOTNET_ROOT_X64` and `DOTNET_ROOT`. The resolver checks the x64 PE header,
-reported process architecture, and SDK version for installed and staged copies.
-If `dotnet.exe --info` times out, the resolver tries it once more with the
-same executable and environment. Each attempt has a 60-second timeout.
-
-Set `allow_download=True` to stage a job-private SDK when no installed x64 SDK
-is available. The resolver uses the exact pinned version for both installed and
-downloaded SDKs. It verifies the Microsoft archive and bounds extraction under
-the leased work directory.
-Baseline restoration discards the staged SDK after artifact collection, including
-when a resident helper still holds files open. Save the returned receipt in the
-job's `artifacts` directory to retain the selected executable hash, SDK version,
-and source. A staged download also records the verified archive hash. These
-fields describe the job invocation. Sealed baseline evidence follows the
+Select that executable by absolute path when invoking the build. For a build
+that reads `DOTNET_BIN`, set it to the executable, and use its containing
+directory for `DOTNET_ROOT_X64` and `DOTNET_ROOT` when required. Verify the
+recorded SDK version with the
 [Windows build evidence procedure](#seal-a-windows-baseline-with-build-evidence).

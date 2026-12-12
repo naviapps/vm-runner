@@ -101,10 +101,8 @@ out the reviewed revision with `git switch --detach FULL_COMMIT_SHA`.
 `mise run check-package` repeats the installed-CLI check. Use
 `mise run check-minimum-python` to exercise Python 3.11. CI uses
 `mise run check-supported-python` to run the suite on both interpreters and
-installs the same wheel in two fresh environments. The separate
-`mise run check-release-tree` task verifies the Rust checker used to stage
-controller releases. See [release dependency preparation](docs/CONTROLLER-RELEASE.md#stage-and-identify-the-release)
-before running it offline.
+installs the same wheel in two fresh environments. Use a checked wheel in a
+[versioned controller environment](docs/CONTROLLER-RELEASE.md#stage-and-identify-the-release).
 
 ### Build distributions
 
@@ -117,8 +115,9 @@ git archive "$vm_runner_revision" | tar -xf - -C "$vm_runner_source"
 mise exec -- uv build --out-dir "$vm_runner_source/dist" "$vm_runner_source"
 ```
 
-This builds the source distribution and then the wheel from it. Run the
-standard-library tests above from the extracted source distribution.
+This builds the source distribution and then the wheel from it. Both contain the
+CLI and its runtime files. Run tests and maintain guest recipes in a source
+checkout.
 
 [GitHub-hosted CI](.github/workflows/check.yml) runs source and clean-install
 checks without starting a user-managed VM. The

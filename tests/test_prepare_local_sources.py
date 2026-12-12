@@ -17,6 +17,8 @@ from vm_runner.sources import SOURCE_REF, _offline_git, validate_archive
 
 
 class PrepareLocalSourcesTests(unittest.TestCase):
+    source_manifest = "deps/git.json"
+
     @classmethod
     def setUpClass(cls):
         source = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
@@ -38,8 +40,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.source = self.root / "local dependency=checkout"
         shutil.copytree(self.source_fixture, self.source)
         self.workspace = self.root / "consumer"
-        (self.workspace / "tools").mkdir(parents=True)
-        self.pin = self.workspace / "tools/tooling-sources.json"
+        self.pin = self.workspace / self.source_manifest
+        self.pin.parent.mkdir(parents=True)
         self.output = self.root / "sources.zip"
         self.pin.write_text(json.dumps({"test/tooling": self.revision}), encoding="utf-8")
 
@@ -50,6 +52,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
     def arguments(self, *mappings):
         return [
             str(self.workspace),
+            "--source-manifest",
+            self.source_manifest,
             "--output",
             str(self.output),
             *[part for mapping in mappings for part in ("--repository", mapping)],
@@ -89,10 +93,14 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         destination = self.root / "validated.zip"
         destination.write_bytes(b"previous archive")
         with self.assertRaises(FileExistsError):
-            validate_archive(self.output, self.workspace, destination)
+            validate_archive(
+                self.output, self.workspace, destination, source_manifest=self.source_manifest
+            )
         self.assertEqual(destination.read_bytes(), b"previous archive")
         destination.unlink()
-        verified = validate_archive(self.output, self.workspace, destination)
+        verified = validate_archive(
+            self.output, self.workspace, destination, source_manifest=self.source_manifest
+        )
         (source,) = verified["manifest"]
         self.assertEqual(source["repository"], "test/tooling")
         self.assertEqual(source["revision"], self.revision)
@@ -132,7 +140,9 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             archive.writestr(record["bundle"], data)
         verified = self.root / "verified.zip"
         with self.assertRaisesRegex(ValueError, "Offline source bundle verification failed"):
-            validate_archive(self.output, self.workspace, verified)
+            validate_archive(
+                self.output, self.workspace, verified, source_manifest=self.source_manifest
+            )
         self.assertFalse(verified.exists())
         self.assertFalse(list(self.root.glob(".source-intake-*")))
 
@@ -152,64 +162,30 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
-    def cargo_lock(self, repositories):
-        (self.workspace / "Cargo.lock").write_text(
-            "version = 4\n"
-            + "".join(
-                f'\n[[package]]\nname = "{name.partition("/")[2]}"\nversion = "0.1.0"\n'
-                f'source = "git+https://github.com/{name}.git?rev={revision}#{revision}"\n'
-                for name, revision in repositories.items()
-            ),
-            encoding="utf-8",
-        )
-
-    def test_regular_tools_file_needs_no_pin_directory_and_links_are_still_refused(self):
-        tools = self.workspace / "tools"
-        outside = self.root / "unrelated-tools"
-        tools.rename(outside)
-        tools.symlink_to(outside, target_is_directory=True)
-        self.cargo_lock({"test/dependency": self.revision})
-        arguments = self.arguments(f"test/dependency={self.source}")
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as rejected:
-            main(arguments)
-        self.assertEqual(rejected.exception.code, 2)
+    def test_linked_manifest_directory_is_refused_before_export(self):
+        outside = self.root / "unrelated-dependencies"
+        self.pin.parent.rename(outside)
+        self.pin.parent.symlink_to(outside, target_is_directory=True)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(self.arguments(f"test/tooling={self.source}"))
         self.assertFalse(self.output.exists())
 
-        tools.unlink()
-        tools.write_bytes(b"unrelated build tool")
-        with contextlib.redirect_stdout(io.StringIO()):
-            main(arguments)
-        verified = validate_archive(self.output, self.workspace, self.root / "validated.zip")
-        (source,) = verified["manifest"]
-        self.assertEqual(
-            (source["repository"], source["revision"]), ("test/dependency", self.revision)
-        )
-        self.assertEqual(tools.read_bytes(), b"unrelated build tool")
-
-    def test_cargo_only_exports_every_locked_local_commit_with_exact_receipts(self):
+    def test_exports_all_declared_commits_without_discovering_other_manifests(self):
         locked = {
             "test/first-sdk": self.revision,
             "test/second-sdk": self.git(self.source, "rev-parse", "HEAD").strip(),
         }
-        self.cargo_lock(locked)
-        (self.workspace / "tools/swift-packages.json").write_text("unrelated pin policy")
+        self.pin.write_text(json.dumps(locked))
+        (self.workspace / "Cargo.lock").write_text("unrelated project file")
         metadata = self.git_metadata()
         with (
             contextlib.redirect_stdout(io.StringIO()) as stdout,
             patch("vm_runner.prepare_local_sources.bundle") as remote_bundle,
         ):
-            main(
-                [
-                    *self.arguments(*(f"{name}={self.source}" for name in locked)),
-                    "--cargo-only",
-                ]
-            )
+            main(self.arguments(*(f"{name}={self.source}" for name in locked)))
         self.assertEqual(stdout.getvalue().strip(), str(self.output))
         remote_bundle.assert_not_called()
         self.assertEqual(self.git_metadata(), metadata)
-        cargo_only = self.root / "cargo-only"
-        cargo_only.mkdir()
-        (cargo_only / "Cargo.lock").write_bytes((self.workspace / "Cargo.lock").read_bytes())
         scratch_counts = []
         run = subprocess.run
 
@@ -223,7 +199,12 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             return result
 
         with patch("vm_runner.sources.subprocess.run", side_effect=observe_import):
-            verified = validate_archive(self.output, cargo_only, self.root / "verified.zip")
+            verified = validate_archive(
+                self.output,
+                self.workspace,
+                self.root / "verified.zip",
+                source_manifest=self.source_manifest,
+            )
         self.assertEqual(scratch_counts, [(1, 1), (1, 1)])
         manifest = verified["manifest"]
         self.assertEqual({source["repository"]: source["revision"] for source in manifest}, locked)
@@ -240,36 +221,23 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                     self.git(imported, "rev-parse", "HEAD").strip(), source["revision"]
                 )
 
-    def test_cargo_only_rejects_missing_pins_and_unrelated_mappings_before_export(self):
-        mapping = f"test/first-sdk={self.source}"
-        for locked, mappings, error in (
-            ({}, (mapping,), "Cargo.lock must identify"),
-            (
-                {"test/first-sdk": self.revision, "test/second-sdk": self.revision},
-                (mapping,),
-                "include every captured Cargo Git pin",
-            ),
-            (
-                {"test/first-sdk": self.revision},
-                (mapping, f"test/tooling={self.source}"),
-                "match a captured pin",
-            ),
+    def test_manifest_drift_leaves_no_output(self):
+        def change_manifest(expected, repositories, pending):
+            _pack(expected, repositories, pending)
+            self.pin.write_text(json.dumps({"test/updated": self.revision}))
+
+        with (
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            patch("vm_runner.prepare_local_sources._pack", side_effect=change_manifest),
+            self.assertRaises(SystemExit),
         ):
-            self.cargo_lock(locked)
-            with (
-                self.subTest(error=error),
-                contextlib.redirect_stderr(io.StringIO()) as stderr,
-                patch("vm_runner.prepare_local_sources._pack") as pack,
-                self.assertRaises(SystemExit),
-            ):
-                main([*self.arguments(*mappings), "--cargo-only"])
-            self.assertIn(error, stderr.getvalue())
-            pack.assert_not_called()
-            self.assertFalse(self.output.exists())
+            main(self.arguments(f"test/tooling={self.source}"))
+        self.assertIn("Workspace pins changed", stderr.getvalue())
+        self.assertFalse(self.output.exists())
 
     def test_fetch_reads_exact_workspace_pins_without_local_mappings(self):
-        (self.workspace / "tools/swift-packages.json").write_text(
-            json.dumps({"test/swift": self.revision}), encoding="utf-8"
+        self.pin.write_text(
+            json.dumps({"test/swift": self.revision, "test/tooling": self.revision})
         )
         fetches = []
         popen = subprocess.Popen
@@ -293,7 +261,12 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 ("https://github.com/test/tooling.git", f"{self.revision}:{SOURCE_REF}"),
             ],
         )
-        result = validate_archive(self.output, self.workspace, self.root / "validated.zip")
+        result = validate_archive(
+            self.output,
+            self.workspace,
+            self.root / "validated.zip",
+            source_manifest=self.source_manifest,
+        )
         self.assertEqual(
             [source["repository"] for source in result["manifest"]],
             ["test/swift", "test/tooling"],
@@ -317,11 +290,12 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
     def test_requires_explicit_pinned_mappings_and_never_replaces_existing_output(self):
         mapping = f"test/tooling={self.source}"
-        swift = self.workspace / "tools/swift-packages.json"
-        swift.write_text(json.dumps({"test/swift": self.revision}), encoding="utf-8")
+        self.pin.write_text(
+            json.dumps({"test/swift": self.revision, "test/tooling": self.revision})
+        )
         for mappings, error in (
-            ((f"test/swift={self.source}",), "include every captured tooling pin"),
-            ((mapping, f"test/extra={self.source}"), "match a captured pin"),
+            ((f"test/swift={self.source}",), "match the source manifest exactly"),
+            ((mapping, f"test/extra={self.source}"), "match the source manifest exactly"),
             ((mapping, mapping), "Supply each local source once"),
         ):
             with (

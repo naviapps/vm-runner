@@ -193,15 +193,17 @@ vm-runner --config local.toml recover
 eligible job it exits immediately. `serve` waits for more jobs. Stop with Ctrl-C
 or SIGTERM; the controller stops its worker, deletes a Tart clone or restores the
 designated Windows baseline, and deregisters its runner. SIGKILL/power loss requires
-`recover` (also run before every serve/probe). Local jobs additionally publish a
-durable `local-job.json` pointer before creating a VM. A new local job or controller
-recovery cleans up a dead owner through that exact receipt; changed identities or
-incomplete cleanup block execution. Recovered results are always failures. A live
-owner is never stopped, and a pending Actions receipt requires the CI service
-rather than making local verification call GitHub.
+`recover` (also run before every serve/probe). Both local and Actions jobs keep
+their recovery receipts under the private `state/jobs` directory. A local job
+writes `active-lease.json` before creating a VM and renames it to `lease.json`
+after cleanup. A new local job or controller recovery uses that journal to
+clean up a dead owner. Changed identities or incomplete cleanup block execution.
+Recovered jobs are failures. A live owner retains its lease, and a pending
+Actions receipt requires the CI service. If a prior version left a
+`local-job.json` entry, finish its recovery with that version before upgrading.
 Recovery checks disk identity and PID/start-time/command identity before stopping
-anything. Local recovery and queue diagnostics verify the registered receipt
-through its opened directory. Linked or replaced receipts invalidate that read.
+anything. Local recovery and queue diagnostics open the canonical job directory
+before verifying the active receipt. Linked or replaced receipts invalidate that read.
 An unverified partial clone or changed identity needs inspection. Keep one state
 directory per host.
 If GitHub identity verification fails, recovery still cleans up its verified
@@ -369,63 +371,50 @@ guest cache fails. Runner registration is ephemeral for every Actions job.
 
 ### Private dependency enrollment
 
-Enroll dependency repositories by exact repository ID under the consumer's
-configuration. The host reads the pin files from the job's exact commit and
-exports complete Git bundles using host `gh` authentication.
-
-| Enrollment        | Consumer pin file            | Selection                                                                                                              |
-| ----------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `cargo_sources`   | `Cargo.lock`                 | Every Git dependency needs an enrolled `https://github.com/OWNER/REPO.git` URL with the full resolved commit as `rev`. |
-| `swift_sources`   | `tools/swift-packages.json`  | Export only enrolled pins. The consumer may omit enrolled repositories from its pins.                                  |
-| `tooling_sources` | `tools/tooling-sources.json` | The pin set must match the consumer's tooling allowlist exactly.                                                       |
-
-The Swift and tooling files map names to full lowercase commit SHAs, for example
-`{"example/build-tools":"<full 40-character lowercase commit SHA>"}`. Configure
-`[repositories."example/desktop-app".tooling_sources."example/build-tools"]` with
-the dependency's ID and expected visibility and default branch. Update revision
-pins in the consumer file. A repository shared across dependency kinds must use
-the same identity and commit. Conflicting entries fail before VM startup.
-
-The controller checks repository identities sequentially and prepares up to four
-verified Git bundles at a time. It writes the entries in pin order and publishes
-the source archive only after every bundle succeeds. A failed export stops and
-reaps the active Git processes and removes the temporary staging directory.
-
-Guests verify archive and bundle hashes and revisions, then redirect pinned
-dependency URLs to job-private bare mirrors. Credentials and controller
-configuration stay on the host. Dependency checkout and execution take place
-in the guest. Cargo uses the Git CLI, and public downloads use their usual
-sources. For bundled jobs, `VM_RUNNER_SOURCE_MANIFEST` points to
-`sources/manifest.json` with repository revisions, bundle names and SHA-256
-digests. Direct workspace checks expose their
-[captured workspace source](LOCAL-VERIFICATION.md#verify-the-captured-source) separately.
-
-Enroll tools separately from runtime packages, including VM Runner when the
-consumer imports its local verification API. Consumers and dependency producers
-own their build and artifact checks.
-
-### Approved Windows x64 SDK tooling
-
-For a separately reviewed Windows x64 SDK tooling revision, add
-`windows_x64_sdk_tooling` to the consumer's repository enrollment on the host.
-The repository must already be present in that enrollment's `tooling_sources`
-allowlist.
+To deliver Git dependencies, set `source_manifest` in the enrolled project's
+host configuration. Each source entry binds a GitHub repository to its numeric
+ID, expected visibility and default branch. For example, add these settings to
+the corresponding tables in the host configuration.
 
 ```toml
-windows_x64_sdk_tooling = { repository = "example/build-tools", revision = "<full commit SHA>" }
+[repositories."example/desktop-app"]
+# Keep the project's existing ID, workflows and profiles here.
+source_manifest = "ci/sources.json"
+
+[repositories."example/desktop-app".sources."example/build-tools"]
+id = 2
+visibility = "private"
+default_branch = "main"
 ```
 
-Use a full lowercase SHA that the host can fetch from the enrolled repository.
-The controller takes the approval from its local configuration. For a Windows
-job it fetches the approved commit into a second ref in that tooling bundle.
-The source manifest, bare mirror HEAD and URL redirect continue to use the
-consumer's ordinary immutable tooling pin.
+Commit the manifest at that project-relative path. Its JSON object must name
+each enrolled source exactly once and map it to a full lowercase commit SHA.
 
-The owned Windows guest verifies the second ref and creates a separate detached
-checkout. A successful source setup and sealed x64 .NET evidence allow the
-runner to set `VM_RUNNER_SDK_TOOLING_X64_SOURCE` to that checkout and
-`VM_RUNNER_DOTNET_X64_BIN` to the x64 SDK executable. A workflow can compare the
-checkout's commit with its own approved SHA before importing tooling.
+```json
+{
+  "example/build-tools": "0123456789abcdef0123456789abcdef01234567"
+}
+```
+
+The host reads this file at the job's exact commit, verifies the enrolled
+repository identities and exports up to four complete Git bundles concurrently
+using host `gh` authentication. It records the bundles in manifest order and
+publishes the archive after every export succeeds. A failed export stops the
+pending Git processes and removes their staging directory.
+
+The guest checks archive and bundle hashes and the advertised revisions, then
+maps each enrolled GitHub URL to a job-private bare mirror. The workflow can
+check out its pinned source there using ordinary Git commands. Credentials and
+controller configuration stay on the host. For bundled jobs,
+`VM_RUNNER_SOURCE_MANIFEST` points to `sources/manifest.json` with the captured
+revision, bundle file and SHA-256 for each entry.
+
+When migrating an enrollment, consolidate its build and runtime pins into the
+project manifest and replace the host's previous dependency tables with
+`sources`. Use the same pinned tooling revision in the workflow and this
+manifest. Validate the new configuration before switching the idle controller.
+Projects can also use this manifest for
+[local source delivery](LOCAL-VERIFICATION.md#prepare-private-source-inputs).
 
 ### Workflow eligibility
 

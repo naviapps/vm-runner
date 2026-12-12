@@ -41,36 +41,6 @@ mise exec -- python3 -B tools/check-package.py --also-python "$current_python"
 hide = true
 run = "mise exec -- python3 -B -m unittest discover -s tests"
 
-[task_templates.release-tree]
-tools = { rust = "1.100.0" }
-dir = "tools/controller-release-tree"
-
-[tasks.prepare-release-tree]
-description = "Install verifier components and fetch locked dependencies"
-extends = "release-tree"
-run = [
-  "rustup component add rustfmt clippy",
-  "cargo fetch --locked",
-]
-
-[tasks.check-release-tree]
-description = "Check the maintainer's Rust release tree verifier offline"
-extends = "release-tree"
-run = [
-  "cargo fmt -- --check",
-  "cargo clippy --locked --offline --all-targets -- -D warnings",
-  'PATH="$(mise where python)/bin:$PATH" cargo test --locked --offline',
-]
-
-[tasks.release-tree]
-description = "Stage or fingerprint a controller release offline"
-extends = "release-tree"
-raw_args = true
-# Preserve the verifier's digest on stdout under every task output mode.
-quiet = true
-raw = true
-run = "cargo run --quiet --locked --offline --"
-
 [tasks.lint]
 run = "mise exec -- python3 -B -m tools.quality check"
 

@@ -41,9 +41,9 @@ the x64 PE machine and runs that executable to verify the pinned local SDK.
 Actions workers use the ARM64 SDK by default. If [sealed build evidence](../../docs/LOCAL-VERIFICATION.md#seal-a-windows-baseline-with-build-evidence)
 records `dotnetX64`, a job can pass `VM_RUNNER_DOTNET_X64_BIN` as `DOTNET_BIN`.
 For local verification, select the installed executable with the
-[x64 .NET resolver](../../docs/LOCAL-VERIFICATION.md#use-x64-net-in-a-windows-arm64-job).
-For a separately reviewed tooling checkout in hosted jobs, use the
-[Windows x64 SDK tooling enrollment](../../docs/OPERATIONS.md#approved-windows-x64-sdk-tooling).
+[x64 .NET setup](../../docs/LOCAL-VERIFICATION.md#use-x64-net-in-a-windows-arm64-job).
+Hosted jobs can obtain pinned build tools through
+[dependency enrollment](../../docs/OPERATIONS.md#private-dependency-enrollment).
 
 Microsoft's fixed Build Tools installer still retrieves components online. The
 script verifies the installed Visual Studio release and the MSVC and SDK versions

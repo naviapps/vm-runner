@@ -23,8 +23,10 @@ visibility = "private"
 default_branch = "main"
 events = ["push", "workflow_dispatch"]
 collect_artifacts = false
-# Optional for Windows x64 SDK jobs. Enroll the same repository under tooling_sources.
-# windows_x64_sdk_tooling = { repository = "example/build-tools", revision = "<full SHA>" }
+# Optional source delivery. The project manifest maps these repositories to full commit SHAs.
+# source_manifest = "ci/sources.json"
+# [repositories."example/desktop-app".sources."example/build-tools"]
+# id = 2
 
 [runner.macos]
 url = "https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-osx-arm64-2.338.2.tar.gz"

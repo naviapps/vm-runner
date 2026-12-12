@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
 from vm_runner import local, workspace, workspace_snapshot
-from vm_runner.state import Lease, LeaseBusy
+from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, LeaseBusy
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -218,9 +218,7 @@ class WorkspaceTests(unittest.TestCase):
             "bundle": "0.bundle",
             "sha256": hashlib.sha256(data).hexdigest(),
         }
-        tools = self.source / "tools"
-        tools.mkdir(exist_ok=True)
-        (tools / "tooling-sources.json").write_text(json.dumps({"test/tooling": self.commit}))
+        (self.source / "source-pins.json").write_text(json.dumps({"test/tooling": self.commit}))
         archive = self.root / "sources.zip"
         with zipfile.ZipFile(archive, "w") as packed:
             packed.writestr("manifest.json", json.dumps([item]))
@@ -604,7 +602,9 @@ class WorkspaceTests(unittest.TestCase):
                 self.subTest(profile=profile),
                 patch.dict(os.environ, {"GH_TOKEN": "host-management-sentinel"}),
             ):
-                directory, receipt = self.verify(profile=profile, sources=archive)
+                directory, receipt = self.verify(
+                    profile=profile, sources=archive, source_manifest="source-pins.json"
+                )
                 self.assertEqual(receipt["exitCode"], 0)
                 self.assertEqual(receipt["gitSources"], [item])
                 self.assertEqual(
@@ -644,6 +644,15 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.argv), 2)
         self.assertTrue(all(not path.exists() for path in self.payloads))
 
+    def test_workspace_requires_both_archive_and_manifest_before_execution(self):
+        for options in ({"sources": self.root / "archive.zip"}, {"source_manifest": "pins.json"}):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(ValueError, "supplied together"),
+            ):
+                self.verify(**options)
+        self.execution.assert_not_called()
+
     def test_offline_source_rejections_precede_vm_construction(self):
         archive, item, data = self.source_archive()
         cases = [
@@ -668,30 +677,28 @@ class WorkspaceTests(unittest.TestCase):
                 self.subTest(manifest=manifest, members=list(members)),
                 self.assertRaises((ValueError, RuntimeError)),
             ):
-                self.verify(sources=archive)
+                self.verify(sources=archive, source_manifest="source-pins.json")
             self.execution.assert_not_called()
         self.assertEqual(self.events, [])
 
     def test_offline_bundle_actual_commit_must_match_the_captured_pin(self):
         archive, item, data = self.source_archive()
         revision = "a" * 40
-        (self.source / "tools/tooling-sources.json").write_text(
-            json.dumps({"test/tooling": revision})
-        )
+        (self.source / "source-pins.json").write_text(json.dumps({"test/tooling": revision}))
         with zipfile.ZipFile(archive, "w") as packed:
             packed.writestr("manifest.json", json.dumps([item | {"revision": revision}]))
             packed.writestr("0.bundle", data)
         with self.assertRaisesRegex(ValueError, "bundle revision differs"):
-            self.verify(sources=archive)
+            self.verify(sources=archive, source_manifest="source-pins.json")
         self.execution.assert_not_called()
 
-    def test_offline_archive_must_include_every_captured_tooling_pin(self):
+    def test_offline_archive_must_include_every_declared_pin(self):
         archive, _, _ = self.source_archive()
-        (self.source / "tools/tooling-sources.json").write_text(
+        (self.source / "source-pins.json").write_text(
             json.dumps({"test/tooling": self.commit, "test/second": self.commit})
         )
-        with self.assertRaisesRegex(ValueError, "omits captured tooling pins"):
-            self.verify(sources=archive)
+        with self.assertRaises(ValueError):
+            self.verify(sources=archive, source_manifest="source-pins.json")
         self.execution.assert_not_called()
 
     def test_source_validation_uses_captured_pin_bytes_and_freezes_archive_before_execution(self):
@@ -700,7 +707,7 @@ class WorkspaceTests(unittest.TestCase):
         validate = workspace.validate_archive
 
         def validate_captured(*args, **kwargs):
-            (self.source / "tools/tooling-sources.json").write_text('{"test/tooling":"main"}')
+            (self.source / "source-pins.json").write_text('{"test/tooling":"main"}')
             return validate(*args, **kwargs)
 
         execute = self.execution.side_effect
@@ -711,7 +718,7 @@ class WorkspaceTests(unittest.TestCase):
 
         self.execution.side_effect = execute_frozen
         with patch.object(workspace, "validate_archive", side_effect=validate_captured):
-            _, receipt = self.verify(sources=archive)
+            _, receipt = self.verify(sources=archive, source_manifest="source-pins.json")
         self.assertEqual(receipt["exitCode"], 0)
         self.assertEqual(self.source_installs[0][1], original)
 
@@ -720,7 +727,9 @@ class WorkspaceTests(unittest.TestCase):
         self.source_setup_failure = RuntimeError("source setup incomplete")
         for profile in ("macos", "windows"):
             with self.subTest(profile=profile):
-                _, receipt = self.verify(profile=profile, sources=archive)
+                _, receipt = self.verify(
+                    profile=profile, sources=archive, source_manifest="source-pins.json"
+                )
                 self.assertEqual(receipt["exitCode"], 1)
                 self.assertEqual(receipt["state"], "finished")
                 self.assertEqual(receipt["error"], "source setup incomplete")
@@ -734,12 +743,12 @@ class WorkspaceTests(unittest.TestCase):
         with zipfile.ZipFile(archive, "a") as packed:
             packed.comment = b"x" * 40000
         with self.assertRaisesRegex(ValueError, "Source archive exceeds size limit"):
-            self.verify(sources=archive, maximum_bytes=32768)
+            self.verify(sources=archive, source_manifest="source-pins.json", maximum_bytes=32768)
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
             packed.writestr("manifest.json", json.dumps([item]))
             packed.writestr("0.bundle", b"x" * 40000)
         with self.assertRaisesRegex(ValueError, "Expanded source archive exceeds size limit"):
-            self.verify(sources=archive, maximum_bytes=32768)
+            self.verify(sources=archive, source_manifest="source-pins.json", maximum_bytes=32768)
         self.execution.assert_not_called()
 
     def test_dirty_snapshot_contains_actual_tracked_and_unignored_bytes_without_changing_index(
@@ -1059,7 +1068,9 @@ class WorkspaceTests(unittest.TestCase):
         owner_digest = {"sha256": hashlib.sha256(owner_identity.encode()).hexdigest()}
 
         def replace_original(directory):
-            registry = Path(self.config["host"]["state"]) / "local-job.json"
+            (registry,) = (Path(self.config["host"]["state"]) / "jobs").glob(
+                "*/" + ACTIVE_LOCAL_RECEIPT
+            )
             self.assertEqual(json.loads(registry.read_bytes())["owner"]["identity"], owner_digest)
             self.assertNotIn(os.fsencode(input_file), registry.read_bytes())
             input_file.unlink()
@@ -1611,6 +1622,8 @@ class WorkspaceTests(unittest.TestCase):
                 "23",
                 "--sources",
                 str(self.root / "sources.zip"),
+                "--source-manifest",
+                "ci/pins.json",
                 "--expect-content-sha256",
                 "a" * 64,
                 "--guest-offline",
@@ -1636,6 +1649,7 @@ class WorkspaceTests(unittest.TestCase):
         )
         self.assertEqual(verify.call_args.kwargs["timeout"], 23)
         self.assertEqual(verify.call_args.kwargs["sources"], self.root / "sources.zip")
+        self.assertEqual(verify.call_args.kwargs["source_manifest"], "ci/pins.json")
         self.assertEqual(verify.call_args.kwargs["expect_content_sha256"], "a" * 64)
         self.assertIs(verify.call_args.kwargs["guest_offline"], True)
         self.assertEqual(verify.call_args.kwargs["guest_stdin"], self.root / "stdin")
@@ -1681,7 +1695,7 @@ class WorkspaceTests(unittest.TestCase):
             def flush(self):
                 test.assertEqual(test.events, ["construct"])
                 location = Path(self.getvalue().removeprefix("Job directory: ").strip())
-                receipt = json.loads((location / "lease.json").read_text())
+                receipt = json.loads((location / ACTIVE_LOCAL_RECEIPT).read_text())
                 test.assertEqual(receipt["state"], "preparing")
                 test.assertEqual(receipt["workspace"]["source"]["commit"], test.commit)
                 test.assertTrue((location / "vm.log").is_file())
@@ -1699,7 +1713,9 @@ class WorkspaceTests(unittest.TestCase):
             ):
                 directory, receipt = workspace.run_from_args(self.config, args)
                 self.assertEqual(stdout.getvalue(), "")
-                self.assertEqual(terminal.getvalue(), f"Job directory: {directory}\n")
+                active = Path(self.config["host"]["state"]) / "jobs" / receipt["name"]
+                self.assertEqual(terminal.getvalue(), f"Job directory: {active}\n")
+                self.assertEqual(directory, self.results / receipt["name"])
                 self.assertEqual(receipt["exitCode"], 0)
                 self.assertIn("create", self.events)
 

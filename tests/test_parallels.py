@@ -180,7 +180,6 @@ class ParallelsTests(unittest.TestCase):
                 )
                 dotnet_x64 = "$dotnetX64" if version is not None else "$null"
                 self.assertIn(f"$env:VM_RUNNER_DOTNET_X64_BIN={dotnet_x64};", setup)
-                self.assertIn("$env:VM_RUNNER_SDK_TOOLING_X64_SOURCE=$null;", setup)
                 self.assertIn("$env:VM_RUNNER_PREPARED_MANIFEST_SHA256=$null;", setup)
                 self.assertNotIn("$env:VM_RUNNER_OWNED_VM=", setup)
                 self.assertIn(r"$env:DOTNET_BIN='C:\CI worker''s tools\dotnet\dotnet.exe';", setup)
@@ -198,35 +197,10 @@ class ParallelsTests(unittest.TestCase):
                     )
                     self.assertIn("Test-RunnerPath $dotnetX64 $false", setup)
 
-    def test_hosted_runner_exports_only_the_completed_x64_sdk_tooling_checkout(self):
-        path, evidence = self.build_evidence_fixture()
-        evidence["windowsProvisioning"]["dotnetX64"] = "10.0.403"
-        self.write_build_evidence(path, evidence)
-        directory = str(PureWindowsPath(self.profile["work_root"]) / self.vm.name)
-        self.vm.create()
-        self.receipt["windowsX64SDKTooling"] = {
-            "repository": "example/build-tools",
-            "revision": "a" * 40,
-        }
-        with self.assertRaisesRegex(RuntimeError, "checkout was not verified"):
-            self.vm.launch_runner(directory, "fixture-jit", self.vm.log)
-        self.assertNotIn("guestRunner", self.receipt)
-        self.receipt["sourceTransfer"] = {"setupComplete": True}
-        with patch("vm_runner.parallels.WindowsRunner") as runner:
-            runner.return_value.inspect.return_value = "running"
-            self.vm.launch_runner(directory, "fixture-jit", self.vm.log)
-        setup = runner.return_value.request.call_args.kwargs["setup"]
-        checkout = PureWindowsPath(directory) / "sources" / "sdk-tooling-x64"
-        self.assertIn(f"$sdkToolingX64='{checkout}';", setup)
-        validation = setup.index("Test-RunnerPath $sdkToolingX64 $true")
-        self.assertLess(
-            validation, setup.index("$env:VM_RUNNER_SDK_TOOLING_X64_SOURCE=$sdkToolingX64;")
-        )
-
     def test_profile_cannot_override_reserved_runner_environment(self):
         self.build_evidence_fixture()
         validate_machine(self.profile | {"environment": {"CARGO_HOME": r"C:\tools\cargo"}})
-        for name in ("VM_RUNNER_DOTNET_X64_BIN", "vm_runner_sdk_tooling_x64_source"):
+        for name in ("VM_RUNNER_DOTNET_X64_BIN", "vm_runner_source_manifest"):
             with self.subTest(variable=name), self.assertRaisesRegex(ValueError, "reserved"):
                 validate_machine(self.profile | {"environment": {name: "override"}})
 
@@ -925,17 +899,6 @@ class ParallelsTests(unittest.TestCase):
         archive, _ = self.source_archive()
         with self.assertRaisesRegex(RuntimeError, "configured checksum"):
             self.vm.install_sources(self.runner_directory, archive, "0" * 64, io.BytesIO())
-        self.vm.powershell.assert_not_called()
-        self.assertNotIn("sourceTransfer", self.receipt)
-
-    def test_candidate_sources_require_sealed_x64_dotnet_evidence_before_transfer(self):
-        archive, digest = self.source_archive()
-        self.receipt["windowsX64SDKTooling"] = {
-            "repository": "example/build-tools",
-            "revision": "a" * 40,
-        }
-        with self.assertRaisesRegex(RuntimeError, "sealed x64 .NET SDK evidence"):
-            self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceTransfer", self.receipt)
 

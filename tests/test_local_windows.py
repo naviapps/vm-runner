@@ -25,7 +25,7 @@ from vm_runner.artifacts import TRANSFER_BYTES, store_chunks, synced_artifact_ou
 from vm_runner.config import load
 from vm_runner.local_windows import WindowsSession
 from vm_runner.parallels import Parallels
-from vm_runner.state import Lease
+from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease
 
 VM_ID = "12345678-1234-1234-1234-123456789abc"
 BASELINE = "{87654321-4321-4321-4321-cba987654321}"
@@ -1246,7 +1246,9 @@ class WindowsJobTests(unittest.TestCase):
         self.assertNotIn("artifactArchive", receipt)
         self.assertFalse((directory / "artifacts.zip").exists())
         self.assertFalse(list(directory.glob(".artifact-*")))
-        self.assertFalse((Path(self.host["state"]) / "local-job.json").exists())
+        self.assertFalse(
+            list((Path(self.host["state"]) / "jobs").glob("*/" + ACTIVE_LOCAL_RECEIPT))
+        )
         self.assertEqual(json.loads((directory / "lease.json").read_text()), receipt)
         with Lease(self.host["state"]):
             pass
@@ -1356,8 +1358,7 @@ class ExistingParallelsLifecycleTests(unittest.TestCase):
                     [event[0] for event in events[:3]],
                     ["snapshot-list", "snapshot-switch", "start"],
                 )
-                self.assertEqual(json.loads((job / "lease.json").read_text()), receipt)
-                recovery_pointer = root / "state/local-job.json"
+                active = root / "state/jobs" / receipt["name"] / ACTIVE_LOCAL_RECEIPT
                 failures = {
                     "changed-owner": 3,
                     "stop-timeout-running": 4,
@@ -1366,13 +1367,16 @@ class ExistingParallelsLifecycleTests(unittest.TestCase):
                 if case in failures:
                     self.assertEqual(receipt["state"], "cleanup-required")
                     self.assertEqual(receipt["exitCode"], 1)
-                    self.assertTrue(recovery_pointer.is_file())
+                    self.assertEqual(json.loads(active.read_text()), receipt)
+                    self.assertEqual(job, active.parent.resolve())
+                    self.assertFalse((root / "results" / receipt["name"]).exists())
                     self.assertEqual(len(events), failures[case])
                     self.assertNotIn("restoredBaseline", receipt)
                 else:
+                    self.assertEqual(json.loads((job / "lease.json").read_text()), receipt)
                     self.assertEqual(receipt["state"], "finished")
                     self.assertEqual(receipt["exitCode"], 0)
-                    self.assertFalse(recovery_pointer.exists())
+                    self.assertFalse(active.exists())
                     self.assertEqual(
                         [event[0] for event in events],
                         ["snapshot-list", "snapshot-switch", "start", "stop", "snapshot-switch"],
@@ -1412,7 +1416,7 @@ class ExistingParallelsLifecycleTests(unittest.TestCase):
                         {"outcome": "timeout", "timeoutSeconds": 120},
                     )
                     self.assertNotIn("windowsStopTimeoutRecovered", recovered)
-                    self.assertFalse(recovery_pointer.exists())
+                    self.assertFalse(active.exists())
 
 
 class GuestInitializationTests(unittest.TestCase):

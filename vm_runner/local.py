@@ -7,6 +7,7 @@ never imports a product or treats a successful guest command as product acceptan
 import argparse
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from .artifacts import copy_with_digest, staged_output, synced_artifact_output
 from .local_artifacts import tart_artifact_members
 from .parallels import Parallels
 from .state import (
-    LOCAL_RECEIPT_IDENTITY_FIELDS,
+    ACTIVE_LOCAL_RECEIPT,
     ExecutionInterrupted,
     Lease,
     digest_process_identity,
@@ -31,14 +32,10 @@ from .state import (
     phase,
     process_identity,
     process_matches_identity,
-    read_registered_local_receipt,
-    read_state_json,
     require_finished_actions,
-    require_stable_directory,
-    state_directory,
     sync_directory,
     sync_parent_directories,
-    valid_process_identity,
+    unfinished_local_receipts,
     write_json,
 )
 from .vm import (
@@ -183,26 +180,8 @@ def collect_tart_directory(session, root, *, exclude=(), **options):
     return session.collect_tar([*command, "-C", session.guest, root], root=root, **options)
 
 
-def _owned_path(path, *, directory=False):
-    info = path.lstat()
-    expected = stat.S_ISDIR if directory else stat.S_ISREG
-    if (
-        not expected(info.st_mode)
-        or info.st_uid != os.getuid()
-        or directory
-        and info.st_mode & 0o077
-    ):
-        raise RuntimeError("Unsafe local recovery path: " + str(path))
-    return {"device": info.st_dev, "inode": info.st_ino}
-
-
-def _remove_local_pointer(pointer):
-    pointer.unlink()
-    sync_directory(pointer.parent)
-
-
 @contextmanager
-def _finish_local_job(pointer, receipt, save):
+def _finish_local_job(path, receipt, save):
     try:
         yield
         receipt["state"] = "finished"
@@ -213,43 +192,31 @@ def _finish_local_job(pointer, receipt, save):
         )
     finally:
         receipt["finished"] = time.time()
-        # Keep the recovery pointer until the finished receipt is durable.
         save()
         if receipt["state"] == "finished":
-            _remove_local_pointer(pointer)
+            final = path.with_name("lease.json")
+            if os.path.lexists(final):
+                raise FileExistsError("Local job already has a terminal receipt")
+            path.rename(final)
+            sync_directory(path.parent)
 
 
 def recover_local(host):
-    """Recover the registered local job while the caller holds the execution Lease.
+    """Recover the canonical local job while the caller holds the execution Lease.
 
     No lease is acquired here, so controller recovery can use the same boundary.
     Recovery only cleans up; guest operations/results are never replayed or reused.
     """
-    pointer = Path(host["state"]) / "local-job.json"
     try:
-        pointer.lstat()
-    except FileNotFoundError:
-        return
-    try:
-        with state_directory(None, pointer.parent, owned=True, private=True) as (
-            directory,
-            initial,
-        ):
-            # Direct workspace receipts can include a large source inventory.
-            record = read_state_json(directory, pointer.name, maximum_bytes=None)
-            owner = record["owner"]
-            if (
-                type(owner["pid"]) is not int
-                or owner["pid"] <= 0
-                or not valid_process_identity(
-                    owner["identity"], allow_digest=record["backend"] == "tart"
-                )
-            ):
-                raise ValueError("Local registry identity mismatch")
-            path, receipt = read_registered_local_receipt(host, record, maximum_bytes=None)
-            require_stable_directory(directory, initial)
+        active = unfinished_local_receipts(host)
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
-        raise RuntimeError("Invalid registered local receipt") from error
+        raise RuntimeError(f"Cannot read canonical local job state: {error}") from None
+    if not active:
+        return
+    if len(active) != 1:
+        raise RuntimeError("Multiple active local jobs require inspection")
+    ((path, receipt),) = active
+    owner = receipt["owner"]
     identity = process_identity(owner["pid"], require_observation=True)
     if process_matches_identity(identity, owner["identity"]):
         raise RuntimeError("Recorded local job owner is still alive")
@@ -257,18 +224,50 @@ def recover_local(host):
     receipt.update(recovered=time.time(), exitCode=1)
     receipt.setdefault("error", "Local job owner lost; recovered results cannot be accepted")
     save = lambda: write_json(path, receipt)
-    with _finish_local_job(pointer, receipt, save):
+    with _finish_local_job(path, receipt, save):
         if not finished:
             log_path = path.parent / "vm.log"
-            if log_path.exists() or log_path.is_symlink():
-                _owned_path(log_path)
-            with log_path.open("ab") as log:
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            descriptor = os.open(log_path, flags, 0o600)
+            with os.fdopen(descriptor, "ab") as log:
+                info = os.fstat(log.fileno())
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or info.st_nlink != 1
+                ):
+                    raise RuntimeError("Unsafe local VM log")
                 factory = Parallels if receipt["backend"] == "parallels" else TartVM
                 vm = factory(host, receipt["vmProfile"], receipt, save, log)
                 with phase(receipt, "cleanup-vm"):
                     vm.cleanup()
     if receipt["state"] != "finished":
         raise RuntimeError("Local cleanup incomplete: " + receipt["cleanupError"])
+
+
+def _publish_local_result(job, result, destination):
+    """Publish only completed, private result files without replacing an existing export."""
+    for name in ("vm.log", "lease.json"):
+        with (job / name).open("rb") as source, (result / name).open("xb") as output:
+            shutil.copyfileobj(source, output)
+        (result / name).chmod(0o600)
+    for entry in result.rglob("*"):
+        info = entry.lstat()
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+            raise ValueError("Unsafe local result entry: " + str(entry.relative_to(result)))
+    destination.mkdir(mode=0o700)
+    reserved = destination.stat()
+    try:
+        result.rename(destination)
+    except OSError:
+        try:
+            current = destination.lstat()
+            if (current.st_dev, current.st_ino) == (reserved.st_dev, reserved.st_ino):
+                destination.rmdir()
+        except OSError:
+            pass
+        raise
+    sync_directory(destination.parent)
 
 
 def execute_job(
@@ -326,7 +325,12 @@ def execute_job(
         }
         lease = str(uuid.uuid4())
         name = vm_name(prefix + lease)
-        directory = Path(results).resolve() / name
+        state = Path(host["state"]).resolve(strict=True)
+        output = Path(results).resolve()
+        if output.is_relative_to(state):
+            raise ValueError("Local results must stay outside controller state")
+        output.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = state / "jobs" / name
         directory.mkdir(mode=0o700, parents=True, exist_ok=False)
         receipt = {
             "schema": 1,
@@ -335,7 +339,6 @@ def execute_job(
             "vmName": profile["vm_name"] if provider == "parallels" else name,
             "backend": provider,
             "owner": owner,
-            "receiptPath": str(directory / "lease.json"),
             "host": settings,
             "vmProfile": profile,
             "started": time.time(),
@@ -343,72 +346,70 @@ def execute_job(
             "exitCode": 1,
             "context": dict(context or {}),
         }
-        save = lambda: write_json(directory / "lease.json", receipt)
-        # Open diagnostics before publishing ownership; failure here cannot leave a live job.
-        with (directory / "vm.log").open("xb") as log:
-            save()
-            # Persist both directory chains before publishing the durable pointer.
-            sync_parent_directories(directory)
-            sync_parent_directories(Path(host["state"]))
-            pointer = Path(host["state"]) / "local-job.json"
-            write_json(
-                pointer,
-                {key: receipt[key] for key in LOCAL_RECEIPT_IDENTITY_FIELDS}
-                | {
-                    "state": "registered",
-                    "path": receipt["receiptPath"],
-                    "directoryIdentity": _owned_path(directory, directory=True),
-                },
-            )
-            vm = None
-            session = None
-            try:
-                factory = provider_factory or (Parallels if provider == "parallels" else TartVM)
-                if provider == "parallels":
-                    vm = factory(host, profile, receipt, save, log)
-                    session = WindowsSession(directory, receipt, save, vm, log)
-                else:
-                    vm = factory(host, profile, receipt, save, log, clone_source=clone_source)
-                    session = Session(directory, receipt, save, vm, log)
-                if prepare is None or prepare(session) is not False:
-                    receipt["state"] = "creating"
-                    save()
-                    with phase(receipt, "create"):
-                        if guest_offline:
-                            vm.require_guest_offline()
-                        vm.create()
-                    receipt["state"] = "booting"
-                    save()
-                    with phase(receipt, "boot"):
-                        if guest_offline:
-                            vm.start(guest_offline=True)
-                        else:
-                            vm.start()
-                    if provider == "parallels":
-                        with phase(receipt, "inspect-guest"):
-                            receipt["guest"] = vm.info()
-                    receipt["state"] = "running"
-                    save()
-                    with phase(receipt, "operation"):
-                        operation(session)
-                receipt["exitCode"] = 0
-            except (Exception, ExecutionInterrupted, KeyboardInterrupt) as error:
-                receipt.update(error=_receipt_error(error, receipt["state"]), exitCode=1)
-            finally:
+        journal = directory / ACTIVE_LOCAL_RECEIPT
+        save = lambda: write_json(journal, receipt)
+        # Open private diagnostics before publishing the only recovery receipt.
+        with tempfile.TemporaryDirectory(dir=output, prefix=".vm-runner-") as staging:
+            result = Path(staging) / name
+            result.mkdir(mode=0o700)
+            with (directory / "vm.log").open("xb") as log:
+                save()
+                sync_parent_directories(directory)
+                vm = None
+                session = None
                 try:
-                    if session is not None and session.uploaded and collect is not None:
-                        receipt["state"] = "collecting"
+                    factory = provider_factory or (Parallels if provider == "parallels" else TartVM)
+                    if provider == "parallels":
+                        vm = factory(host, profile, receipt, save, log)
+                        session = WindowsSession(result, receipt, save, vm, log)
+                    else:
+                        vm = factory(host, profile, receipt, save, log, clone_source=clone_source)
+                        session = Session(result, receipt, save, vm, log)
+                    if prepare is None or prepare(session) is not False:
+                        receipt["state"] = "creating"
                         save()
-                        with phase(receipt, "artifacts"):
-                            collect(session)
+                        with phase(receipt, "create"):
+                            if guest_offline:
+                                vm.require_guest_offline()
+                            vm.create()
+                        receipt["state"] = "booting"
+                        save()
+                        with phase(receipt, "boot"):
+                            if guest_offline:
+                                vm.start(guest_offline=True)
+                            else:
+                                vm.start()
+                        if provider == "parallels":
+                            with phase(receipt, "inspect-guest"):
+                                receipt["guest"] = vm.info()
+                        receipt["state"] = "running"
+                        save()
+                        with phase(receipt, "operation"):
+                            operation(session)
+                    receipt["exitCode"] = 0
                 except (Exception, ExecutionInterrupted, KeyboardInterrupt) as error:
-                    receipt.update(artifactError=_receipt_error(error, "collecting"), exitCode=1)
+                    receipt.update(error=_receipt_error(error, receipt["state"]), exitCode=1)
                 finally:
-                    with _finish_local_job(pointer, receipt, save):
-                        if vm is not None:
-                            with phase(receipt, "cleanup-vm"):
-                                vm.cleanup()
-        return directory, receipt
+                    try:
+                        if session is not None and session.uploaded and collect is not None:
+                            receipt["state"] = "collecting"
+                            save()
+                            with phase(receipt, "artifacts"):
+                                collect(session)
+                    except (Exception, ExecutionInterrupted, KeyboardInterrupt) as error:
+                        receipt.update(
+                            artifactError=_receipt_error(error, "collecting"), exitCode=1
+                        )
+                    finally:
+                        with _finish_local_job(journal, receipt, save):
+                            if vm is not None:
+                                with phase(receipt, "cleanup-vm"):
+                                    vm.cleanup()
+            if receipt["state"] != "finished":
+                return directory, receipt
+            destination = output / name
+            _publish_local_result(directory, result, destination)
+            return destination, receipt
 
 
 def main(argv=None):

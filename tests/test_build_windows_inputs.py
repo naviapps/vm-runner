@@ -196,13 +196,29 @@ class BuildWindowsInputsTests(unittest.TestCase):
             "dotnet-x64", json.loads((self.output / "bundle.json").read_bytes())["assets"]
         )
 
-    def test_x64_dotnet_archive_cannot_select_arm64_or_a_different_sdk_version(self):
+    def test_x64_dotnet_archive_requires_exact_url_and_sha512(self):
+        lock = self.root / "provisioning/runtime-inputs.toml"
+        text = lock.read_text()
+        _, _, runtime = staging.windows_contract(self.root)
+        pin = runtime["dotnet-x64"]
+        url, digest = pin["url"], pin["sha512"]
+        cases = {
+            "architecture": text.replace(url, url.replace("-win-x64.zip", "-win-arm64.zip")),
+            "archive path": text.replace(url, url.replace("/dotnet/Sdk/", "/other/Sdk/")),
+            "hash algorithm": text.replace(f'sha512 = "{digest}"', f'sha256 = "{digest[:64]}"'),
+        }
+        for case, changed in cases.items():
+            with (
+                self.subTest(case=case),
+                self.assertRaisesRegex(ValueError, "Windows x64 .NET SDK archive"),
+            ):
+                lock.write_text(changed)
+                staging.windows_contract(self.root)
+
+    def test_x64_dotnet_archive_requires_the_same_sdk_version(self):
         lock = self.root / "provisioning/runtime-inputs.toml"
         text = lock.read_text()
         version = staging.windows_contract(self.root)[0]["dotnetVersion"]
-        lock.write_text(text.replace("-win-x64.zip", "-win-arm64.zip"))
-        with self.assertRaisesRegex(ValueError, "Windows x64 .NET SDK archive"):
-            staging.windows_contract(self.root)
         lock.write_text(
             text.replace(
                 f'[windows-11.dotnet-x64]\nruntime = "dotnet"\nversion = "{version}"',

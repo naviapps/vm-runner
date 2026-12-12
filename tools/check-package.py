@@ -32,18 +32,14 @@ def check_distribution(run, work, runtime_files):
         } == runtime_files, "Unexpected runtime inventory in the source distribution"
         archive.extractall(work, filter="data")
 
-    # Build from a tree with local files next to the shipped recipes and examples.
-    local_files = {
-        ".github/local-fixture.toml",
-        "acceptance/local-fixture.json",
-        "docs/local-fixture.md",
-        "examples/minimal/source/local-fixture.json",
-        "provisioning/macos-26/local-fixture.toml",
-        "tools/controller-release-tree/local-fixture.toml",
-    }
+    # A source checkout may contain operator settings and private artifacts.
+    # Test the same package selection with local files beside the runtime.
+    local_files = {"local.toml", "vm_runner/local-fixture.toml", "results/local-fixture.json"}
     source_tree = work / directory
-    for path in local_files:
-        (source_tree / path).touch(exist_ok=False)
+    for name in local_files:
+        path = source_tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=False)
     fixture_dist = work / "fixture-dist"
     run(*build, "--sdist", "--offline", "--out-dir", fixture_dist, source_tree, cwd=work)
     with tarfile.open(next(fixture_dist.glob("*.tar.gz"))) as archive:

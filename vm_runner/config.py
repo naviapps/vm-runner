@@ -6,6 +6,7 @@ import tomllib
 from pathlib import Path
 
 from .local_windows import validate as validate_windows
+from .sources import manifest_path, valid_repository
 from .vm import (
     DEFAULT_BOOT_TIMEOUT,
     DEFAULT_JOB_TIMEOUT,
@@ -25,7 +26,6 @@ HOST_LABELS = {
     "run_label_prefix": DEFAULT_RUN_LABEL_PREFIX,
     "launch_agent_label": DEFAULT_LAUNCH_AGENT_LABEL,
 }
-SOURCE_KINDS = ("cargo_sources", "swift_sources", "tooling_sources")
 REPOSITORY_IDENTITY_FIELDS = {"id", "default_branch", "visibility", "events"}
 PROFILE_FIELDS = {"provider", "enabled", "environment", "path", "boot_timeout", "job_timeout"}
 PROVIDER_FIELDS = {
@@ -168,10 +168,16 @@ def load(path, *, path_environment=None):
             identity,
             field,
             fields=REPOSITORY_IDENTITY_FIELDS
-            | {"enabled", "workflows", "profiles", "collect_artifacts", "windows_x64_sdk_tooling"}
-            | set(SOURCE_KINDS),
+            | {
+                "enabled",
+                "workflows",
+                "profiles",
+                "collect_artifacts",
+                "sources",
+                "source_manifest",
+            },
         )
-        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository) or ".." in repository:
+        if not valid_repository(repository):
             raise ValueError("Invalid repository")
         if type(identity.get("enabled", False)) is not bool:
             raise ValueError(f"{field}.enabled must be true or false")
@@ -198,41 +204,20 @@ def load(path, *, path_environment=None):
             and not selected_profiles
         ):
             raise ValueError(f"{field}.profiles must list provisioned profiles")
-        sources = {}
-        for kind in SOURCE_KINDS:
-            selection = identity.get(kind, {})
-            if not isinstance(selection, dict):
-                raise ValueError("Dependency source allowlists must be mappings")
-            for source, expected in selection.items():
+        if "source_manifest" in identity or "sources" in identity:
+            manifest_path(identity.get("source_manifest"))
+            sources = _table(identity.get("sources"), field + ".sources")
+            if not sources:
+                raise ValueError("A source manifest requires enrolled repositories")
+            for source, expected in sources.items():
+                _table(expected, f"{field}.sources.{source}", fields=REPOSITORY_IDENTITY_FIELDS)
                 if (
-                    not isinstance(source, str)
-                    or not re.fullmatch(r"[\w.-]+/[\w.-]+", source)
-                    or ".." in source
-                    or not isinstance(expected, dict)
+                    not valid_repository(source)
                     or type(expected.get("id")) is not int
                     or expected["id"] <= 0
                 ):
-                    raise ValueError(
-                        "Dependency sources require explicit repository names and positive IDs"
-                    )
-                if source in sources and sources[source] != expected:
-                    raise ValueError("Dependency repository identity conflicts")
-                _table(expected, f"{field}.{kind}.{source}", fields=REPOSITORY_IDENTITY_FIELDS)
+                    raise ValueError("Dependency sources require repository names and positive IDs")
                 repository_policy(expected)
-                sources[source] = expected
-        if "windows_x64_sdk_tooling" in identity:
-            candidate = identity["windows_x64_sdk_tooling"]
-            if (
-                not isinstance(candidate, dict)
-                or candidate.keys() != {"repository", "revision"}
-                or not isinstance(candidate["repository"], str)
-                or candidate["repository"] not in identity.get("tooling_sources", {})
-                or not isinstance(candidate["revision"], str)
-                or not re.fullmatch(r"[a-f0-9]{40}", candidate["revision"])
-            ):
-                raise ValueError(
-                    "Windows x64 SDK tooling requires an enrolled tooling repository and a full SHA"
-                )
         if type(identity.get("collect_artifacts", False)) is not bool:
             raise ValueError("Artifact collection must be explicitly true or false")
     _seconds(host.get("poll_seconds", DEFAULT_POLL_SECONDS), "host.poll_seconds", 5, 3600)

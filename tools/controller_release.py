@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 
 from vm_runner.config import enabled_repositories, load, repository_policy
 from vm_runner.github import QUEUE_DISCOVERY_STATUSES, GitHub
-from vm_runner.state import Lease, require_finished_actions
+from vm_runner.state import Lease, require_finished_actions, unfinished_local_receipts
 
 ACTIVE_RUN_STATES = (*QUEUE_DISCOVERY_STATUSES, "waiting", "requested")
 
@@ -15,8 +15,7 @@ ACTIVE_RUN_STATES = (*QUEUE_DISCOVERY_STATUSES, "waiting", "requested")
 def hold_idle(config, github, wait):
     state = Path(config["host"]["state"])
     with Lease(state):
-        pointer = state / "local-job.json"
-        if pointer.exists() or pointer.is_symlink():
+        if unfinished_local_receipts(config["host"]):
             raise RuntimeError("A local job still owns recovery")
         require_finished_actions(state)
         for repository, options in enabled_repositories(config):

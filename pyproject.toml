@@ -35,48 +35,5 @@ select = ["E4", "E7", "E9", "F", "I", "RUF100", "B006"]
 # Local callable binding is a style choice, not a correctness failure.
 ignore = ["E731"]
 
-[tool.hatch.build.targets.wheel]
+[tool.hatch.build]
 include = ["/vm_runner/*.py", "/vm_runner/config.example.toml"]
-
-[tool.hatch.build.targets.sdist]
-include = [
-  "/vm_runner/*.py",
-  "/vm_runner/config.example.toml",
-  "/tests/*.py",
-  "/tools/*.py",
-  "/tools/controller-release-tree/Cargo.lock",
-  "/tools/controller-release-tree/Cargo.toml",
-  "/tools/controller-release-tree/src/**/*.rs",
-  "/tools/controller-release-tree/tests/**/*.rs",
-  "/acceptance/windows_runner.py",
-  # Ship the reviewed recipes and sample inputs, without local operational files.
-  "/provisioning/README.md",
-  "/provisioning/runtime-inputs.toml",
-  "/provisioning/macos-tools.toml",
-  "/provisioning/tart-guest-agent.plist",
-  "/provisioning/macos-26/base-inputs.toml",
-  "/provisioning/macos-26/macos-26.pkr.hcl",
-  "/provisioning/macos-26/packer-bootstrap.sh",
-  "/provisioning/macos-26/provision.sh",
-  "/provisioning/macos-26/tool-manifest.json",
-  "/provisioning/macos-26/verify_tools.py",
-  "/provisioning/macos-27/base-inputs.toml",
-  "/provisioning/macos-27/native-bootstrap.sh",
-  "/provisioning/windows/README.md",
-  "/provisioning/windows/bootstrap.ps1",
-  "/provisioning/windows/build-tools.vsconfig",
-  "/provisioning/windows/toolchain.toml",
-  "/provisioning/windows/verify_build_target.py",
-  "/examples/minimal/README.md",
-  "/examples/minimal/source/cases.json",
-  "/examples/minimal/source/check.py",
-  "/docs/CONTROLLER-RELEASE.md",
-  "/docs/LOCAL-VERIFICATION.md",
-  "/docs/OPERATIONS.md",
-  "/docs/WINDOWS-TRANSPORT.md",
-  "/.github/workflows/check.yml",
-  "/.github/workflows/runner-check.yml",
-  "/.dprint.json",
-  "/.gitignore",
-  "/mise.toml",
-]

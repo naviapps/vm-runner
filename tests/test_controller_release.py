@@ -14,7 +14,7 @@ class ReleaseGuardTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.state = Path(temporary.name)
+        self.state = Path(temporary.name).resolve()
         self.config = {
             "host": {"state": str(self.state)},
             "repositories": {
@@ -47,13 +47,13 @@ class ReleaseGuardTests(unittest.TestCase):
             ],
         )
 
-    def test_refuses_local_pointer_unfinished_actions_and_busy_execution(self):
-        pointer = self.state / "local-job.json"
-        pointer.symlink_to(self.state / "missing")
+    def test_refuses_unfinished_local_and_actions_jobs_and_busy_execution(self):
         wait = Mock()
-        with self.assertRaisesRegex(RuntimeError, "local job still owns recovery"):
+        with (
+            patch("tools.controller_release.unfinished_local_receipts", return_value=[(None, {})]),
+            self.assertRaisesRegex(RuntimeError, "local job still owns recovery"),
+        ):
             hold_idle(self.config, self.github, wait)
-        pointer.unlink()
         receipt = self.state / "jobs/fixture/receipt.json"
         receipt.parent.mkdir(parents=True)
         receipt.write_text('{"state": "cleanup-required"}')

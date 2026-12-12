@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from vm_runner import local, state
 from vm_runner.parallels import Parallels
-from vm_runner.state import Lease, write_json
+from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, write_json
 from vm_runner.vm import Runtime, TartVM
 
 IMAGE = "ghcr.io/example/fixture@sha256:" + "a" * 64
@@ -118,26 +118,23 @@ class LocalTests(unittest.TestCase):
         self.assertEqual(self.provider.call_args.kwargs["clone_source"], source)
         operation.assert_called_once()
 
-    def test_private_receipt_and_durable_registry_exist_before_provider_construction(self):
+    def test_private_canonical_receipt_precedes_provider_construction_and_export(self):
         original = self.provider
 
         def factory(host, profile, receipt, save, log, **options):
-            pointer = Path(host["state"]) / "local-job.json"
-            registered = json.loads(pointer.read_text())
-            path = Path(registered["path"])
-            self.assertEqual(path, Path(receipt["receiptPath"]))
+            path = Path(host["state"]) / "jobs" / receipt["name"] / ACTIVE_LOCAL_RECEIPT
             self.assertEqual(json.loads(path.read_text()), receipt)
-            self.assertEqual(registered["owner"], receipt["owner"])
-            self.assertEqual(registered["lease"], receipt["lease"])
-            self.assertEqual(pointer.stat().st_mode & 0o777, 0o600)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertFalse((self.root / "results" / receipt["name"]).exists())
             return original(host, profile, receipt, save, log, **options)
 
         self.provider = factory
         directory, receipt = self.run_job(Mock())
         self.assertEqual(receipt["state"], "finished")
         self.assertTrue((directory / "lease.json").exists())
-        self.assertFalse((Path(self.host["state"]) / "local-job.json").exists())
+        self.assertFalse(
+            list((Path(self.host["state"]) / "jobs").glob("*/" + ACTIVE_LOCAL_RECEIPT))
+        )
 
     def test_failed_log_open_does_not_register_a_job_or_block_retry(self):
         open_path = Path.open
@@ -152,24 +149,65 @@ class LocalTests(unittest.TestCase):
             self.run_job(operation)
         operation.assert_not_called()
         self.assertFalse(self.events)
-        self.assertFalse((Path(self.host["state"]) / "local-job.json").exists())
+        self.assertFalse(
+            list((Path(self.host["state"]) / "jobs").glob("*/" + ACTIVE_LOCAL_RECEIPT))
+        )
         _, receipt = self.run_job(operation)
         self.assertEqual(receipt["exitCode"], 0)
 
-    def test_failed_registry_publication_never_constructs_a_provider(self):
+    def test_failed_journal_publication_never_constructs_a_provider(self):
         write = local.write_json
 
         def checkpoint(path, receipt):
-            if path.name == "local-job.json":
-                raise OSError("registry checkpoint failed")
+            if path.name == ACTIVE_LOCAL_RECEIPT:
+                raise OSError("journal checkpoint failed")
             write(path, receipt)
 
         with (
             patch.object(local, "write_json", side_effect=checkpoint),
-            self.assertRaisesRegex(OSError, "registry"),
+            self.assertRaisesRegex(OSError, "journal"),
         ):
             self.run_job(Mock())
         self.assertFalse(self.events)
+
+    def test_existing_export_is_preserved_after_job_cleanup(self):
+        destination = None
+
+        def operation(session):
+            nonlocal destination
+            destination = self.root / "results" / session.receipt["name"]
+            destination.mkdir(mode=0o700)
+            (destination / "existing").write_bytes(b"previous result")
+
+        with self.assertRaises(FileExistsError):
+            self.run_job(operation)
+        self.assertEqual((destination / "existing").read_bytes(), b"previous result")
+        self.assertFalse((destination / "lease.json").exists())
+        self.assertFalse(list((self.root / "results").glob(".vm-runner-*")))
+        self.assertEqual(self.events[-1], "cleanup")
+
+    def test_unsafe_result_entry_is_never_exported(self):
+        protected = self.root / "existing.txt"
+        protected.write_bytes(b"previous data")
+
+        def operation(session):
+            (session.directory / "linked-artifact").symlink_to(protected)
+
+        with self.assertRaisesRegex(ValueError, "Unsafe local result entry"):
+            self.run_job(operation)
+        self.assertFalse(list((self.root / "results").iterdir()))
+        self.assertEqual(protected.read_bytes(), b"previous data")
+        self.assertEqual(self.events[-1], "cleanup")
+
+    def test_legacy_active_pointer_requires_recovery_with_previous_release(self):
+        legacy = Path(self.host["state"]) / "local-job.json"
+        legacy.parent.mkdir(mode=0o700)
+        legacy.write_bytes(b"retained legacy recovery information")
+        with self.assertRaisesRegex(RuntimeError, "previous VM Runner version"):
+            self.run_job(Mock())
+        self.assertEqual(legacy.read_bytes(), b"retained legacy recovery information")
+        self.assertFalse(self.events)
+        self.assertFalse((self.root / "results").exists())
 
     def test_unfinished_actions_receipts_block_direct_jobs_without_github(self):
         path = Path(self.host["state"]) / "jobs/vm-runner-fixture/receipt.json"
@@ -310,7 +348,9 @@ class LocalTests(unittest.TestCase):
                 verify.assert_not_called()
                 collect.assert_not_called()
                 self.assertEqual(self.events[-1], "cleanup")
-                self.assertFalse((Path(self.host["state"]) / "local-job.json").exists())
+                self.assertFalse(
+                    list((Path(self.host["state"]) / "jobs").glob("*/" + ACTIVE_LOCAL_RECEIPT))
+                )
 
     def test_source_setup_shell_extracts_before_publishing_one_private_lease(self):
         marker = json.dumps({"lease": "test lease"})
@@ -544,7 +584,9 @@ class LocalTests(unittest.TestCase):
                 self.assertEqual(receipt["state"], "finished")
                 self.assertEqual(self.events[-1], "cleanup")
                 self.assertEqual(json.loads((directory / "lease.json").read_text()), receipt)
-                self.assertFalse((Path(self.host["state"]) / "local-job.json").exists())
+                self.assertFalse(
+                    list((Path(self.host["state"]) / "jobs").glob("*/" + ACTIVE_LOCAL_RECEIPT))
+                )
 
     def test_failed_cleanup_is_durable_and_releases_the_host_lease(self):
         self.failure = RuntimeError("ownership changed")
@@ -552,7 +594,8 @@ class LocalTests(unittest.TestCase):
         self.assertEqual(receipt["state"], "cleanup-required")
         self.assertEqual(receipt["cleanupError"], "ownership changed")
         self.assertEqual(receipt["exitCode"], 1)
-        self.assertEqual(json.loads((directory / "lease.json").read_text()), receipt)
+        self.assertEqual(json.loads((directory / ACTIVE_LOCAL_RECEIPT).read_text()), receipt)
+        self.assertFalse((self.root / "results" / directory.name).exists())
         with Lease(self.host["state"]):
             pass
 
@@ -572,8 +615,7 @@ class LocalTests(unittest.TestCase):
             receipt["cleanupError"],
             f"cleanup: subprocess terminated by signal {signal.SIGTERM.value}",
         )
-        self.assertEqual(json.loads((directory / "lease.json").read_text()), receipt)
-        self.assertTrue((Path(self.host["state"]) / "local-job.json").is_file())
+        self.assertEqual(json.loads((directory / ACTIVE_LOCAL_RECEIPT).read_text()), receipt)
         collect.assert_called_once()
 
     def test_unsafe_or_partial_artifacts_leave_no_extraction_or_temporary_transfer(self):
@@ -891,7 +933,6 @@ class LocalRecoveryTests(unittest.TestCase):
             "tart": str(self.tart),
         }
         self.profile = {"image": IMAGE, "cpu": 2, "memory": 2048}
-        self.pointer = Path(self.host["state"]) / "local-job.json"
         self.events = []
         self.running = False
         self.vm_identity = "owned VM process start time command"
@@ -958,7 +999,8 @@ class LocalRecoveryTests(unittest.TestCase):
             self.directory, self.receipt = local.execute_job(
                 self.host, self.profile, self.root / "results", self.operation
             )
-        self.path = self.directory / "lease.json"
+        self.path = self.directory / ACTIVE_LOCAL_RECEIPT
+        self.finished_path = self.directory / "lease.json"
         # Model a crash before any successful cleanup/finished checkpoint.
         self.receipt.update(state="running", exitCode=0)
         self.receipt.pop("finished")
@@ -982,7 +1024,7 @@ class LocalRecoveryTests(unittest.TestCase):
         unrelated.mkdir()
         (unrelated / "keep").write_bytes(b"foreign VM")
         self.recover()
-        recovered = json.loads(self.path.read_text())
+        recovered = json.loads(self.finished_path.read_text())
         self.assertEqual(recovered["state"], "finished")
         self.assertEqual(recovered["exitCode"], 1)
         self.assertIn("recovered", recovered)
@@ -994,9 +1036,9 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertIn(("delete", self.name), self.events)
         self.assertFalse((self.root / "storage/vms" / self.name).exists())
         self.assertEqual((unrelated / "keep").read_bytes(), b"foreign VM")
-        self.assertEqual((self.directory / "diagnostic.txt").read_bytes(), b"retained diagnostic")
+        self.assertFalse((self.root / "results" / self.directory.name).exists())
         self.assertEqual((self.directory / "vm.log").read_bytes(), b"original VM diagnostic\n")
-        self.assertFalse(self.pointer.exists())
+        self.assertFalse(self.path.exists())
         self.assertEqual(recovered["timings"][-1]["name"], "cleanup-vm")
 
     def test_live_owner_blocks_recovery_and_new_work_without_modifying_receipt(self):
@@ -1016,24 +1058,25 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertFalse(self.factories)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse((self.root / "new-results").exists())
-        self.assertTrue(self.pointer.exists())
+        self.assertTrue(self.path.exists())
 
     def test_digest_owner_requires_exact_or_observably_different_process_identity(self):
         owner = self.receipt["owner"]
         raw = owner["identity"]
         digest = hashlib.sha256(raw.encode()).hexdigest()
-        record = json.loads(self.pointer.read_bytes())
 
         def publish(identity):
             owner["identity"] = identity
             write_json(self.path, self.receipt)
-            write_json(self.pointer, record | {"owner": owner})
 
         publish({"sha256": digest, "unknown": True})
-        with Lease(self.host["state"]), self.assertRaisesRegex(RuntimeError, "Invalid registered"):
+        with (
+            Lease(self.host["state"]),
+            self.assertRaisesRegex(RuntimeError, "Cannot read canonical"),
+        ):
             local.recover_local(self.host)
         publish({"sha256": digest})
-        before = self.path.read_bytes(), self.pointer.read_bytes()
+        before = self.path.read_bytes()
         for returncode, stdout, stderr, message in (
             (0, raw, "", "still alive"),
             (1, "", "permission denied", "could not be observed"),
@@ -1046,7 +1089,7 @@ class LocalRecoveryTests(unittest.TestCase):
             ):
                 local.recover_local(self.host)
             self.assertEqual(probe.call_args.args[0][2], str(owner["pid"]))
-            self.assertEqual((self.path.read_bytes(), self.pointer.read_bytes()), before)
+            self.assertEqual((self.path.read_bytes()), before)
         self.assertFalse(self.factories)
         self.assertFalse(self.events)
 
@@ -1054,11 +1097,11 @@ class LocalRecoveryTests(unittest.TestCase):
         with Lease(self.host["state"]), patch.object(subprocess, "run", return_value=observed):
             local.recover_local(self.host)
         self.assertIn(("delete", self.name), self.events)
-        self.assertFalse(self.pointer.exists())
-        self.assertEqual(json.loads(self.path.read_bytes())["exitCode"], 1)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(json.loads(self.finished_path.read_bytes())["exitCode"], 1)
 
     def test_legacy_owner_inspection_failure_preserves_the_active_lease(self):
-        before = self.path.read_bytes(), self.pointer.read_bytes()
+        before = self.path.read_bytes()
         observed = subprocess.CompletedProcess(["ps"], 1, "", "permission denied")
         with (
             Lease(self.host["state"]),
@@ -1066,7 +1109,7 @@ class LocalRecoveryTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "could not be observed"),
         ):
             local.recover_local(self.host)
-        self.assertEqual((self.path.read_bytes(), self.pointer.read_bytes()), before)
+        self.assertEqual((self.path.read_bytes()), before)
         self.assertFalse(self.factories)
         self.assertFalse(self.events)
 
@@ -1087,7 +1130,7 @@ class LocalRecoveryTests(unittest.TestCase):
                 recovered = json.loads(self.path.read_text())
                 self.assertEqual(recovered["state"], "cleanup-required")
                 self.assertEqual(recovered["exitCode"], 1)
-                self.assertTrue(self.pointer.exists())
+                self.assertTrue(self.path.exists())
                 with (
                     patch.object(local, "process_identity", return_value=None),
                     self.assertRaisesRegex(RuntimeError, "Local cleanup incomplete"),
@@ -1098,7 +1141,7 @@ class LocalRecoveryTests(unittest.TestCase):
                     any(event[0] in ("stop", "delete", "clone") for event in self.events)
                 )
                 self.assertEqual(
-                    (self.directory / "diagnostic.txt").read_bytes(), b"retained diagnostic"
+                    (self.directory / "vm.log").read_bytes(), b"original VM diagnostic\n"
                 )
 
     def test_partial_clone_without_recorded_identity_stays_registered_and_blocks_new_work(self):
@@ -1111,40 +1154,22 @@ class LocalRecoveryTests(unittest.TestCase):
         ):
             local.execute_job(self.host, self.profile, self.root / "new-results", Mock())
         self.assertEqual(json.loads(self.path.read_text())["state"], "cleanup-required")
-        self.assertTrue(self.pointer.exists())
+        self.assertTrue(self.path.exists())
         self.assertFalse((self.root / "new-results").exists())
         self.assertFalse(any(event[0] in ("stop", "delete", "clone") for event in self.events))
 
-    def test_successful_finished_receipt_with_leftover_pointer_is_recovered_as_failure(self):
-        self.recover()
-        with (
-            patch.object(local, "_remove_local_pointer", side_effect=OSError("unlink interrupted")),
-            self.assertRaisesRegex(OSError, "unlink"),
-        ):
-            local.execute_job(self.host, self.profile, self.root / "new-results", self.operation)
-        path = Path(json.loads(self.pointer.read_text())["path"])
-        finished = json.loads(path.read_text())
-        self.assertEqual(finished["state"], "finished")
-        self.assertEqual(finished["exitCode"], 0)
-        events = list(self.events)
-        self.recover()
-        self.assertEqual(self.events, events)
-        self.assertEqual(json.loads(path.read_text())["exitCode"], 1)
-        self.assertEqual((path.parent / "diagnostic.txt").read_bytes(), b"retained diagnostic")
-        self.assertFalse(self.pointer.exists())
-
     def test_recovery_is_idempotent_and_takes_no_nested_lease(self):
         self.recover()
-        before, events = self.path.read_bytes(), list(self.events)
+        before, events = self.finished_path.read_bytes(), list(self.events)
         self.recover()
         self.assertEqual(self.events, events)
-        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.finished_path.read_bytes(), before)
         self.assertEqual(len(self.factories), 1)
 
     def test_direct_execution_recovers_before_starting_fresh_work(self):
         def operation(session):
             self.assertFalse((self.root / "storage/vms" / self.receipt["name"]).exists())
-            self.assertEqual(json.loads(self.path.read_text())["exitCode"], 1)
+            self.assertEqual(json.loads(self.finished_path.read_text())["exitCode"], 1)
             self.assertNotEqual(session.lease, self.receipt["lease"])
 
         with patch.object(local, "process_identity", return_value="new owner identity"):
@@ -1154,7 +1179,7 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertNotEqual(directory, self.directory)
         self.assertEqual(receipt["exitCode"], 0)
         self.assertEqual(self.events[0], ("cleanup", self.receipt["name"]))
-        self.assertFalse(self.pointer.exists())
+        self.assertFalse(self.path.exists())
 
     def test_failed_recovery_checkpoint_cannot_bypass_cleanup_and_retry_is_idempotent(self):
         before = self.path.read_bytes()
@@ -1165,14 +1190,14 @@ class LocalRecoveryTests(unittest.TestCase):
             self.recover()
         self.assertIn(("delete", self.name), self.events)
         self.assertFalse((self.root / "storage/vms" / self.name).exists())
-        self.assertTrue(self.pointer.exists())
+        self.assertTrue(self.path.exists())
         self.assertEqual(self.path.read_bytes(), before)
         self.recover()
         self.assertEqual(sum(event[0] == "delete" for event in self.events), 1)
-        self.assertEqual(json.loads(self.path.read_text())["exitCode"], 1)
-        self.assertFalse(self.pointer.exists())
+        self.assertEqual(json.loads(self.finished_path.read_text())["exitCode"], 1)
+        self.assertFalse(self.path.exists())
 
-    def test_final_execution_checkpoint_failure_retains_pointer_after_cleanup(self):
+    def test_final_execution_checkpoint_failure_retains_pending_receipt_after_cleanup(self):
         self.recover()
         self.events.clear()
         write = local.write_json
@@ -1187,75 +1212,69 @@ class LocalRecoveryTests(unittest.TestCase):
             self.assertRaisesRegex(OSError, "final execution"),
         ):
             local.execute_job(self.host, self.profile, self.root / "new-results", Mock())
-        self.assertTrue(self.pointer.exists())
+        (pending,) = (Path(self.host["state"]) / "jobs").glob("*/" + ACTIVE_LOCAL_RECEIPT)
         self.assertEqual(sum(event[0] == "delete" for event in self.events), 1)
-        record = json.loads(self.pointer.read_text())
-        self.assertNotEqual(record["path"], str(self.path))
+        self.assertNotEqual(pending, self.path)
+        self.assertFalse((self.root / "new-results" / pending.parent.name).exists())
         self.recover()
-        self.assertEqual(json.loads(Path(record["path"]).read_text())["exitCode"], 1)
-        self.assertFalse(self.pointer.exists())
+        self.assertEqual(json.loads(pending.with_name("lease.json").read_text())["exitCode"], 1)
+        self.assertFalse(pending.exists())
 
-    def test_finished_checkpoint_precedes_pointer_removal_and_leftover_pointer_is_recoverable(self):
+    def test_finished_checkpoint_precedes_journal_rename(self):
+        rename = Path.rename
+
+        def fail_active(path, target):
+            if path.name == ACTIVE_LOCAL_RECEIPT:
+                raise OSError("journal rename failed")
+            return rename(path, target)
+
         with (
-            patch.object(
-                local, "_remove_local_pointer", side_effect=OSError("pointer removal failed")
-            ),
-            self.assertRaisesRegex(OSError, "pointer removal"),
+            patch.object(Path, "rename", fail_active),
+            self.assertRaisesRegex(OSError, "journal rename"),
         ):
             self.recover()
-        self.assertTrue(self.pointer.exists())
         self.assertEqual(json.loads(self.path.read_text())["state"], "finished")
         self.assertEqual(json.loads(self.path.read_text())["exitCode"], 1)
         events = list(self.events)
         self.recover()
         self.assertEqual(self.events, events)
-        self.assertFalse(self.pointer.exists())
+        self.assertFalse(self.path.exists())
 
-    def test_registry_receipt_identity_mismatches_block_before_provider_or_new_work(self):
-        record = json.loads(self.pointer.read_text())
-        before = self.path.read_bytes()
+    def test_receipt_identity_mismatches_block_recovery(self):
         changes = [
             {"schema": True},
-            {"state": "finished"},
-            {"host": dict(record["host"], state=str(self.root / "other-state"))},
+            {"host": dict(self.host, state=str(self.root / "other-state"))},
             {"name": "other-" + str(uuid.uuid4())},
             {"lease": str(uuid.uuid4())},
-            {"path": str(self.directory / "other.json")},
-            {"owner": {"pid": os.getpid(), "identity": "different owner"}},
             {"owner": {"pid": os.getpid(), "identity": None}},
-            {"directoryIdentity": {"device": 0, "inode": 0}},
+            {"vmName": "different VM"},
+            {"vmProfile": {"provider": "parallels"}},
         ]
         for change in changes:
             with self.subTest(change=change):
-                write_json(self.pointer, record | change)
-                with self.assertRaisesRegex(RuntimeError, "Invalid registered"):
+                write_json(self.path, self.receipt | change)
+                with self.assertRaisesRegex(RuntimeError, "Cannot read canonical"):
                     self.recover()
-                self.assertEqual(self.path.read_bytes(), before)
                 self.assertFalse(self.factories)
                 self.assertFalse(self.events)
-        write_json(self.pointer, record)
-        write_json(self.path, self.receipt | {"receiptPath": str(self.root / "wrong/lease.json")})
-        with self.assertRaisesRegex(RuntimeError, "Invalid registered"):
-            self.recover()
-        self.assertFalse(self.factories)
 
     def test_unsafe_registered_receipts_block_recovery_before_provider_use(self):
         retained = self.directory / "retained.json"
         self.path.rename(retained)
         self.path.symlink_to(retained)
-        with self.assertRaisesRegex(RuntimeError, "Invalid registered"):
+        with self.assertRaisesRegex(RuntimeError, "Cannot read canonical"):
             self.recover()
         self.path.unlink()
         os.link(retained, self.path)
-        with self.assertRaisesRegex(RuntimeError, "Invalid registered"):
+        with self.assertRaisesRegex(RuntimeError, "Cannot read canonical"):
             self.recover()
         retained.unlink()
         self.path.chmod(0o644)
-        with self.assertRaisesRegex(RuntimeError, "Invalid registered"):
+        with self.assertRaisesRegex(RuntimeError, "Cannot read canonical"):
             self.recover()
         self.assertFalse(self.factories)
         self.assertFalse(self.events)
-        self.assertTrue(self.pointer.exists())
+        self.assertTrue(self.path.exists())
 
     def test_registered_receipt_replaced_after_read_blocks_recovery(self):
         original = state.read_state_json
@@ -1267,11 +1286,11 @@ class LocalRecoveryTests(unittest.TestCase):
 
         with (
             patch.object(state, "read_state_json", side_effect=replace_after_read),
-            self.assertRaisesRegex(RuntimeError, "Invalid registered"),
+            self.assertRaisesRegex(RuntimeError, "Cannot read canonical"),
         ):
             self.recover()
         self.assertEqual(json.loads(self.path.read_bytes())["state"], "finished")
-        self.assertTrue(self.pointer.exists())
+        self.assertTrue(self.path.exists())
         self.assertFalse(self.factories)
         self.assertFalse(self.events)
 
@@ -1279,17 +1298,15 @@ class LocalRecoveryTests(unittest.TestCase):
         alias = self.root / "host-alias"
         alias.symlink_to(self.root, target_is_directory=True)
         self.host["state"] = str(alias / "state")
-        record = json.loads(self.pointer.read_bytes())
-        write_json(self.pointer, dict(record, host=self.host))
         context = {"inventory": "x" * 1024**2}
         write_json(self.path, dict(self.receipt, host=self.host, context=context))
 
         self.recover()
 
-        recovered = json.loads(self.path.read_bytes())
+        recovered = json.loads(self.finished_path.read_bytes())
         self.assertEqual(recovered["state"], "finished")
         self.assertEqual(recovered["context"], context)
-        self.assertFalse(self.pointer.exists())
+        self.assertFalse(self.path.exists())
 
     def test_parallels_recovery_recreates_recorded_provider_and_restores_exact_baseline(self):
         self.recover()
@@ -1365,10 +1382,10 @@ class LocalRecoveryTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "Local cleanup incomplete"):
                 local.recover_local(host)
-            failed = json.loads((directory / "lease.json").read_text())
+            failed = json.loads((directory / ACTIVE_LOCAL_RECEIPT).read_text())
             self.assertEqual(failed["state"], "cleanup-required")
             self.assertEqual(failed["cleanupError"], "cleanup: subprocess timed out after 120s")
-            self.assertTrue(self.pointer.exists())
+            self.assertTrue((directory / ACTIVE_LOCAL_RECEIPT).exists())
             self.cleanup_failure = None
             local.recover_local(host)
         recovered = json.loads((directory / "lease.json").read_text())
@@ -1388,7 +1405,7 @@ class LocalRecoveryTests(unittest.TestCase):
                 ("snapshot-switch", profile["vm_id"], "-i", profile["baseline"], "--skip-resume"),
             ],
         )
-        self.assertFalse(self.pointer.exists())
+        self.assertFalse(self.path.exists())
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ from pathlib import Path
 from .job_identity import local_job_lease
 
 MAX_RECEIPT_BYTES = 1024 * 1024
-LOCAL_RECEIPT_IDENTITY_FIELDS = ("schema", "name", "lease", "backend", "host", "owner")
+ACTIVE_LOCAL_RECEIPT = "active-lease.json"
 
 
 class ExecutionInterrupted(BaseException):
@@ -150,38 +150,68 @@ def require_stable_directory(descriptor, initial):
         raise ValueError("State directory entries changed while reading")
 
 
-def read_registered_local_receipt(host, pointer, *, maximum_bytes=MAX_RECEIPT_BYTES):
-    """Bind a registered result to the same directory and receipt during inspection."""
-    name, lease, backend = pointer["name"], pointer["lease"], pointer["backend"]
-    path = Path(pointer["path"])
+def _require_local_identity(host, name, receipt):
+    backend, profile, owner = receipt["backend"], receipt["vmProfile"], receipt["owner"]
     if (
-        type(pointer["schema"]) is not int
-        or pointer["schema"] != 1
-        or pointer["state"] != "registered"
+        type(receipt["schema"]) is not int
+        or receipt["schema"] != 1
         or backend not in ("tart", "parallels")
-        or not isinstance(lease, str)
-        or local_job_lease(name) != lease
-        or not path.is_absolute()
-        or path.name != "lease.json"
-        or path.parent.name != name
-        or str(path) != pointer["path"]
-        or pointer["host"] != local_host_settings(host, backend)
+        or receipt["name"] != name
+        or receipt["lease"] != local_job_lease(name)
+        or receipt["host"] != local_host_settings(host, backend)
+        or profile.get("provider", "tart") != backend
+        or receipt["vmName"] != (profile["vm_name"] if backend == "parallels" else name)
+        or not isinstance(receipt["state"], str)
+        or type(owner["pid"]) is not int
+        or owner["pid"] <= 0
+        or not valid_process_identity(owner["identity"], allow_digest=backend == "tart")
     ):
-        raise ValueError("Invalid local receipt pointer")
-    with absolute_state_directory(path.parent) as (directory, initial):
-        if pointer["directoryIdentity"] != {"device": initial.st_dev, "inode": initial.st_ino}:
-            raise ValueError("Local receipt directory identity differs")
-        receipt = read_state_json(directory, path.name, maximum_bytes=maximum_bytes)
-        profile = receipt["vmProfile"]
-        if (
-            any(receipt[key] != pointer[key] for key in LOCAL_RECEIPT_IDENTITY_FIELDS)
-            or receipt["receiptPath"] != str(path)
-            or profile.get("provider", "tart") != backend
-            or receipt["vmName"] != (profile["vm_name"] if backend == "parallels" else name)
-        ):
-            raise ValueError("Local receipt does not match its pointer")
-        require_stable_directory(directory, initial)
-    return path, receipt
+        raise ValueError("Invalid canonical local job receipt")
+
+
+def unfinished_local_receipts(host, *, maximum_bytes=None):
+    """Read active local receipts confined to the private host state tree."""
+    root = Path(host["state"])
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("Local host state must be an absolute path")
+    if root.is_symlink():
+        raise ValueError("Local host state directory must not be a symbolic link")
+    receipts = []
+    # The configured state root may have an existing ancestor alias (such as macOS /var).
+    root = root.resolve(strict=True)
+    with state_directory(None, root, owned=True) as (state, initial):
+        try:
+            os.stat("local-job.json", dir_fd=state, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("Recover the legacy local job with its previous VM Runner version")
+        try:
+            jobs = state_directory(state, "jobs", owned=True)
+            with jobs as (directory, jobs_initial):
+                for name in sorted(os.listdir(directory)):
+                    if local_job_lease(name) is None:
+                        continue
+                    with state_directory(directory, name, owned=True) as (
+                        job,
+                        job_initial,
+                    ):
+                        receipt = read_state_json(
+                            job, ACTIVE_LOCAL_RECEIPT, absent=True, maximum_bytes=maximum_bytes
+                        )
+                        if receipt is not None:
+                            if job_initial.st_mode & 0o077:
+                                raise ValueError("Active local job directory is not private")
+                            _require_local_identity(host, name, receipt)
+                            receipts.append((root / "jobs" / name / ACTIVE_LOCAL_RECEIPT, receipt))
+                        require_stable_directory(job, job_initial)
+                require_stable_directory(directory, jobs_initial)
+        except FileNotFoundError as error:
+            # A fresh host has no jobs directory. A disappearing job is ambiguous.
+            if error.filename != "jobs":
+                raise
+        require_stable_directory(state, initial)
+    return receipts
 
 
 def digest_process_identity(identity):

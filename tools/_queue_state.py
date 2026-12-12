@@ -1,18 +1,20 @@
 """Read-only evidence of local controller execution; never reserve the host."""
 
 import os
+import stat
 import subprocess
 from pathlib import Path
 
 from vm_runner.job_identity import valid_vm_name
 from vm_runner.state import (
+    MAX_RECEIPT_BYTES,
     absolute_state_directory,
     process_identity,
     process_matches_identity,
-    read_registered_local_receipt,
     read_state_json,
     require_stable_directory,
     state_directory,
+    unfinished_local_receipts,
     valid_process_identity,
 )
 
@@ -98,7 +100,18 @@ def _action_receipt(jobs, name):
     if not valid_vm_name(name):
         raise ValueError("Invalid job directory name")
     with state_directory(jobs, name, owned=True, private=True) as (descriptor, initial):
-        receipt = read_state_json(descriptor, "receipt.json")
+        receipt = read_state_json(descriptor, "receipt.json", absent=True)
+        if receipt is None:
+            terminal = os.stat("lease.json", dir_fd=descriptor, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(terminal.st_mode)
+                or terminal.st_uid != os.getuid()
+                or terminal.st_mode & 0o077
+                or terminal.st_nlink != 1
+            ):
+                raise ValueError("Invalid terminal local job receipt")
+            require_stable_directory(descriptor, initial)
+            return None
         if receipt.get("name") != name:
             raise ValueError("Receipt directory identity differs")
         summary = _summary(receipt)
@@ -132,30 +145,37 @@ def observe_host(config, repository, run_id, attempt):
     try:
         host = config["host"]
         with absolute_state_directory(Path(host["state"])) as (state, state_initial):
-            pointer = read_state_json(state, "local-job.json", absent=True)
-            if pointer is not None:
-                _, receipt = read_registered_local_receipt(host, pointer)
-                active.append(
-                    dict(
-                        _summary(receipt),
-                        kind="local",
-                        owner=_owner_status(
-                            receipt.get("owner"),
-                            observations,
-                            allow_digest=receipt["backend"] == "tart",
-                        ),
-                    )
-                )
             with state_directory(state, "jobs", owned=True) as (jobs, jobs_initial):
                 names = sorted(os.listdir(jobs))
                 if len(names) > MAX_JOB_DIRECTORIES:
                     raise ValueError("Too many job directories for bounded diagnosis")
+                local_names = set()
+                for path, receipt in unfinished_local_receipts(
+                    host, maximum_bytes=MAX_RECEIPT_BYTES
+                ):
+                    local_names.add(path.parent.name)
+                    active.append(
+                        dict(
+                            _summary(receipt),
+                            kind="local",
+                            owner=_owner_status(
+                                receipt.get("owner"),
+                                observations,
+                                allow_digest=receipt["backend"] == "tart",
+                            ),
+                        )
+                    )
                 for name in names:
+                    if name in local_names:
+                        continue
                     try:
-                        receipt, summary = _action_receipt(jobs, name)
+                        result = _action_receipt(jobs, name)
                     except _READ_ERRORS:
                         uncertain = True
                         continue
+                    if result is None:
+                        continue
+                    receipt, summary = result
                     if (
                         receipt.get("repository"),
                         receipt.get("runID"),

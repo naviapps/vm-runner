@@ -410,13 +410,6 @@ def run_job(config, repository, run, job, profile, github):
         try:
             if not still_queued():
                 return directory
-            candidate = (
-                config["repositories"][repository].get("windows_x64_sdk_tooling")
-                if vm.runner_platform == "windows"
-                else None
-            )
-            if candidate:
-                receipt["windowsX64SDKTooling"] = candidate
             with phase(receipt, "sources"):
                 source_archive, sources, snapshot = sources_scope.enter_context(
                     prepare_sources(
@@ -426,7 +419,6 @@ def run_job(config, repository, run, job, profile, github):
                         github,
                         directory,
                         windows_upload=vm.runner_platform == "windows",
-                        windows_x64_sdk_tooling=candidate,
                     )
                 )
             receipt["gitSources"] = sources
