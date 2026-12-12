@@ -220,9 +220,12 @@ candidates and scans again from the first page once. If the second scan is also
 inconsistent, the daemon logs it and waits for the normal polling interval.
 `serve --once` reports the failure instead. Neither command starts a job from an
 incomplete scan. Discovery runs at most four concurrent reads and selects the
-oldest eligible run. Idle repositories need no metadata request; candidate
-identity, workflow and run attempt are rechecked before execution. Set
-`host.poll_seconds` for the enrolled repository count and API budget.
+oldest eligible run. Idle repositories need no metadata request. The controller
+rechecks candidate identity, workflow and run attempt before execution. It
+skips assigned jobs and rechecks the selected job before preparing sources and
+before registering a runner. A rejected refresh records its reason in
+`queueRejection`. Set `host.poll_seconds` for the enrolled repository count and
+API budget.
 Interrupting discovery reaps its owned reads; mutations are never replayed
 automatically.
 

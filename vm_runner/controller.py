@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .artifacts import copy_with_digest
 from .config import DEFAULT_POLL_SECONDS, match_profile
-from .github import GitHub, GitHubError, GitHubPaginationChanged
+from .github import GitHub, GitHubError, GitHubPaginationChanged, queued_job_reason
 from .local_receipt import WindowsBuildEvidenceError, require_windows_build_evidence
 from .parallels import Parallels, WindowsRunner
 from .sources import prepared as prepare_sources
@@ -392,6 +392,15 @@ def run_job(config, repository, run, job, profile, github):
     directory, receipt = new_receipt(config, profile, repository=repository, run=run, job=job)
     save = lambda: write_json(directory / "receipt.json", receipt)
     process = None
+
+    def still_queued():
+        current = github.request(f"repos/{repository}/actions/jobs/{job['id']}")
+        reason = queued_job_reason(run, current, expected_id=job["id"])
+        if reason is None:
+            return True
+        receipt.update(outcome="no-longer-queued", queueRejection=reason)
+        return False
+
     with (
         (directory / "vm.log").open("wb") as log,
         (directory / "runner.log").open("wb") as runner_log,
@@ -399,8 +408,7 @@ def run_job(config, repository, run, job, profile, github):
     ):
         vm = virtual_machine(config["host"], config["profiles"][profile], receipt, save, log)
         try:
-            if github.request(f"repos/{repository}/actions/jobs/{job['id']}")["status"] != "queued":
-                receipt["outcome"] = "no-longer-queued"
+            if not still_queued():
                 return directory
             candidate = (
                 config["repositories"][repository].get("windows_x64_sdk_tooling")
@@ -453,9 +461,7 @@ def run_job(config, repository, run, job, profile, github):
             sources_scope.close()
             # Recheck cancellation and repository identity immediately before registration.
             github.verify_repository(repository, config["repositories"][repository])
-            current = github.request(f"repos/{repository}/actions/jobs/{job['id']}")
-            if current["status"] != "queued":
-                receipt["outcome"] = "no-longer-queued"
+            if not still_queued():
                 return directory
             receipt.update(state="registering", registrationAttempted=True)
             save()

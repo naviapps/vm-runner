@@ -15,6 +15,35 @@ QUEUE_DISCOVERY_STATUSES = ("queued", "in_progress", "pending")
 PAGE_SIZE = 100
 
 
+def queue_indexes(repository, identity):
+    branch, _, _ = repository_policy(identity)
+    for status in QUEUE_DISCOVERY_STATUSES:
+        query = urlencode({"status": status, "branch": branch})
+        yield status, f"repos/{repository}/actions/runs?{query}"
+
+
+def attempt_jobs_endpoint(repository, run):
+    return f"repos/{repository}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs"
+
+
+def job_attempt(run, job):
+    # Exact-attempt listings may omit attempt metadata. Explicit conflicts
+    # still disqualify a job, including on later reads from its job endpoint.
+    return job.get("run_id", run["id"]), job.get("run_attempt", run["run_attempt"])
+
+
+def queued_job_reason(run, job, *, expected_id=None):
+    if (expected_id is not None and job.get("id", expected_id) != expected_id) or job_attempt(
+        run, job
+    ) != (run["id"], run["run_attempt"]):
+        return "job_identity_mismatch"
+    if job["status"] != "queued":
+        return "job_not_queued"
+    if job.get("runner_id"):
+        return "runner_already_assigned"
+    return None
+
+
 def run_scope_reason(run, identity):
     branch, _, events = repository_policy(identity)
     for field, reason in (
@@ -220,17 +249,11 @@ class GitHub:
         return candidates
 
     def _queued_repository(self, repository, identity, cancel):
-        branch, _, _ = repository_policy(identity)
         self._discovery.cancel = cancel
         try:
             runs = {}
-            for status in QUEUE_DISCOVERY_STATUSES:
-                query = urlencode({"status": status, "branch": branch})
-                for run in self.pages(
-                    f"repos/{repository}/actions/runs?{query}",
-                    "workflow_runs",
-                    queue_discovery=True,
-                ):
+            for _, endpoint in queue_indexes(repository, identity):
+                for run in self.pages(endpoint, "workflow_runs", queue_discovery=True):
                     if run_scope_reason(run, identity) is not None:
                         continue
                     # A run can move between status queries, or be rerun mid-poll.
@@ -240,15 +263,11 @@ class GitHub:
             candidates = []
             for run in runs.values():
                 for job in self.pages(
-                    f"repos/{repository}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs",
+                    attempt_jobs_endpoint(repository, run),
                     "jobs",
                     queue_discovery=True,
                 ):
-                    if (
-                        job["status"] == "queued"
-                        and job.get("run_id", run["id"]) == run["id"]
-                        and job.get("run_attempt", run["run_attempt"]) == run["run_attempt"]
-                    ):
+                    if queued_job_reason(run, job) is None:
                         candidates.append((repository, run, job))
             # Idle repositories need no metadata request. Never yield a candidate
             # without checking canonical identity and the configured trust boundary.

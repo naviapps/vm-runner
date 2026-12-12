@@ -157,6 +157,21 @@ class QueueStatusTests(unittest.TestCase):
 
         self.assertEqual(self.inspect(github)["finding"], "job_profile_not_allowed")
 
+    def test_diagnosis_and_discovery_agree_on_exact_attempt_and_runner_assignment(self):
+        cases = (
+            (self.job | {"runner_id": 78}, "runner_already_assigned"),
+            (self.job | {"run_attempt": 2}, "job_identity_mismatch"),
+            (self.job | {"run_id": 999}, "job_identity_mismatch"),
+            ({key: value for key, value in self.job.items() if key != "run_attempt"}, None),
+        )
+        for job, reason in cases:
+            with self.subTest(job=job):
+                github, _ = self.github(jobs=(job,), index=self.queued_index())
+                report = self.inspect(github)
+                candidates = list(github.queued(self.config))
+                self.assertEqual(report["jobs"][0]["reason"], reason)
+                self.assertEqual(candidates, [] if reason else [(self.repository, self.run, job)])
+
     def test_rerun_during_observation_is_not_reported_as_an_index_omission(self):
         github, _ = self.github(direct=(self.run, self.run | {"run_attempt": 2}))
 

@@ -561,6 +561,7 @@ macAddress = "00:00:00:00:00:01"
             provider.return_value.start.assert_not_called()
         receipt = json.loads((directory / "receipt.json").read_text())
         self.assertEqual(receipt["outcome"], "no-longer-queued")
+        self.assertEqual(receipt["queueRejection"], "job_not_queued")
         self.assertEqual(receipt["state"], "finished")
 
     def test_only_allowlisted_main_jobs_with_exact_run_labels_match(self):
@@ -1524,6 +1525,21 @@ macAddress = "00:00:00:00:00:01"
             self.addCleanup(item.stop)
         args = (self.config, repository, run, job, "macos-26", github)
         return args, vm, process, github, events, clock
+
+    def test_candidate_assigned_during_vm_setup_does_not_register_or_cancel(self):
+        args, vm, _, github, events, _ = self.runner_fixture()
+        github.request.side_effect = [
+            {"status": "queued", "runner_id": None},
+            {"status": "queued", "runner_id": 78},
+        ]
+        directory = run_job(*args)
+        receipt = json.loads((directory / "receipt.json").read_text())
+        self.assertEqual(receipt["outcome"], "no-longer-queued")
+        self.assertEqual(receipt["queueRejection"], "runner_already_assigned")
+        self.assertNotIn("registrationAttempted", receipt)
+        github.jit.assert_not_called()
+        vm.launch_runner.assert_not_called()
+        self.assertEqual(events, ["vm-stop-restore"])
 
     def test_macos_exit_zero_waits_for_terminal_github_propagation(self):
         args, vm, process, github, events, clock = self.runner_fixture()

@@ -4,16 +4,19 @@ import argparse
 import datetime
 import json
 import sys
-from urllib.parse import urlencode
 
 from tools._queue_state import observe_host
-from vm_runner.config import load, match_profile, repository_policy
+from vm_runner.config import load, match_profile
 from vm_runner.github import (
     QUEUE_DISCOVERY_STATUSES,
     GitHub,
     GitHubError,
     GitHubPaginationChanged,
     GitHubPaginationLimit,
+    attempt_jobs_endpoint,
+    job_attempt,
+    queue_indexes,
+    queued_job_reason,
     run_scope_reason,
 )
 
@@ -42,23 +45,18 @@ def scope_reason(run, expected_id, identity):
 def summarize_jobs(config, repository, run, jobs):
     reports = []
     for job in sorted(jobs, key=lambda item: item["id"]):
-        assigned = bool(job.get("runner_id"))
+        reason = queued_job_reason(run, job)
         profile = None
-        if (job["run_id"], job["run_attempt"]) != (run["id"], run["run_attempt"]):
-            reason = "job_identity_mismatch"
-        elif job["status"] != "queued":
-            reason = "job_not_queued"
-        elif assigned:
-            reason = "runner_already_assigned"
-        else:
+        if reason is None:
             profile = match_profile(config, repository, run, job)
-            reason = None if profile else "job_profile_not_allowed"
+            if profile is None:
+                reason = "job_profile_not_allowed"
         reports.append(
             {
                 "job_id": job["id"],
                 "status": job["status"],
                 "conclusion": job.get("conclusion"),
-                "runner_assigned": assigned,
+                "runner_assigned": bool(job.get("runner_id")),
                 "profile": profile,
                 "reason": reason,
             }
@@ -66,12 +64,11 @@ def summarize_jobs(config, repository, run, jobs):
     return reports
 
 
-def job_signature(jobs):
+def job_signature(run, jobs):
     return sorted(
         (
             job["id"],
-            job["run_id"],
-            job["run_attempt"],
+            job_attempt(run, job),
             job["status"],
             job.get("conclusion"),
             job.get("runner_id") or 0,
@@ -97,9 +94,7 @@ def diagnose(config, repository, run_id, github):
     if not identity or not identity.get("enabled"):
         raise ValueError("Repository is not enabled in the supplied controller configuration")
     github.verify_repository(repository, identity)
-    branch, _, _ = repository_policy(identity)
-    endpoint = f"repos/{repository}/actions/runs"
-    run_endpoint = f"{endpoint}/{run_id}"
+    run_endpoint = f"repos/{repository}/actions/runs/{run_id}"
     run = github.request(run_endpoint)
     attempt = run["run_attempt"]
     if type(attempt) is not int or attempt < 1:
@@ -107,13 +102,12 @@ def diagnose(config, repository, run_id, github):
     run_fields = ("id", "run_attempt", "status", "conclusion", "head_sha", "updated_at")
     initial = tuple(run.get(key) for key in run_fields)
     scope = scope_reason(run, run_id, identity)
-    jobs_endpoint = f"{run_endpoint}/attempts/{attempt}/jobs"
+    jobs_endpoint = attempt_jobs_endpoint(repository, run)
     jobs, job_scan = scan(github, jobs_endpoint, "jobs") if not scope else ([], None)
     indexes = {}
     indexed = []
-    for status in QUEUE_DISCOVERY_STATUSES:
-        query = urlencode({"status": status, "branch": branch})
-        rows, summary = scan(github, f"{endpoint}?{query}", "workflow_runs", target=run_id)
+    for status, endpoint in queue_indexes(repository, identity):
+        rows, summary = scan(github, endpoint, "workflow_runs", target=run_id)
         summary["entries"] = [
             {
                 "attempt": row["run_attempt"],
@@ -130,7 +124,9 @@ def diagnose(config, repository, run_id, github):
     final_jobs, final_job_scan = scan(github, jobs_endpoint, "jobs") if not scope else ([], None)
     current = github.request(run_endpoint)
     jobs_complete = job_scan is not None and job_scan["complete"] and final_job_scan["complete"]
-    jobs_changed = job_signature(jobs) != job_signature(final_jobs) if jobs_complete else None
+    jobs_changed = (
+        job_signature(run, jobs) != job_signature(run, final_jobs) if jobs_complete else None
+    )
     changed = (
         tuple(current.get(key) for key in run_fields) != initial
         or scope_reason(current, run_id, identity) != scope
