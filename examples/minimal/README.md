@@ -24,7 +24,8 @@ example_project=/absolute/path/to/example-project
 )
 ```
 
-Run it on a configured macOS profile:
+Run it on a configured macOS profile. Use the absolute path to the working
+guest Python if it differs from `/usr/bin/python3`.
 
 ```sh
 vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \

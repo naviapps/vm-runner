@@ -18,50 +18,24 @@ Windows runner lifetime is tracked inside the guest, independently of the short
 Parallels launch RPC. One exclusive private `.runner-control` directory holds a
 checksummed supervisor, nonce, process creation times, state and stdout/stderr.
 JIT input reaches the detached supervisor through an anonymous pipe and enters
-only the runner child's environment. A lost launch acknowledgement permits up to
-three submissions of the identical nonce/source/input within a shared 30-second
-budget, followed by up to 60 seconds of ownership/state inspection. An existing
-exclusive claim performs no writes or runner startup, including a partial or
-foreign claim. A partial claim stays unknown and requires baseline restoration;
-it is never replaced. The receipt's `guestRunnerLaunchRequests` distinguishes
-transport submissions from the single native startup. The receipt's
-`guestRunner` and `guestRunnerState` identify guest processes; they are not host
-PIDs. Before launch, one current-user Python channel starts read-only, source- and
-nonce-checked state streaming. Host polling reuses its validated heartbeats instead
-of repeatedly opening guest consoles that can steal foreground from native tests.
-Startup, freshness, frame size and lifetime are bounded. Before the first ready
-frame, stdout EOF with carrier exit status 255 permits one new read-only
-connection within the original startup deadline. The controller first reaps
-the client, checks that both readers finished and stderr was drained without
-truncation or a guest bootstrap marker, then revalidates VM ownership. The
-runner launch request still requires a ready frame with the matching nonce and
-source. If a running channel misses its 10-second heartbeat window, the controller
-waits on the same channel for up to 60 seconds from the last valid frame, within the
-job deadline. After a terminal frame, the channel has at most 10 seconds to close
-cleanly. A protocol error, ownership error or premature EOF still leads to cleanup.
-`guestRunnerMonitorAttempts` records connection attempts,
-and `guestRunnerMonitorRecoveries` counts stalls recovered on the same connection.
-The failure receipt reports the heartbeat age or startup failure and the carrier's
-exit status when available.
-The most recent failed startup records `guestRunnerMonitorDiagnostics`: `startupStage`
-(`unobserved`, `python`, `source` or `monitor`), `failureClass` (`none`, `source`
-or `monitor`), `carrierClass` (`unclassified` or `carrier_invalid_argument`), and
-Boolean `stderrObserved`/`stderrTruncated` flags. These are fixed codes, not raw
-stderr. Exact bootstrap markers distinguish Python entry, loaded supervisor source
-and monitor entry. The one verified Parallels invalid-argument message maps only
-to `carrier_invalid_argument`; unknown messages remain unclassified. An unobserved
-stage does not prove whether the carrier or interpreter failed to start.
-The separate stderr reader observes at most 64 KiB using lines of at most 128 bytes,
-accepting only complete allowlisted lines. It continues draining and discarding
-after those limits so diagnostic output cannot block the channel. No exception
-text, paths, ownership nonces, source or JIT input enters diagnostics.
-The owned host client is
-reaped on every completion, failure and cleanup path. After observed runner exit,
-log retention runs before VM stop/restore, is limited to 64 MiB and 60 seconds,
-and records incomplete retention explicitly. VM cleanup remains the termination
-boundary; no guest service, scheduled task or baseline setting is added.
-The `cmd.exe` runner child uses `CREATE_NO_WINDOW` to avoid an incidental CI
-console.
+only the runner child's environment. Before launch, an authenticated read-only
+status request verifies that the job control directory is absent and that the
+probe runs in Windows Session 0. A lost launch acknowledgement permits up to three
+submissions of the identical nonce, source and input within a shared 30-second
+budget. Each resubmission requires a fresh `absent` result. The guest also
+enforces an exclusive claim. A partial claim is inspected within the separate
+60-second confirmation window and requires baseline restoration if it remains
+incomplete. The receipt's `guestRunnerLaunchRequests` records transport submissions.
+
+Subsequent status requests use the same Session 0 channel. The controller
+revalidates VM ownership before each call. The guest checks the nonce, supervisor
+source and recorded process creation times. The controller bounds each response
+and checks that state and process identities agree with its earlier observations.
+Status reads allow three attempts within the caller's deadline. The runner
+launch still uses the logged-in desktop, and the child uses `CREATE_NO_WINDOW`
+to avoid opening a separate console. Windows log collection starts after
+observed runner exit and is limited to 64 MiB and 60 seconds. VM cleanup owns
+termination.
 
 ## Local native commands
 
@@ -124,9 +98,10 @@ fails closed and the existing VM cleanup discards the transfer directories.
 
 The opt-in fixture in `acceptance/windows_runner.py` checks a real
 launch dropped before its body, a discarded acknowledged reply, both exit codes,
-retained output and console handle/visibility evidence. Loss cases require two
-transport submissions with the same nonce and startup count one; the ordinary
-success case requires one submission and startup count one.
+retained output and console handle/visibility evidence. The dropped launch uses
+two submissions with the same nonce. The discarded reply is confirmed through
+the existing claim and uses one submission, as does ordinary success. All three
+cases require one startup.
 Console handle and visibility are recorded diagnostics, not pass/fail conditions
 or evidence that a window-management failure is fixed. This fixture exercises a
 fake runner and does not validate the complete Actions Worker pipeline.

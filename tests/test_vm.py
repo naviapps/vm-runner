@@ -506,6 +506,8 @@ class VMTests(unittest.TestCase):
     def test_macos_runner_exports_job_paths_and_clears_unavailable_metadata(self):
         vendor = self.prepared_profile(os_major=26)
         vendor["tools_root"] = str(self.root / "prepared tool's root")
+        vendor["path"] = ["/explicit/python", "/tool's bin"]
+        vendor["environment"] = {"DOTNET_BIN": "/explicit/dotnet", "REMOVE": None}
         local = {key: value for key, value in vendor.items() if key != "image"}
         local["prepared_base"] = {
             key: value for key, value in vendor["prepared_base"].items() if key != "image"
@@ -519,7 +521,16 @@ class VMTests(unittest.TestCase):
             "VM_RUNNER_TOOLS_ROOT",
             "VM_RUNNER_PREPARED_MANIFEST_SHA256",
         ]
-        standard = ["PATH", "CARGO_HOME", "DOTNET_ROOT", "DOTNET_BIN", "VM_RUNNER_OWNED_VM"]
+        standard = [
+            "PATH",
+            "CARGO_HOME",
+            "DOTNET_ROOT",
+            "DOTNET_BIN",
+            "VM_RUNNER_OWNED_VM",
+            "REMOVE",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+        ]
         args = " ".join(f'"${{{name}-unset}}"' for name in [*variables, *standard])
         script.write_text(f'#!/bin/sh\nprintf "%s\\n" {args}\n')
         script.chmod(0o700)
@@ -527,6 +538,9 @@ class VMTests(unittest.TestCase):
         inherited = dict.fromkeys(variables, "untrusted-inherited-value") | {
             "PATH": base_path,
             "VM_RUNNER_OWNED_VM": "1",
+            "REMOVE": "inherited",
+            "GH_TOKEN": "fixture-gh",
+            "GITHUB_TOKEN": "fixture-github",
         }
         for profile, expected_source, expected in (
             (vendor, self.vm.name, "a" * 64),
@@ -571,19 +585,20 @@ class VMTests(unittest.TestCase):
                     tools or "unset",
                     expected,
                 )
-                expected_standard = [base_path, "unset", "unset", "unset", "1"]
+                expected_standard = [
+                    base_path,
+                    "unset",
+                    "unset",
+                    "unset",
+                    "1",
+                    "inherited",
+                    "unset",
+                    "unset",
+                ]
                 if tools:
-                    prefix = ":".join(
-                        f"{tools}/{part}"
-                        for part in ("python/bin", "rust/bin", "node/bin", "dotnet")
-                    )
-                    expected_standard = [
-                        f"{prefix}:{base_path}",
-                        f"{tools}/cargo-home",
-                        f"{tools}/dotnet",
-                        f"{tools}/dotnet/dotnet",
-                        "1",
-                    ]
+                    expected_standard[0] = ":".join([*profile["path"], base_path])
+                    expected_standard[3] = "/explicit/dotnet"
+                    expected_standard[5] = "unset"
                 actual = dict(zip(variables + standard, result.stdout.splitlines(), strict=True))
                 self.assertEqual(
                     actual,

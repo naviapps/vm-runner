@@ -1,4 +1,4 @@
-"""Prepare an offline verification ZIP from local Git repositories or pinned GitHub sources."""
+"""Prepare an offline verification ZIP from pinned commits in local Git repositories."""
 
 import argparse
 import subprocess
@@ -12,7 +12,6 @@ from .sources import (
     _offline_git,
     _verify_archive,
     _write_archive,
-    bundle,
     pinned_sources,
     read_pins,
 )
@@ -25,29 +24,22 @@ def _bundle(local, source, destination):
         git = _offline_git(
             path="/usr/bin:/bin",
             timeout=300,
-            error="Cannot export the pinned local commit for " + source["repository"],
+            error="Cannot export the pinned local commit for " + source["url"],
         )
         _export_bundle(git, bare, local, destination, source["revision"])
 
 
 def _pack(expected, local_repositories, pending):
     def bundles():
-        for index, (repository, source) in enumerate(sorted(expected.items())):
-            local = local_repositories.get(repository)
+        for index, (url, source) in enumerate(sorted(expected.items())):
             path = pending.parent / f"{index}.bundle"
-            if local is None:
-                try:
-                    bundle(source, path)
-                except RuntimeError:
-                    raise ValueError("Cannot fetch the pinned commit for " + repository) from None
-            else:
-                _bundle(local, source, path)
+            _bundle(local_repositories[url], source, path)
             yield source, path, zipfile.ZipInfo(path.name)
 
     _write_archive(pending, bundles(), remaining=MAXIMUM_BYTES)
 
 
-def _prepare(workspace, repositories, output, *, source_manifest, fetch=False):
+def _prepare(workspace, repositories, output, *, source_manifest):
     workspace = workspace.resolve(strict=True)
     output = output.parent.resolve(strict=True) / output.name
     if output.exists() or output.is_symlink():
@@ -61,7 +53,7 @@ def _prepare(workspace, repositories, output, *, source_manifest, fetch=False):
         raise ValueError("Source archive output must be outside the workspace and dependencies")
     pins = read_pins(workspace, source_manifest)
     expected = pinned_sources(pins)
-    if not fetch and local.keys() != expected.keys():
+    if local.keys() != expected.keys():
         raise ValueError("Local repositories must match the source manifest exactly")
     with staged_output(output, prefix=".local-sources-") as pending:
         _pack(expected, local, pending)
@@ -77,34 +69,27 @@ def _prepare(workspace, repositories, output, *, source_manifest, fetch=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path, help="Project workspace")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--repository", action="append", metavar="OWNER/REPO=LOCAL_PATH")
-    mode.add_argument(
-        "--fetch",
-        action="store_true",
-        help="Fetch exact captured pins from GitHub using the host gh session",
-    )
+    parser.add_argument("--repository", required=True, action="append", metavar="URL=LOCAL_PATH")
     parser.add_argument(
         "--source-manifest",
         required=True,
         metavar="RELATIVE_PATH",
-        help="Workspace-relative JSON file mapping GitHub repositories to full commit SHAs",
+        help="Workspace-relative JSON file mapping HTTPS repository URLs to full commit SHAs",
     )
     parser.add_argument("--output", type=Path, required=True, help="New ZIP path outside sources")
     args = parser.parse_args(argv)
     repositories = {}
-    for mapping in args.repository or ():
-        name, separator, path = mapping.partition("=")
-        if not separator or not name or not path or name in repositories:
-            parser.error("Supply each local source once as OWNER/REPO=LOCAL_PATH")
-        repositories[name] = Path(path)
+    for mapping in args.repository:
+        url, separator, path = mapping.partition("=")
+        if not separator or not url or not path or url in repositories:
+            parser.error("Supply each local source once as URL=LOCAL_PATH")
+        repositories[url] = Path(path)
     try:
         print(
             _prepare(
                 args.workspace,
                 repositories,
                 args.output,
-                fetch=args.fetch,
                 source_manifest=args.source_manifest,
             )
         )

@@ -23,7 +23,7 @@ visibility = "private"
 default_branch = "main"
 events = ["push", "workflow_dispatch"]
 collect_artifacts = false
-# Optional source delivery. The project manifest maps these repositories to full commit SHAs.
+# Optional source delivery. The project manifest maps their canonical GitHub HTTPS URLs to full commit SHAs.
 # source_manifest = "ci/sources.json"
 # [repositories."example/desktop-app".sources."example/build-tools"]
 # id = 2

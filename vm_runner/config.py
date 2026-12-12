@@ -5,6 +5,7 @@ import re
 import tomllib
 from pathlib import Path
 
+from .guest_environment import posix_profile_environment, posix_profile_path
 from .local_windows import GUEST_ROOT_FIELDS
 from .local_windows import validate as validate_windows
 from .sources import manifest_path, valid_repository
@@ -262,13 +263,10 @@ def load(path, *, path_environment=None):
                 raise ValueError(f"{field}: {error}") from error
             continue
         try:
-            paths = profile.get("path", [])
             validate_tart_source(profile)
             validate_tart_resources(profile)
-            if not isinstance(paths, list) or any(
-                not isinstance(path, str) or "\0" in path for path in paths
-            ):
-                raise ValueError("Guest path must be an explicit list of strings without NUL")
+            posix_profile_path(profile.get("path", []))
+            posix_profile_environment(profile.get("environment", {}))
         except ValueError as error:
             raise ValueError(f"{field}: {error}") from error
         for key, default in (

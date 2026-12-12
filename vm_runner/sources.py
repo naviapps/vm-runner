@@ -18,6 +18,7 @@ from urllib.parse import quote
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
 from .state import run_cancellable
 from .windows_local_guest import source_members
+from .windows_runner_guest import valid_source_url
 from .workspace_source import _safe_name
 
 SOURCE_BRANCH = "ci-source"
@@ -64,30 +65,33 @@ def read_pins(workspace, relative_path):
 
 
 def pinned_sources(data, allowed=None):
-    def unique_names(entries):
+    def unique_urls(entries):
         pins = dict(entries)
         if len(pins) != len(entries):
-            raise ValueError("Duplicate repository in source manifest")
+            raise ValueError("Duplicate URL in source manifest")
         return pins
 
-    pins = json.loads(data, object_pairs_hook=unique_names)
+    pins = json.loads(data, object_pairs_hook=unique_urls)
     if not isinstance(pins, dict) or not pins:
-        raise ValueError("Source manifest must map repository names to immutable revisions")
+        raise ValueError("Source manifest must map HTTPS Git URLs to immutable revisions")
+    if allowed is not None and pins.keys() != {
+        f"https://github.com/{name}.git" for name in allowed
+    }:
+        raise ValueError("Source manifest must match the enrolled GitHub repositories")
     result = {}
-    for name, revision in pins.items():
+    for url, revision in pins.items():
         if (
-            not valid_repository(name)
+            not valid_source_url(url)
             or not isinstance(revision, str)
             or not re.fullmatch(r"[a-f0-9]{40}", revision)
         ):
-            raise ValueError("Source manifest must map repository names to immutable revisions")
-        result[name] = {
-            "repository": name,
-            "revision": revision,
-            "url": f"https://github.com/{name}.git",
-        }
-    if allowed is not None and result.keys() != allowed.keys():
-        raise ValueError("Source manifest must match the enrolled repositories")
+            raise ValueError("Source manifest must map HTTPS Git URLs to immutable revisions")
+        # GitHub consumers identify the repository by its API name in retained receipts.
+        name = url.removeprefix("https://github.com/").removesuffix(".git")
+        repository = (
+            name if valid_repository(name) and url == f"https://github.com/{name}.git" else url
+        )
+        result[url] = {"repository": repository, "revision": revision, "url": url}
     return result
 
 
@@ -122,6 +126,9 @@ def _export_bundle(git, bare, origin, destination, revision):
 def bundle(source, destination, *, cancel=None, gh="gh"):
     # No checkout or repository code runs on the host. The helper asks the existing
     # host gh session for authentication; it stores neither the response nor a token.
+    repository = source["repository"]
+    if not valid_repository(repository) or source["url"] != f"https://github.com/{repository}.git":
+        raise ValueError("Authenticated source export requires the enrolled GitHub URL")
     cancel = cancel if cancel is not None else threading.Event()
     env = {
         key: os.environ[key]
@@ -134,7 +141,7 @@ def bundle(source, destination, *, cancel=None, gh="gh"):
         "-c",
         "core.hooksPath=" + os.devnull,
         "-c",
-        f"credential.helper=!{shlex.quote(gh)} auth git-credential",
+        f"credential.https://github.com.helper=!{shlex.quote(gh)} auth git-credential",
     ]
     with tempfile.TemporaryDirectory(prefix="source-", dir=destination.parent) as temporary:
         bare = Path(temporary) / "repository.git"
@@ -303,18 +310,18 @@ def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
             if (
                 not isinstance(item, dict)
                 or set(item) != {"repository", "revision", "url", "bundle", "sha256"}
-                or not isinstance(item["repository"], str)
-                or item["repository"] in seen
+                or not isinstance(item["url"], str)
+                or item["url"] in seen
                 or item["bundle"] != str(index) + ".bundle"
                 or not isinstance(item["sha256"], str)
                 or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"])
             ):
                 raise ValueError("Invalid source manifest identity")
-            repository = item["repository"]
+            url = item["url"]
             identity = {key: item[key] for key in ("repository", "revision", "url")}
-            if expected.get(repository) != identity:
+            if expected.get(url) != identity:
                 raise ValueError("Source manifest differs from captured pins")
-            seen.add(repository)
+            seen.add(url)
         if seen != expected.keys():
             raise ValueError("Source archive omits captured pins")
         if {member.filename for member in members} != {

@@ -104,7 +104,7 @@ class ParallelsTests(unittest.TestCase):
         self.vm.verify = Mock()
         job = PureWindowsPath(self.profile["work_root"]) / self.vm.name
         with patch("vm_runner.parallels.WindowsRunner") as runner:
-            runner.return_value.inspect.return_value = "running"
+            runner.return_value.inspect.side_effect = ["absent", "running"]
             self.vm.launch_runner(str(job), "fixture-jit", self.vm.log)
         flags = runner.return_value.request.call_args.kwargs
         self.assertNotIn(payload, flags["setup"])

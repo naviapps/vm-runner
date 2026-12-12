@@ -1,7 +1,7 @@
 """Reserve and populate VM Runner's guest metadata."""
 
 import re
-from pathlib import PureWindowsPath
+from pathlib import PurePosixPath, PureWindowsPath
 
 OWNED_VM_OPT_IN = "VM_RUNNER_OWNED_VM"
 RESERVED = (
@@ -28,6 +28,44 @@ def reject_reserved_environment(environment):
     for name in environment:
         if isinstance(name, str) and name.upper() in RESERVED:
             raise ValueError(f"{name} is reserved for VM Runner")
+
+
+def posix_profile_environment(environment):
+    if not isinstance(environment, dict) or any(
+        not isinstance(name, str)
+        or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name)
+        or value is not None
+        and (not isinstance(value, str) or "\0" in value)
+        for name, value in environment.items()
+    ):
+        raise ValueError("Invalid explicit guest environment")
+    reject_reserved_environment(environment)
+    _reject_control_environment(environment)
+    return environment
+
+
+def _reject_control_environment(environment):
+    for name in environment:
+        if name.startswith("GIT_CONFIG_") or name in {
+            "ACTIONS_RUNNER_INPUT_JITCONFIG",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GIT_CONFIG",
+            "GIT_TERMINAL_PROMPT",
+        }:
+            raise ValueError(f"{name} is reserved for VM Runner")
+
+
+def posix_profile_path(paths):
+    if not isinstance(paths, list) or any(
+        not isinstance(path, str)
+        or ":" in path
+        or "\0" in path
+        or not PurePosixPath(path).is_absolute()
+        for path in paths
+    ):
+        raise ValueError("Guest path must be a list of absolute directories")
+    return paths
 
 
 def windows_path(value):
@@ -68,14 +106,6 @@ def environment_values(value):
 
 def windows_profile_environment(value):
     environment = environment_values(value)
-    reject_reserved_environment(environment)
-    for name in environment:
-        if name.startswith("GIT_CONFIG_") or name in {
-            "ACTIONS_RUNNER_INPUT_JITCONFIG",
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "GIT_CONFIG",
-            "GIT_TERMINAL_PROMPT",
-        }:
-            raise ValueError(f"{name} is reserved for VM Runner")
+    reject_reserved_environment(value)
+    _reject_control_environment(environment)
     return environment

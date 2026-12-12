@@ -66,7 +66,7 @@ example with no private dependencies, use the [independent project check](exampl
 - [Local verification](docs/LOCAL-VERIFICATION.md): source capture, explicit commands and results.
 - [Host and controller operation](docs/OPERATIONS.md): VM profiles, shared execution state and enrolled Actions workers.
 - [Controller releases](docs/CONTROLLER-RELEASE.md): switch an idle host and roll back.
-- Prepare a guest base for [macOS](provisioning/README.md#build-or-recover-macos-bases) or [Windows ARM64](provisioning/windows/README.md).
+- Prepare a guest for [macOS ARM64](docs/OPERATIONS.md#macos-arm64) or [Windows ARM64](docs/OPERATIONS.md#windows-arm64).
 
 For GitHub Actions integration, see [workflow eligibility](docs/OPERATIONS.md#workflow-eligibility).
 
@@ -116,8 +116,7 @@ mise exec -- uv build --out-dir "$vm_runner_source/dist" "$vm_runner_source"
 ```
 
 This builds the source distribution and then the wheel from it. Both contain the
-CLI and its runtime files. Run tests and maintain guest recipes in a source
-checkout.
+CLI and its runtime files. Run the development checks in a source checkout.
 
 [GitHub-hosted CI](.github/workflows/check.yml) runs source and clean-install
 checks without starting a user-managed VM. The
@@ -128,7 +127,6 @@ The source layout keeps the boundaries explicit:
 
 - `vm_runner/`: standard-library runtime and bundled guest helpers.
 - `vm_runner/config.example.toml`: the canonical bundled host, repository and guest-profile example.
-- `provisioning/`: prepared-base recipes and locked runtime inputs.
 - `tests/`: ownership, transport, failure and recovery behavior.
 - `examples/`: independent consumer projects.
 - `tools/`: source checks and maintainer operations.

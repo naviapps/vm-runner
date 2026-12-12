@@ -32,6 +32,7 @@ def repository_file(content):
 
 
 SOURCE_MANIFEST = "ci/inputs/sources.json"
+SOURCE_URL = "https://github.com/test/source.git"
 
 
 def source_config(allowed):
@@ -44,36 +45,75 @@ class SourcesTests(unittest.TestCase):
     def test_manifest_requires_each_enrolled_repository_once_at_its_immutable_commit(self):
         allowed = {"test/source": {"id": 2}}
         revision = "a" * 40
-        pins = {"test/source": revision}
+        pins = {SOURCE_URL: revision}
         self.assertEqual(
             pinned_sources(json.dumps(pins), allowed),
-            {
-                "test/source": {
-                    "repository": "test/source",
-                    "revision": revision,
-                    "url": "https://github.com/test/source.git",
-                }
-            },
+            {SOURCE_URL: {"repository": "test/source", "revision": revision, "url": SOURCE_URL}},
         )
         for invalid in (
             {},
             [],
-            {"test/source": "main"},
-            {"test/source": 7},
-            {"test/source": revision.upper()},
-            {"test/other": revision},
-            pins | {"test/extra": revision},
+            {SOURCE_URL: "main"},
+            {SOURCE_URL: 7},
+            {SOURCE_URL: revision.upper()},
+            {"https://github.com/test/other.git": revision},
+            pins | {"https://github.com/test/extra.git": revision},
         ):
             with self.subTest(pins=invalid), self.assertRaises(ValueError):
                 pinned_sources(json.dumps(invalid), allowed)
         with self.assertRaises(ValueError):
-            pinned_sources('{"test/source":"%s","test/source":"%s"}' % (revision, revision))
-        for name in ("../escape", "owner/repo/extra", "https://github.com/test/source.git"):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                pinned_sources(json.dumps({name: revision}))
+            pinned_sources(f'{{"{SOURCE_URL}":"{revision}","{SOURCE_URL}":"{revision}"}}')
+
+    def test_local_manifest_keeps_same_repository_path_on_different_hosts_distinct(self):
+        pins = {
+            "https://git.example.org/group/team/library": "a" * 40,
+            "https://source.example.org:8443/group/team/library": "b" * 40,
+        }
+        self.assertEqual(
+            pinned_sources(json.dumps(pins)),
+            {
+                url: {"repository": url, "revision": revision, "url": url}
+                for url, revision in pins.items()
+            },
+        )
+
+    def test_manifest_requires_plain_canonical_https_urls(self):
+        for invalid in (
+            "test/source",
+            "http://git.example.org/project",
+            "https://operator@git.example.org/project",
+            "https://git.example.org/project?rev=main",
+            "https://git.example.org/project#branch",
+            "https://Git.Example.Org/project",
+            "https://git.example.org/a/../project",
+            "https://git.example.org/./project",
+            "https://git.example.org/pro\tject",
+        ):
+            with self.subTest(url=invalid), self.assertRaises(ValueError):
+                pinned_sources(json.dumps({invalid: "a" * 40}))
+
+    def test_actions_reject_unenrolled_urls_before_fetching_any_dependency(self):
+        config = source_config({"test/source": {"id": 2}})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for invalid in (
+                "http://github.com/test/source.git",
+                "https://git.example.org/test/source.git",
+                "https://github.com/test/source",
+            ):
+                github = Mock()
+                github.request.return_value = repository_file(
+                    json.dumps({SOURCE_URL: "a" * 40, invalid: "b" * 40}).encode()
+                )
+                with self.subTest(url=invalid), patch("vm_runner.sources.bundle") as export:
+                    with self.assertRaises(ValueError):
+                        prepare(config, "test/consumer", "c" * 40, github, root)
+                    github.verify_repository.assert_not_called()
+                    export.assert_not_called()
+                    self.assertEqual(list(root.iterdir()), [])
 
     def test_preparation_fetches_only_the_declared_manifest_at_the_job_commit(self):
-        content = json.dumps({"test/source": "a" * 40}).encode()
+        content = json.dumps({SOURCE_URL: "a" * 40}).encode()
         github = Mock()
         github.request.return_value = repository_file(content)
         config = source_config({"test/source": {"id": 2}})
@@ -112,7 +152,7 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(list(directory.iterdir()), [])
         self.assertEqual(github.mock_calls, [])
 
-    def test_git_credential_helper_accepts_an_executable_with_spaces_and_an_apostrophe(self):
+    def test_host_bundle_credentials_are_scoped_to_https_github_and_accept_quoted_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             gh = root / "operator's gh"
@@ -128,28 +168,57 @@ class SourcesTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "Git fixture"),
             ):
                 bundle(
-                    {"revision": "a" * 40, "url": "https://github.com/test/source.git"},
+                    {"repository": "test/source", "revision": "a" * 40, "url": SOURCE_URL},
                     root / "fixture.bundle",
                     gh=str(gh),
                 )
             helper = next(
-                arg for arg in git.call_args.args[0] if arg.startswith("credential.helper=")
+                arg
+                for arg in git.call_args.args[0]
+                if arg.startswith("credential.https://github.com.helper=")
             )
-            credentials = subprocess.check_output(
-                ["/usr/bin/git", "-c", "credential.helper=", "-c", helper, "credential", "fill"],
-                text=True,
-                input="protocol=https\nhost=example.invalid\n\n",
-                cwd=root,
-                env={
-                    "HOME": str(root),
-                    "PATH": "/usr/bin:/bin",
-                    "GIT_CONFIG_GLOBAL": os.devnull,
-                    "GIT_CONFIG_NOSYSTEM": "1",
-                    "GIT_TERMINAL_PROMPT": "0",
-                },
-                timeout=5,
-            )
-            self.assertIn("username=fixture\n", credentials)
+            for protocol, host, accepted in (
+                ("https", "github.com", True),
+                ("http", "github.com", False),
+                ("https", "git.example.org", False),
+            ):
+                with self.subTest(protocol=protocol, host=host):
+                    response = subprocess.run(
+                        [
+                            "/usr/bin/git",
+                            "-c",
+                            "credential.helper=",
+                            "-c",
+                            helper,
+                            "credential",
+                            "fill",
+                        ],
+                        text=True,
+                        input=f"protocol={protocol}\nhost={host}\n\n",
+                        cwd=root,
+                        env={
+                            "HOME": str(root),
+                            "PATH": "/usr/bin:/bin",
+                            "GIT_CONFIG_GLOBAL": os.devnull,
+                            "GIT_CONFIG_NOSYSTEM": "1",
+                            "GIT_TERMINAL_PROMPT": "0",
+                        },
+                        capture_output=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(response.returncode == 0, accepted)
+                    self.assertEqual("username=fixture\n" in response.stdout, accepted)
+            with patch("vm_runner.sources._git_output") as git:
+                with self.assertRaises(ValueError):
+                    bundle(
+                        {
+                            "repository": "test/source",
+                            "revision": "a" * 40,
+                            "url": "https://git.example.org/test/source.git",
+                        },
+                        root / "fixture.bundle",
+                    )
+                git.assert_not_called()
 
     def test_source_capture_configuration_requires_safe_path_and_repository_identities(self):
         example = Path(__file__).resolve().parents[1] / "vm_runner/config.example.toml"
@@ -193,7 +262,7 @@ class SourcesTests(unittest.TestCase):
             fixture_git(repository, "add", ".")
             fixture_git(repository, "commit", "--no-gpg-sign", "-m", "Fixture source")
             revision = fixture_git(repository, "rev-parse", "HEAD")
-            content = json.dumps({"test/source": revision}).encode()
+            content = json.dumps({SOURCE_URL: revision}).encode()
             github = Mock()
             github.request.return_value = repository_file(content)
             config = source_config({"test/source": {"id": 2}})
@@ -239,7 +308,7 @@ class SourcesTests(unittest.TestCase):
     def test_offline_source_archive_refuses_nonregular_inputs_without_blocking(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / "pins.json").write_text(json.dumps({"test/source": "a" * 40}))
+            (root / "pins.json").write_text(json.dumps({SOURCE_URL: "a" * 40}))
             pipe = root / "sources.zip"
             os.mkfifo(pipe)
             frozen = root / "frozen.zip"
@@ -266,7 +335,9 @@ class SourcesTests(unittest.TestCase):
         pins = {f"test/source-{index}": "a" * 40 for index in range(5)}
         allowed = {name: {"id": index + 2} for index, name in enumerate(pins)}
         config = source_config(allowed)
-        content = json.dumps(pins).encode()
+        content = json.dumps(
+            {f"https://github.com/{name}.git": rev for name, rev in pins.items()}
+        ).encode()
         github = Mock()
         github.request.return_value = repository_file(content)
         verified = []
@@ -306,7 +377,9 @@ class SourcesTests(unittest.TestCase):
         pins = {"test/first": "a" * 40, "test/second": "b" * 40}
         config = source_config({name: {"id": index + 2} for index, name in enumerate(pins)})
         github = Mock()
-        content = json.dumps(pins).encode()
+        content = json.dumps(
+            {f"https://github.com/{name}.git": rev for name, rev in pins.items()}
+        ).encode()
         github.request.return_value = repository_file(content)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -344,7 +417,7 @@ time.sleep(15)
 
     def test_identity_and_source_corruption_stop_before_bundle_creation(self):
         config = source_config({"test/source": {"id": 2}})
-        source = json.dumps({"test/source": "a" * 40}).encode()
+        source = json.dumps({SOURCE_URL: "a" * 40}).encode()
         github = Mock()
         github.request.return_value = repository_file(source)
         github.verify_repository.side_effect = RuntimeError("identity changed")

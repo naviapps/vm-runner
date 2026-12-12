@@ -15,15 +15,33 @@ from pathlib import Path
 
 LOG_LIMIT = 64 * 1024 * 1024
 LOG_CHUNK = 1024 * 1024
-MONITOR_LINE_LIMIT = 32768
-MONITOR_BYTES_LIMIT = 64 * 1024 * 1024
+STATUS_BYTES_LIMIT = 32768
 RUNNER_OWNER_FIELDS = ("nonce", "sourceSHA256")
 RUNNER_PROCESS_FIELDS = ("supervisor", "runner")
 RUNNER_EXIT_PHASES = ("exited", "failed")
 RUNNER_STATE_PHASES = ("starting", "running", *RUNNER_EXIT_PHASES)
-MONITOR_TERMINAL_PHASES = (*RUNNER_EXIT_PHASES, "lost")
-MONITOR_PHASES = ("absent", *RUNNER_STATE_PHASES, "lost")
+RUNNER_TERMINAL_PHASES = (*RUNNER_EXIT_PHASES, "lost")
+RUNNER_OBSERVED_PHASES = ("absent", *RUNNER_STATE_PHASES, "lost")
 _GIT_CONFIGURATION = "[core]\nlongpaths = true\nautocrlf = false\n"
+
+
+def valid_source_url(value):
+    """Accept canonical HTTPS origins safe to write as literal Git config values."""
+    if not isinstance(value, str):
+        return False
+    match = re.fullmatch(r"https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/([A-Za-z0-9._~/-]+)", value)
+    if match is None:
+        return False
+    host, port, path = match.groups()
+    return (
+        len(host) <= 253
+        and all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in host.split(".")
+        )
+        and (port is None or (port != "443" and int(port) <= 65535))
+        and all(part.lower() not in ("", ".", "..", ".git") for part in path.split("/"))
+    )
 
 
 def plain(path, directory=False):
@@ -253,30 +271,16 @@ def status(spec):
     return state
 
 
-def monitor(spec):
-    """One bounded read-only stream, with heartbeats even when state is unchanged."""
-    timeout = spec["timeout"]
-    if type(timeout) is not int or not 1 <= timeout <= 86580:
-        raise ValueError("Invalid monitor deadline")
-    deadline, total, sequence = time.monotonic() + timeout, 0, 0
-    while time.monotonic() < deadline:
-        state = status(spec)
-        frame = {
-            "kind": "ready" if sequence == 0 else "state",
-            "sequence": sequence,
-            "state": state,
-        }
-        data = json.dumps(frame, ensure_ascii=False).encode("utf-8") + b"\n"
-        total += len(data)
-        if len(data) > MONITOR_LINE_LIMIT or total > MONITOR_BYTES_LIMIT:
-            raise ValueError("Monitor stream exceeds its byte bounds")
-        sys.stdout.buffer.write(data)
-        sys.stdout.buffer.flush()
-        if state["phase"] in MONITOR_TERMINAL_PHASES:
-            return
-        sequence += 1
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
-    raise TimeoutError("Runner monitor deadline exceeded")
+def system_status(spec):
+    # Parallels may start commands in the interactive desktop when requested.
+    # Reject another session before probing a job that could be testing input.
+    session = wintypes.DWORD()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    kernel.ProcessIdToSessionId.restype = wintypes.BOOL
+    if not kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)) or session.value != 0:
+        raise RuntimeError("Runner status requires Windows Session 0")
+    return status(spec)
 
 
 def logs(spec):
@@ -390,7 +394,7 @@ def prepare_sources(spec):
             item.get("bundle") != str(index) + ".bundle"
             or not re.fullmatch(r"[a-f0-9]{40}", item.get("revision", ""))
             or not re.fullmatch(r"[a-f0-9]{64}", item.get("sha256", ""))
-            or not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+\.git", item.get("url", ""))
+            or not valid_source_url(item.get("url"))
         ):
             raise ValueError("Source manifest identity changed")
         bundle = plain(source / item["bundle"])
@@ -429,11 +433,10 @@ def main():
         result = {
             "launch": launch,
             "supervise": supervise,
-            "status": status,
+            "status": system_status,
             "logs": logs,
             "sources": prepare_sources,
             "source-owned": source_owned,
-            "monitor": monitor,
         }[action](spec)
         if result is not None:
             print(json.dumps(result))

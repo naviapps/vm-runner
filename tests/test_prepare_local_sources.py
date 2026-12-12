@@ -13,11 +13,12 @@ from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
 from vm_runner.prepare_local_sources import _pack, main
-from vm_runner.sources import SOURCE_REF, _offline_git, validate_archive
+from vm_runner.sources import _offline_git, validate_archive
 
 
 class PrepareLocalSourcesTests(unittest.TestCase):
     source_manifest = "deps/git.json"
+    tooling_url = "https://git.example.test/team/tooling.git"
 
     @classmethod
     def setUpClass(cls):
@@ -43,7 +44,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.pin = self.workspace / self.source_manifest
         self.pin.parent.mkdir(parents=True)
         self.output = self.root / "sources.zip"
-        self.pin.write_text(json.dumps({"test/tooling": self.revision}), encoding="utf-8")
+        self.pin.write_text(json.dumps({self.tooling_url: self.revision}), encoding="utf-8")
 
     @staticmethod
     def git(root, *arguments):
@@ -83,7 +84,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             contextlib.redirect_stdout(stdout),
             patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "", "GIT_CONFIG_COUNT": "5"}),
         ):
-            main(self.arguments(f"test/tooling={self.source}"))
+            main(self.arguments(f"{self.tooling_url}={self.source}"))
         self.assertEqual(stdout.getvalue().strip(), str(self.output))
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.git_metadata(), metadata)
@@ -102,7 +103,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             self.output, self.workspace, destination, source_manifest=self.source_manifest
         )
         (source,) = verified["manifest"]
-        self.assertEqual(source["repository"], "test/tooling")
+        self.assertEqual(source["url"], self.tooling_url)
         self.assertEqual(source["revision"], self.revision)
         bundle = self.root / "tooling.bundle"
         with zipfile.ZipFile(self.output) as packed:
@@ -113,25 +114,27 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertEqual(self.git(imported, "show", "HEAD:payload.txt"), "pinned bytes")
 
     def test_missing_pinned_commit_leaves_the_checkout_and_output_unchanged(self):
-        self.pin.write_text(json.dumps({"test/tooling": "a" * 40}), encoding="utf-8")
+        self.pin.write_text(json.dumps({self.tooling_url: "a" * 40}), encoding="utf-8")
         metadata = self.git_metadata()
         with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            main(self.arguments(f"test/tooling={self.source}"))
-        self.assertIn("Cannot export the pinned local commit for test/tooling", stderr.getvalue())
+            main(self.arguments(f"{self.tooling_url}={self.source}"))
+        self.assertIn(
+            "Cannot export the pinned local commit for " + self.tooling_url, stderr.getvalue()
+        )
         self.assertEqual(self.git_metadata(), metadata)
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
     def test_offline_source_fetch_rejects_a_bundle_with_missing_prerequisites(self):
         revision = self.git(self.source, "rev-parse", "HEAD").strip()
-        self.pin.write_text(json.dumps({"test/tooling": revision}), encoding="utf-8")
+        self.pin.write_text(json.dumps({self.tooling_url: revision}), encoding="utf-8")
         bundle = self.root / "partial.bundle"
         self.git(self.source, "bundle", "create", bundle, self.revision + "..HEAD")
         data = bundle.read_bytes()
         record = {
-            "repository": "test/tooling",
+            "repository": self.tooling_url,
             "revision": revision,
-            "url": "https://github.com/test/tooling.git",
+            "url": self.tooling_url,
             "bundle": "0.bundle",
             "sha256": hashlib.sha256(data).hexdigest(),
         }
@@ -157,7 +160,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()) as stderr,
             self.assertRaises(SystemExit),
         ):
-            main(self.arguments(f"test/tooling={self.source}"))
+            main(self.arguments(f"{self.tooling_url}={self.source}"))
         self.assertIn("Source archive members differ from its manifest", stderr.getvalue())
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
@@ -167,24 +170,27 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.pin.parent.rename(outside)
         self.pin.parent.symlink_to(outside, target_is_directory=True)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            main(self.arguments(f"test/tooling={self.source}"))
+            main(self.arguments(f"{self.tooling_url}={self.source}"))
         self.assertFalse(self.output.exists())
 
-    def test_exports_all_declared_commits_without_discovering_other_manifests(self):
+    def test_exports_two_local_repositories_with_the_same_path_on_different_hosts(self):
+        other_source = self.root / "other checkout"
+        other_source.mkdir()
+        self.git(other_source, "init", "--template=")
+        (other_source / "payload.txt").write_text("other source")
+        self.git(other_source, "add", ".")
+        self.git(other_source, "commit", "-m", "Other project's input")
+        other_url = "https://forge.example.test/team/tooling.git"
         locked = {
-            "test/first-sdk": self.revision,
-            "test/second-sdk": self.git(self.source, "rev-parse", "HEAD").strip(),
+            self.tooling_url: self.revision,
+            other_url: self.git(other_source, "rev-parse", "HEAD").strip(),
         }
         self.pin.write_text(json.dumps(locked))
         (self.workspace / "Cargo.lock").write_text("unrelated project file")
         metadata = self.git_metadata()
-        with (
-            contextlib.redirect_stdout(io.StringIO()) as stdout,
-            patch("vm_runner.prepare_local_sources.bundle") as remote_bundle,
-        ):
-            main(self.arguments(*(f"{name}={self.source}" for name in locked)))
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            main(self.arguments(f"{self.tooling_url}={self.source}", f"{other_url}={other_source}"))
         self.assertEqual(stdout.getvalue().strip(), str(self.output))
-        remote_bundle.assert_not_called()
         self.assertEqual(self.git_metadata(), metadata)
         scratch_counts = []
         run = subprocess.run
@@ -207,7 +213,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             )
         self.assertEqual(scratch_counts, [(1, 1), (1, 1)])
         manifest = verified["manifest"]
-        self.assertEqual({source["repository"]: source["revision"] for source in manifest}, locked)
+        self.assertEqual({source["url"]: source["revision"] for source in manifest}, locked)
         with zipfile.ZipFile(self.output) as archive:
             for source in manifest:
                 name = source["bundle"]
@@ -224,78 +230,29 @@ class PrepareLocalSourcesTests(unittest.TestCase):
     def test_manifest_drift_leaves_no_output(self):
         def change_manifest(expected, repositories, pending):
             _pack(expected, repositories, pending)
-            self.pin.write_text(json.dumps({"test/updated": self.revision}))
+            self.pin.write_text(
+                json.dumps({"https://forge.example.test/team/updated.git": self.revision})
+            )
 
         with (
             contextlib.redirect_stderr(io.StringIO()) as stderr,
             patch("vm_runner.prepare_local_sources._pack", side_effect=change_manifest),
             self.assertRaises(SystemExit),
         ):
-            main(self.arguments(f"test/tooling={self.source}"))
+            main(self.arguments(f"{self.tooling_url}={self.source}"))
         self.assertIn("Workspace pins changed", stderr.getvalue())
         self.assertFalse(self.output.exists())
 
-    def test_fetch_reads_exact_workspace_pins_without_local_mappings(self):
-        self.pin.write_text(
-            json.dumps({"test/swift": self.revision, "test/tooling": self.revision})
-        )
-        fetches = []
-        popen = subprocess.Popen
-
-        def transport(arguments, **kwargs):
-            if "fetch" in arguments and arguments[-2].startswith("https://github.com/"):
-                fetches.append(tuple(arguments[-2:]))
-                arguments = [*arguments[:-2], str(self.source), arguments[-1]]
-            return popen(arguments, **kwargs)
-
-        metadata = self.git_metadata()
-        with (
-            contextlib.redirect_stdout(io.StringIO()),
-            patch("vm_runner.sources.subprocess.Popen", side_effect=transport),
-        ):
-            main(self.arguments() + ["--fetch"])
-        self.assertEqual(
-            fetches,
-            [
-                ("https://github.com/test/swift.git", f"{self.revision}:{SOURCE_REF}"),
-                ("https://github.com/test/tooling.git", f"{self.revision}:{SOURCE_REF}"),
-            ],
-        )
-        result = validate_archive(
-            self.output,
-            self.workspace,
-            self.root / "validated.zip",
-            source_manifest=self.source_manifest,
-        )
-        self.assertEqual(
-            [source["repository"] for source in result["manifest"]],
-            ["test/swift", "test/tooling"],
-        )
-        self.assertEqual(self.git_metadata(), metadata)
-
-    def test_fetch_failure_leaves_no_archive_and_does_not_expose_transport_output(self):
-        with (
-            patch(
-                "vm_runner.prepare_local_sources.bundle",
-                side_effect=RuntimeError("private transport detail"),
-            ),
-            contextlib.redirect_stderr(io.StringIO()) as stderr,
-            self.assertRaises(SystemExit),
-        ):
-            main(self.arguments() + ["--fetch"])
-        self.assertIn("Cannot fetch the pinned commit for test/tooling", stderr.getvalue())
-        self.assertNotIn("private transport detail", stderr.getvalue())
-        self.assertFalse(self.output.exists())
-        self.assertFalse(list(self.root.glob(".local-sources-*")))
-
     def test_requires_explicit_pinned_mappings_and_never_replaces_existing_output(self):
-        mapping = f"test/tooling={self.source}"
-        self.pin.write_text(
-            json.dumps({"test/swift": self.revision, "test/tooling": self.revision})
-        )
+        mapping = f"{self.tooling_url}={self.source}"
+        swift_url = "https://forge.example.test/test/swift.git"
+        self.pin.write_text(json.dumps({swift_url: self.revision, self.tooling_url: self.revision}))
         for mappings, error in (
-            ((f"test/swift={self.source}",), "match the source manifest exactly"),
-            ((mapping, f"test/extra={self.source}"), "match the source manifest exactly"),
+            ((f"{swift_url}={self.source}",), "match the source manifest exactly"),
+            (
+                (mapping, f"https://forge.example.test/test/extra.git={self.source}"),
+                "match the source manifest exactly",
+            ),
             ((mapping, mapping), "Supply each local source once"),
         ):
             with (
@@ -322,7 +279,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 patch("vm_runner.prepare_local_sources.staged_output") as staging,
                 self.assertRaises(SystemExit),
             ):
-                main(self.arguments(f"test/tooling={self.source}"))
+                main(self.arguments(f"{self.tooling_url}={self.source}"))
             self.assertIn(
                 "output must be outside the workspace and dependencies", stderr.getvalue()
             )

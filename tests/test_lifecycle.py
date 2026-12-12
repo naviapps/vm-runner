@@ -1651,7 +1651,9 @@ macAddress = "00:00:00:00:00:01"
         self.config["repositories"][repository].update(
             source_manifest="ci/sources.json", sources={"example/source": {"id": 7}}
         )
-        pins = b'{"example/source":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+        pins = (
+            b'{"https://github.com/example/source.git":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+        )
         github.request.side_effect = [
             {"status": "queued"},
             {"encoding": "base64", "size": len(pins), "content": base64.b64encode(pins).decode()},

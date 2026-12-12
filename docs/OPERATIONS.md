@@ -1,7 +1,7 @@
 # Host and controller operation
 
-Use the installed `vm-runner` command for normal operation. Commands under `tools/`
-and base-image builders run from a reviewed source checkout.
+Use the installed `vm-runner` command for normal operation. Commands under
+`tools/` run from a reviewed source checkout.
 
 Use this guide to prepare profiles for local jobs as well as Actions. The
 [local verification guide](LOCAL-VERIFICATION.md) owns source capture, commands
@@ -16,17 +16,15 @@ Install [VM Runner](../README.md#install) for normal operation. Use the
 [development checks](../README.md#develop-vm-runner) when working from a checkout.
 Install only the host tools for the jobs you will run:
 
-| Use                                          | Host tools                                          |
-| -------------------------------------------- | --------------------------------------------------- |
-| Checkout and checks                          | Git and `mise` for Python and check tools.          |
-| Actions management and private source export | Authenticated `gh`.                                 |
-| macOS workers                                | Native Tart on Apple Silicon.                       |
-| Rebuild macOS bases                          | Pinned Xcode; Packer only for the macOS 26 restore. |
-| Windows workers                              | Parallels Desktop and `prlctl`.                     |
+| Use                                          | Host tools                                 |
+| -------------------------------------------- | ------------------------------------------ |
+| Checkout and checks                          | Git and `mise` for Python and check tools. |
+| Actions management and private source export | Authenticated `gh`.                        |
+| macOS workers                                | Native Tart on Apple Silicon.              |
+| Windows workers                              | Parallels Desktop and `prlctl`.            |
 
 Set `host.tart` to the native [Tart executable](https://github.com/openai/tart/releases/tag/2.41.1).
-The Apple base builders require this exact 2.41.1 release and its guest-agent
-and networking support.
+This release supports guest-agent execution and offline guest networking.
 The Homebrew example points to the app executable rather than the shell launcher.
 With another Homebrew prefix, append `/libexec/tart.app/Contents/MacOS/tart` to
 `brew --prefix tart`.
@@ -65,8 +63,7 @@ and `mise.local.toml`. Keep host configurations in private storage.
 The example puts state, leases and receipts under
 `~/Library/Application Support/vm-runner/state`. Keep this directory on internal
 storage. Actions and direct verification must share its exact path. The example
-Tart inventory is `~/.tart`; an Apple build uses the `tart/` directory under its
-work directory. Windows storage is set separately by the Parallels profile's
+Tart inventory is `~/.tart`. Windows storage is set by the Parallels profile's
 `home`.
 
 On an existing host, retain its configured state path when upgrading or renaming
@@ -101,9 +98,9 @@ volume can change its device number; the stopped base still has to match its
 registered path, inode and guest identifiers. Moving the files to another volume
 requires verifying and recording the bases at the new location.
 
-A profile with an immutable vendor `image` can fetch that image if missing
-when it first clones. A local Apple prepared profile takes its inventory and
-identity from the [Apple build receipt](../provisioning/README.md#build-or-recover-macos-bases).
+A profile with an immutable vendor `image` can fetch that image when it first
+clones. A profile with a [prepared base](#macos-profile-adoption-and-storage-migration)
+uses the exact identity of a stopped VM in its configured Tart inventory.
 
 Validate a candidate configuration before touching host state. This mode uses
 the same configuration loader as ordinary `preflight` and can run without a
@@ -128,30 +125,52 @@ Windows VM and snapshot IDs before any Windows probe.
 
 ## macOS profile adoption and storage migration
 
-Use a separate candidate configuration. [Build the Apple bases](../provisioning/README.md#build-or-recover-macos-bases)
-into one private internal work directory for both macOS profiles. Set
-`host.tart_home` to the absolute path of that directory's `tart/`. Keep
-`host.state`, the repository allowlists, runner pins and every Windows profile
-field unchanged during the move.
+Use a separate candidate configuration and set `host.tart_home` to the absolute
+path of its Tart inventory. Keep `host.state`, repository allowlists, runner
+pins and Windows profiles unchanged during a Tart storage move.
 
-For each Apple profile, set `os_major` to `26` or `27` and set
-`tools_root = "/Users/admin/navi-ci-tools"`, the path installed by both Apple
-recipes. Use `VM_RUNNER_TOOLS_ROOT` when reading the path from the guest
-environment. Copy
-`name`, `manifest_sha256` and the complete `identity` from its own successful
-`<name>.json` into `profiles.<profile>.prepared_base` and its `identity` table.
-Remove both the profile's `image` and the old `prepared_base.image`. For a
-vendor-derived profile, retain the immutable vendor digest in both places if
-using a prepared base. Do not set an Apple base to the vendor's manifest digest.
-The identity includes device and inode as well as the path and guest identifiers;
-an old receipt cannot register a base at a new location.
+A pinned vendor image can run directly. Use `prepared_base` when a project
+needs a locally prepared VM with a sealed tool manifest. Install the project's
+tools in a [dedicated Tart guest](#macos-arm64). Write a `manifest.json` listing
+the inputs you installed under the guest directory configured as `tools_root`,
+such as `/Users/runner/tools`. Supply that path in jobs through
+`VM_RUNNER_TOOLS_ROOT`. Record the digest of the exact manifest bytes from the
+running guest, then shut it down through macOS.
+
+```sh
+TART_HOME="$tart_home" "$tart" exec "$base" \
+  /usr/bin/shasum -a 256 /Users/runner/tools/manifest.json
+```
+
+From the [installed VM Runner environment](../README.md#install), read the
+stopped base's identity from the same Tart inventory used by the controller.
+
+```sh
+python3 -B - "$tart_home" "$base" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from vm_runner.vm import fingerprint, vm_name
+
+home, name = sys.argv[1:]
+print(json.dumps(fingerprint(Path(home) / "vms" / vm_name(name)), indent=2))
+PY
+```
+
+Set the profile's `os_major` to the running guest's observed macOS major version
+and `tools_root` to the manifest directory. Set `name` and `manifest_sha256`
+in `profiles.<profile>.prepared_base` and copy `path`, `device`, `inode`, `ecid`
+and `macAddress` from the output into its `identity` TOML table. For a base
+prepared from a vendor image, copy the same immutable `image` reference to the
+profile and its `prepared_base` table. Omit both `image` fields for a guest
+created from an Apple restore image. A move to a different inventory requires
+observing the new disk identity.
 
 1. Verify a fresh clone of each candidate and run representative checks for its
-   intended consumers. Cover the product's actual native toolchain and any
-   cold dependency setup: the Apple build verifies runtime tools and an offline
-   clone, not the projects that use them. If a consumer pins the old manifest,
-   update its approved value together with the profile after verifying the
-   candidate. Do not make a different manifest appear to be the old one.
+   intended consumers. Cover the project's native toolchain and any cold
+   dependency setup. If a consumer pins the old manifest, update its approved
+   value together with the profile after verifying the candidate.
 2. Keep the original configuration, release and stopped Tart inventory for
    rollback. Use the [idle switch](CONTROLLER-RELEASE.md#switch-an-idle-host)
    to point launchd at the verified release and candidate configuration. Do
@@ -387,12 +406,13 @@ visibility = "private"
 default_branch = "main"
 ```
 
-Commit the manifest at that project-relative path. Its JSON object must name
-each enrolled source exactly once and map it to a full lowercase commit SHA.
+Commit the manifest at that project-relative path. Map each enrolled GitHub
+repository's exact HTTPS clone URL to its full lowercase commit SHA. This binds
+host-authenticated fetches to the URLs approved by the enrollment.
 
 ```json
 {
-  "example/build-tools": "0123456789abcdef0123456789abcdef01234567"
+  "https://github.com/example/build-tools.git": "0123456789abcdef0123456789abcdef01234567"
 }
 ```
 
@@ -411,7 +431,8 @@ revision, bundle file and SHA-256 for each entry.
 
 When migrating an enrollment, consolidate its build and runtime pins into the
 project manifest and replace the host's previous dependency tables with
-`sources`. Use the same pinned tooling revision in the workflow and this
+`sources`. In existing pin maps, expand GitHub names such as `example/build-tools`
+to `https://github.com/example/build-tools.git`. Use the same pinned tooling revision in the workflow and this
 manifest. Validate the new configuration before switching the idle controller.
 Projects can also use this manifest for
 [local source delivery](LOCAL-VERIFICATION.md#prepare-private-source-inputs).
@@ -469,10 +490,54 @@ and VM cleanup. For an unfinished receipt, follow the
 
 ### macOS ARM64
 
-The macOS provider uses Tart/ARM64. The OS is measured inside each guest, never
-inferred from a VM name or image tag. The example macOS 27 vendor image is for
-lifecycle checks; the Apple 27 recipe installs Xcode. Follow the
-[readiness checks](#start-and-recover-the-controller) before enabling a profile.
+Use a pinned ARM64 [Tart vendor image](https://tart.run/quick-start/#vm-images) with a
+working guest agent, such as the image in the macOS 26 example profile. Install
+project tools inside a dedicated guest when a base needs a custom toolchain.
+To [start from a reviewed Apple restore image](https://tart.run/quick-start/#creating-a-macos-vm-image-from-scratch),
+use the native Tart executable and the inventory configured in the candidate
+host settings.
+
+```sh
+tart='/absolute/path/to/tart.app/Contents/MacOS/tart'
+tart_home='/absolute/path/to/tart-inventory'
+base=macos-arm64-base
+TART_HOME="$tart_home" "$tart" create --from-ipsw=/absolute/path/to/restore.ipsw "$base"
+TART_HOME="$tart_home" "$tart" run "$base"
+```
+
+Finish macOS setup in the guest with a dedicated non-root account. Install
+the [Tart guest agent](https://github.com/openai/tart-guest-agent) so Tart can
+execute commands after login. With Homebrew use
+`brew install openai/tools/tart-guest-agent`. Install the vendor's
+[LaunchAgent plist](https://github.com/cirruslabs/macos-image-templates/blob/main/data/tart-guest-agent.plist)
+under `~/Library/LaunchAgents`. In `ProgramArguments`, use the installed agent
+path and `--run-rpc`. Set `WorkingDirectory` to the guest account's home.
+Load it in that account with
+`launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.cirruslabs.tart-guest-agent.plist"`.
+The guest account must log in after each boot, including when the controller
+starts a headless clone. Enable automatic login for that isolated account if
+needed. From a second host terminal, confirm `tart exec` can run `/usr/bin/id -u` as the
+non-root account, `/usr/bin/uname -m` returns `arm64`, and
+`/usr/bin/sw_vers -productVersion` reports the intended OS.
+
+Set `path` and `environment` for tools required by both Actions and
+`verify-workspace`. For example, a guest with Homebrew tools and Xcode can use
+the following settings in its existing macOS profile.
+
+```toml
+[profiles.macos-26]
+path = ["/opt/homebrew/bin"]
+
+[profiles.macos-26.environment]
+DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"
+```
+
+An optional `tools_root` is available as the `{tools_root}` local command
+placeholder and through `VM_RUNNER_TOOLS_ROOT`, including for a
+[prepared base](#macos-profile-adoption-and-storage-migration).
+Verify the profile with the [independent project example](../examples/minimal/README.md)
+and follow the [readiness checks](#start-and-recover-the-controller) before
+enabling it for Actions.
 
 ### Windows ARM64
 
@@ -494,26 +559,28 @@ Boot readiness waits for a logged-in, unlocked input desktop as well as guest
 control. An early PowerShell response alone does not make the desktop ready.
 The controller checks the native session; it does not unlock
 Windows or change passwords, lock or sleep policies. It keeps the system awake
-only for the lifetime of a job. Install a standard ARM64 Python runtime at
-`tools_root/python/python.exe` for the transport helpers. Install Git, Rust,
-.NET, MSVC and other tools as required by
-the consumer's command. The [Windows provisioning recipe](../provisioning/windows/README.md)
-stages and verifies these tools on an already activated worker.
-Use the Windows profile's `path` and `environment` to select tools for local
-and Actions jobs. Windows workspace checks and Actions jobs prepend the
-baseline Python and Git directories. For the prepared recipe, add these values
-to the existing profile for workloads that use Cargo and .NET.
+only for the lifetime of a job. Install [Python for Windows ARM64](https://www.python.org/downloads/windows/)
+at `tools_root\python\python.exe` for the transport helpers. For private-source
+delivery or workflows that use Git, install [Git for Windows](https://gitforwindows.org/)
+at `tools_root\git\cmd\git.exe`. With the example profile, create empty work and
+workspace directories and verify that Python runs natively.
+
+```powershell
+New-Item -ItemType Directory -Force -Path 'C:\vm-runner\work', 'C:\w'
+& 'C:\vm-runner\tools\python\python.exe' -I -c "import platform; assert platform.machine().lower() in ('arm64', 'aarch64')"
+```
+
+Windows workspace checks and Actions jobs prepend the baseline Python and Git
+directories. Install any additional tools the project requires and use the
+profile's `path` and `environment` for local and Actions jobs. For example,
+this profile adds an operator-installed bin directory and enables Python UTF-8
+mode for project commands.
 
 ```toml
 [profiles.windows-11]
-path = ['C:\vm-runner\tools\cargo\bin', 'C:\vm-runner\tools\dotnet']
+path = ['C:\vm-runner\tools\bin']
 
 [profiles.windows-11.environment]
-RUSTUP_HOME = 'C:\vm-runner\tools\rustup'
-CARGO_HOME = 'C:\vm-runner\tools\cargo-home'
-CARGO_NET_GIT_FETCH_WITH_CLI = "true"
-DOTNET_ROOT = 'C:\vm-runner\tools\dotnet'
-DOTNET_BIN = 'C:\vm-runner\tools\dotnet\dotnet.exe'
 PYTHONUTF8 = "1"
 ```
 
@@ -533,7 +600,6 @@ The provider refuses a running machine or a changed identity and restores that
 same baseline after each job.
 Do not clone an active human VM or create a chain of job snapshots. Run
 `vm-runner --config local.toml probe windows-11` to check the transport Python
-at the configured `tools_root`. Run a representative local command before
-adopting a profile. For Actions use, also verify an actual self-hosted job.
-Native x64 hosts are outside this single-Mac deployment. Existing SDK x64 artifacts
-and cross-build capabilities remain product concerns.
+at the configured `tools_root`. Run the [independent project example](../examples/minimal/README.md)
+or a representative local command before adopting a profile. For Actions use,
+also verify an actual self-hosted job.

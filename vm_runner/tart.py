@@ -9,7 +9,7 @@ from itertools import chain
 from pathlib import Path
 
 from .artifacts import MAXIMUM_BYTES, store_chunks
-from .guest_environment import guest_environment
+from .guest_environment import guest_environment, posix_profile_environment, posix_profile_path
 from .vm import DEFAULT_COMMAND_TIMEOUT, TartVM
 
 INSTALL_RUNNER = """
@@ -197,30 +197,31 @@ class Tart(TartVM):
         if self.prepared_base is not None and manifest != self.prepared_base["manifest_sha256"]:
             raise RuntimeError("The prepared guest manifest was not verified for this boot")
         tools = self.profile.get("tools_root")
-        environment = guest_environment(
-            {
-                "VM_RUNNER_ARTIFACTS_DIR": f"{directory}/artifacts",
-                "VM_RUNNER_SOURCE_MANIFEST": f"{directory}/sources/manifest.json",
-                "VM_RUNNER_TOOLS_ROOT": tools,
-                "VM_RUNNER_PREPARED_MANIFEST_SHA256": manifest,
-            }
+        paths = posix_profile_path(self.profile.get("path", []))
+        profile_environment = posix_profile_environment(self.profile.get("environment", {}))
+        environment = (
+            profile_environment
+            | {"GH_TOKEN": None, "GITHUB_TOKEN": None}
+            | guest_environment(
+                {
+                    "VM_RUNNER_ARTIFACTS_DIR": f"{directory}/artifacts",
+                    "VM_RUNNER_SOURCE_MANIFEST": f"{directory}/sources/manifest.json",
+                    "VM_RUNNER_TOOLS_ROOT": tools,
+                    "VM_RUNNER_PREPARED_MANIFEST_SHA256": manifest,
+                }
+            )
         )
         setup = "".join(
             f"unset {name}; " if value is None else f"export {name}={shlex.quote(value)}; "
             for name, value in environment.items()
         )
-        if tools:
-            setup += (
-                'export PATH="$VM_RUNNER_TOOLS_ROOT/python/bin:$VM_RUNNER_TOOLS_ROOT/rust/bin:'
-                '$VM_RUNNER_TOOLS_ROOT/node/bin:$VM_RUNNER_TOOLS_ROOT/dotnet:$PATH"; '
-                'export CARGO_HOME="$VM_RUNNER_TOOLS_ROOT/cargo-home" '
-                'DOTNET_ROOT="$VM_RUNNER_TOOLS_ROOT/dotnet" '
-                'DOTNET_BIN="$VM_RUNNER_TOOLS_ROOT/dotnet/dotnet"; '
-            )
+        if paths:
+            prefix = shlex.quote(":".join(paths))
+            setup += f"export PATH={prefix}${{PATH:+:$PATH}}; "
         script = (
             "IFS= read -r ACTIONS_RUNNER_INPUT_JITCONFIG || exit 2; "
             'export ACTIONS_RUNNER_INPUT_JITCONFIG; cd "$1" || exit 2; '
-            'export GIT_CONFIG_GLOBAL="$1/gitconfig" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 CARGO_NET_GIT_FETCH_WITH_CLI=true; '
+            'export GIT_CONFIG_GLOBAL="$1/gitconfig" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0; '
             'test -f "$GIT_CONFIG_GLOBAL" || printf "[core]\\nautocrlf = false\\n" > "$GIT_CONFIG_GLOBAL"; '
             + setup
             + "exec ./run.sh"

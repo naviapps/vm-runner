@@ -5,9 +5,7 @@ import hashlib
 import json
 import os
 import re
-import select
 import subprocess
-import threading
 import time
 import uuid
 from contextlib import nullcontext
@@ -16,45 +14,21 @@ from pathlib import Path, PureWindowsPath
 from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, WINDOWS_ARCHIVE, store_chunks
 from .guest_environment import guest_environment, validate_guest_path, windows_profile_environment
 from .state import ExecutionInterrupted, process_identity
-from .vm import DEFAULT_BOOT_TIMEOUT, DEFAULT_JOB_TIMEOUT
+from .vm import DEFAULT_BOOT_TIMEOUT
 from .windows_runner_guest import (
     LOG_CHUNK,
     LOG_LIMIT,
-    MONITOR_BYTES_LIMIT,
-    MONITOR_LINE_LIMIT,
-    MONITOR_PHASES,
-    MONITOR_TERMINAL_PHASES,
+    RUNNER_OBSERVED_PHASES,
     RUNNER_OWNER_FIELDS,
     RUNNER_PROCESS_FIELDS,
+    RUNNER_TERMINAL_PHASES,
+    STATUS_BYTES_LIMIT,
 )
 
 RUNNER_SOURCE = Path(__file__).with_name("windows_runner_guest.py")
-MONITOR_STALE_SECONDS = 10
-MONITOR_RECOVERY_SECONDS = 50
 ARTIFACT_RECOVERY_SECONDS = 180
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
-MONITOR_DIAGNOSTIC_BYTES_LIMIT = 64 * 1024
-MONITOR_DIAGNOSTIC_LINE_LIMIT = 128
-MONITOR_DIAGNOSTIC_PREFIX = b"VM_RUNNER_MONITOR_V1 "
-MONITOR_INITIAL_DIAGNOSTICS = {
-    "startupStage": "unobserved",
-    "failureClass": "none",
-    "carrierClass": "unclassified",
-    "stderrObserved": False,
-    "stderrTruncated": False,
-}
-MONITOR_DIAGNOSTIC_MARKERS = {
-    MONITOR_DIAGNOSTIC_PREFIX + b"python-entered": ("startupStage", "python"),
-    MONITOR_DIAGNOSTIC_PREFIX + b"source-loaded": ("startupStage", "source"),
-    MONITOR_DIAGNOSTIC_PREFIX + b"monitor-entered": ("startupStage", "monitor"),
-    MONITOR_DIAGNOSTIC_PREFIX + b"failed-source": ("failureClass", "source"),
-    MONITOR_DIAGNOSTIC_PREFIX + b"failed-monitor": ("failureClass", "monitor"),
-    b"PrlJob_GetRetCode: Invalid argument. An invalid argument was passed.": (
-        "carrierClass",
-        "carrier_invalid_argument",
-    ),
-}
 
 
 def validate_machine(profile):
@@ -91,14 +65,6 @@ class LaunchUnacknowledged(RuntimeError):
     """Only transport loss permits resubmitting the same exclusive claim."""
 
 
-class _MonitorFailure(RuntimeError):
-    """Controller-authored diagnostic with no guest or transport payload."""
-
-
-class _MonitorStartupTransportLoss(_MonitorFailure):
-    """The monitor carrier returned 255 before its first complete frame."""
-
-
 class WindowsRunner:
     """Guest handle, deliberately without a host PID or host signal methods.
 
@@ -113,344 +79,6 @@ class WindowsRunner:
         self.offset = 0
         self.source = RUNNER_SOURCE.read_bytes()
         self.state = None
-        self.monitor = None
-        self.monitor_thread = None
-        self.monitor_stderr_thread = None
-        self.monitor_condition = threading.Condition()
-        self.monitor_stop = threading.Event()
-        self.monitor_ready = self.monitor_done = False
-        self.monitor_error = None
-        self.monitor_last = 0
-        self.monitor_diagnostics = dict(MONITOR_INITIAL_DIAGNOSTICS)
-        self.monitor_stderr_drained = False
-
-    def start_monitor(self, timeout=30):
-        if self.monitor is not None:
-            raise RuntimeError("Windows runner monitor cannot be restarted")
-        if hashlib.sha256(self.source).hexdigest() != self.record["sourceSHA256"]:
-            raise RuntimeError("Windows runner supervisor source changed before monitoring")
-        deadline = time.monotonic() + timeout
-        spec = dict(
-            self.record, timeout=self.vm.profile.get("job_timeout", DEFAULT_JOB_TIMEOUT) + 180
-        )
-        marker = MONITOR_DIAGNOSTIC_PREFIX.decode("ascii")
-        program = (
-            "stage='source'\ntry:\n"
-            " import base64,hashlib,json,sys\n"
-            " sys.stdin.reconfigure(encoding='utf-8')\n"
-            " sys.stdout.reconfigure(encoding='utf-8',newline='\\n',write_through=True)\n"
-            " source=base64.b64decode(" + repr(base64.b64encode(self.source).decode()) + ")\n"
-            " assert hashlib.sha256(source).hexdigest()=="
-            + repr(self.record["sourceSHA256"])
-            + "\n"
-            " scope={'__name__':'owned_monitor'}\n exec(compile(source,'<owned-monitor>','exec'),scope)\n"
-            f" sys.stderr.write('{marker}source-loaded\\n');sys.stderr.flush()\n"
-            " stage='monitor'\n"
-            f" sys.stderr.write('{marker}monitor-entered\\n');sys.stderr.flush()\n"
-            " scope['monitor'](json.loads(" + repr(json.dumps(spec)) + "))\n"
-            "except Exception:\n"
-            f" sys.stderr.write('{marker}failed-'+stage+'\\n');sys.stderr.flush()\n"
-            " sys.exit(1)\n"
-        )
-        payload = base64.b64encode(program.encode()) + b"\n"
-        if len(payload) > 256 * 1024 or time.monotonic() >= deadline:
-            raise TimeoutError("Windows runner monitor startup exceeded its bounds")
-        reader = (
-            "import base64,sys;"
-            f"sys.stderr.write('{marker}python-entered\\n');sys.stderr.flush();"
-            "exec(base64.b64decode(sys.stdin.buffer.readline()))"
-        )
-        bootstrap = (
-            "exec(__import__('base64').b64decode('"
-            + base64.b64encode(reader.encode()).decode()
-            + "'))"
-        )
-        command = [
-            self.vm.host["prlctl"],
-            "exec",
-            self.vm.vm_id,
-            "--current-user",
-            str(transport_python(self.vm.profile)),
-            "-I",
-            "-u",
-            "-c",
-            bootstrap,
-        ]
-        for attempt in range(2):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Windows runner monitor startup exceeded its bounds")
-            self.vm.verify(timeout=remaining)
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Windows runner monitor startup exceeded its bounds")
-            self.vm.receipt["guestRunnerMonitorAttempts"] = attempt + 1
-            try:
-                self._open_monitor(command, payload, deadline)
-            except BaseException as error:
-                self.close_monitor()
-                # Both readers access the shared client. They must be finished
-                # before replacing its pipes or admitting another attempt.
-                with self.monitor_condition:
-                    diagnostics = dict(self.monitor_diagnostics)
-                    self.vm.receipt["guestRunnerMonitorDiagnostics"] = diagnostics
-                    if (
-                        attempt != 0
-                        or not isinstance(error, _MonitorStartupTransportLoss)
-                        or not self.monitor_stderr_drained
-                        or diagnostics["stderrTruncated"]
-                        or diagnostics["startupStage"] != "unobserved"
-                        or diagnostics["failureClass"] != "none"
-                        or self.monitor_thread.is_alive()
-                        or self.monitor_stderr_thread.is_alive()
-                        or time.monotonic() >= deadline
-                    ):
-                        raise
-                    self.monitor_stop.clear()
-                    self.monitor_error = None
-                    self.monitor_diagnostics = dict(MONITOR_INITIAL_DIAGNOSTICS)
-                    self.monitor_stderr_drained = False
-            else:
-                return
-
-    def _open_monitor(self, command, payload, deadline):
-        self.monitor = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=self.vm.env,
-            close_fds=True,
-            start_new_session=True,
-            bufsize=0,
-        )
-        self.monitor_thread = threading.Thread(
-            target=self._read_monitor, args=(payload, deadline), daemon=True
-        )
-        self.monitor_stderr_thread = threading.Thread(target=self._read_monitor_stderr, daemon=True)
-        self.monitor_stderr_thread.start()
-        self.monitor_thread.start()
-        self._monitor_snapshot(deadline=deadline)
-
-    def _accept_monitor_diagnostic(self, line):
-        marker = MONITOR_DIAGNOSTIC_MARKERS.get(line.removesuffix(b"\r"))
-        if marker is None:
-            return
-        key, value = marker
-        with self.monitor_condition:
-            if key == "startupStage":
-                stages = ("unobserved", "python", "source", "monitor")
-                if stages.index(value) < stages.index(self.monitor_diagnostics[key]):
-                    return
-            self.monitor_diagnostics[key] = value
-
-    def _read_monitor_stderr(self):
-        # Only fixed codes survive this reader. Raw bytes stay in bounded local
-        # buffers and are never written to logs, receipts or exception messages.
-        buffered, observed, discarding = bytearray(), 0, False
-        try:
-            while True:
-                if not select.select([self.monitor.stderr], [], [], 0.25)[0]:
-                    if self.monitor_stop.is_set() and self.monitor.poll() is not None:
-                        return
-                    continue
-                chunk = os.read(self.monitor.stderr.fileno(), 4096)
-                if not chunk:
-                    if buffered and not discarding:
-                        self._accept_monitor_diagnostic(bytes(buffered))
-                    with self.monitor_condition:
-                        self.monitor_stderr_drained = True
-                    return
-                eligible = chunk[: max(0, MONITOR_DIAGNOSTIC_BYTES_LIMIT - observed)]
-                observed += len(eligible)
-                with self.monitor_condition:
-                    self.monitor_diagnostics["stderrObserved"] = True
-                for byte in eligible:
-                    if byte == 10:
-                        if not discarding:
-                            self._accept_monitor_diagnostic(bytes(buffered))
-                        buffered.clear()
-                        discarding = False
-                    elif not discarding:
-                        if len(buffered) < MONITOR_DIAGNOSTIC_LINE_LIMIT:
-                            buffered.append(byte)
-                        else:
-                            buffered.clear()
-                            discarding = True
-                            with self.monitor_condition:
-                                self.monitor_diagnostics["stderrTruncated"] = True
-                if len(eligible) != len(chunk):
-                    buffered.clear()
-                    discarding = True
-                    with self.monitor_condition:
-                        self.monitor_diagnostics["stderrTruncated"] = True
-                # Keep draining after the observation budget, including while
-                # stdout waits for EOF/exit, so diagnostic output cannot block it.
-        except (OSError, ValueError):
-            # Closing the owned client may invalidate its pipe. Never echo errors.
-            return
-
-    def _read_monitor(self, payload, startup_deadline):
-        try:
-            pending = memoryview(payload)
-            with self.monitor.stdin:
-                while pending and not self.monitor_stop.is_set():
-                    written = self.monitor.stdin.write(pending)
-                    if not written:
-                        raise _MonitorFailure("Windows runner monitor input pipe closed")
-                    pending = pending[written:]
-            buffered, total, sequence = b"", 0, 0
-            while not self.monitor_stop.is_set():
-                if not select.select([self.monitor.stdout], [], [], 0.25)[0]:
-                    continue
-                chunk = os.read(self.monitor.stdout.fileno(), 4096)
-                if not chunk:
-                    if buffered:
-                        raise _MonitorFailure(
-                            "Windows runner monitor ended with an incomplete frame"
-                        )
-                    if self.state is None:
-                        # EOF may precede transport exit. Do not extend the
-                        # startup deadline; the separate reader drains stderr.
-                        try:
-                            status = self.monitor.wait(
-                                timeout=min(0.25, max(0, startup_deadline - time.monotonic()))
-                            )
-                        except subprocess.TimeoutExpired:
-                            status = "unavailable"
-                        failure = _MonitorStartupTransportLoss if status == 255 else _MonitorFailure
-                        raise failure(
-                            f"Windows runner monitor ended before readiness (transport exit status {status})"
-                        )
-                    if self.state["phase"] not in MONITOR_TERMINAL_PHASES:
-                        raise _MonitorFailure(
-                            "Windows runner monitor ended before a terminal state"
-                        )
-                    code = self.monitor.wait(timeout=5)
-                    if code != 0:
-                        raise _MonitorFailure(
-                            f"Windows runner monitor transport exited with status {code}"
-                        )
-                    with self.monitor_condition:
-                        self.monitor_done = True
-                        self.monitor_condition.notify_all()
-                    return
-                total += len(chunk)
-                if total > MONITOR_BYTES_LIMIT:
-                    raise _MonitorFailure("Windows runner monitor stream exceeds its byte budget")
-                buffered += chunk
-                while b"\n" in buffered:
-                    line, buffered = buffered.split(b"\n", 1)
-                    if len(line) > MONITOR_LINE_LIMIT:
-                        raise _MonitorFailure(
-                            "Windows runner monitor state frame exceeds its limit"
-                        )
-                    frame = json.loads(line.decode("utf-8"))
-                    if (
-                        not isinstance(frame, dict)
-                        or set(frame) != {"kind", "sequence", "state"}
-                        or type(frame["sequence"]) is not int
-                        or frame["sequence"] != sequence
-                        or frame["kind"] != ("ready" if sequence == 0 else "state")
-                    ):
-                        raise _MonitorFailure("Windows runner monitor frame identity changed")
-                    with self.monitor_condition:
-                        self._accept_state(frame["state"])
-                        self.monitor_ready = True
-                        self.monitor_last = time.monotonic()
-                        self.monitor_condition.notify_all()
-                    sequence += 1
-                if len(buffered) > MONITOR_LINE_LIMIT:
-                    raise _MonitorFailure("Windows runner monitor state frame exceeds its limit")
-        except Exception as error:
-            # Receipts may report a safe reason, never a raw frame or transport error.
-            cause = _MonitorFailure
-            if isinstance(error, _MonitorFailure):
-                cause = type(error)
-                reason = str(error)
-            elif isinstance(error, (UnicodeDecodeError, json.JSONDecodeError)):
-                reason = "Windows runner monitor frame is not UTF-8 JSON"
-            elif isinstance(error, BrokenPipeError):
-                reason = "Windows runner monitor input pipe closed"
-            elif isinstance(error, subprocess.TimeoutExpired):
-                reason = "Windows runner monitor transport did not exit after its terminal frame"
-            elif isinstance(error, OSError):
-                reason = "Windows runner monitor transport I/O failed"
-            else:
-                reason = "Windows runner monitor failed unexpectedly"
-            with self.monitor_condition:
-                if not self.monitor_stop.is_set():
-                    self.monitor_error = (cause, reason)
-                self.monitor_condition.notify_all()
-
-    def _monitor_snapshot(self, *, deadline=None):
-        response_deadline = (
-            time.monotonic() + MONITOR_STALE_SECONDS if deadline is None else deadline
-        )
-        stalled_at = None
-        with self.monitor_condition:
-            while True:
-                if self.monitor_error:
-                    failure, reason = self.monitor_error
-                    raise failure(reason)
-                now = time.monotonic()
-                terminal = self.state is not None and self.state["phase"] in MONITOR_TERMINAL_PHASES
-                if self.monitor_stop.is_set() and not (terminal and self.monitor_done):
-                    raise RuntimeError("Windows runner monitor channel is closed")
-                if terminal and not self.monitor_done:
-                    response_deadline = min(
-                        response_deadline, self.monitor_last + MONITOR_STALE_SECONDS
-                    )
-                if now >= response_deadline:
-                    if stalled_at is None or terminal:
-                        raise TimeoutError("Windows runner monitor response deadline exceeded")
-                    carrier_code = self.monitor.poll()
-                    carrier = "open" if carrier_code is None else f"exit status {carrier_code}"
-                    raise _MonitorFailure(
-                        f"Windows runner monitor stale: last valid frame {now - stalled_at:.1f} "
-                        f"seconds ago (carrier {carrier})"
-                    )
-                if hashlib.sha256(self.source).hexdigest() != self.record["sourceSHA256"]:
-                    raise RuntimeError("Windows runner monitor source changed")
-                if self.monitor_ready and (not terminal or self.monitor_done):
-                    if terminal or now - self.monitor_last <= MONITOR_STALE_SECONDS:
-                        if stalled_at is not None:
-                            key = "guestRunnerMonitorRecoveries"
-                            self.vm.receipt[key] = self.vm.receipt.get(key, 0) + 1
-                        return self.state
-                    if stalled_at is None:
-                        # Wait for the existing stream instead of trusting a stale state.
-                        stalled_at = self.monitor_last
-                        running = self.state["phase"] == "running"
-                        grace = MONITOR_RECOVERY_SECONDS if running else MONITOR_STALE_SECONDS
-                        recovery_deadline = stalled_at + MONITOR_STALE_SECONDS + grace
-                        response_deadline = (
-                            recovery_deadline
-                            if deadline is None and running
-                            else min(response_deadline, recovery_deadline)
-                        )
-                        continue
-                self.monitor_condition.wait(response_deadline - now)
-
-    def close_monitor(self):
-        self.monitor_stop.set()
-        with self.monitor_condition:
-            self.monitor_condition.notify_all()
-        if self.monitor is None:
-            return
-        if self.monitor.poll() is None:
-            self.monitor.terminate()
-        try:
-            self.monitor.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.monitor.kill()
-            self.monitor.wait(timeout=5)
-        join_deadline = time.monotonic() + 1
-        for thread in (self.monitor_thread, self.monitor_stderr_thread):
-            if thread is not None and thread.ident is not None:
-                thread.join(timeout=max(0, join_deadline - time.monotonic()))
-        for stream in (self.monitor.stdin, self.monitor.stdout, self.monitor.stderr):
-            if stream is not None:
-                stream.close()
 
     def request(self, action, *, deadline=None, setup="", **values):
         if hashlib.sha256(self.source).hexdigest() != self.record["sourceSHA256"]:
@@ -468,13 +96,19 @@ class WindowsRunner:
                 result = self.vm.powershell(
                     setup + script,
                     input=payload,
+                    user=action != "status",
                     capture_output=True,
                     timeout=timeout,
                     deadline=time.monotonic() + timeout,
                 )
                 if action == "launch":
                     return
-                return json.loads(result.stdout)
+                if action == "status" and len(result.stdout) > STATUS_BYTES_LIMIT:
+                    raise RuntimeError("Windows runner status exceeds its byte limit")
+                try:
+                    return json.loads(result.stdout)
+                except ValueError:
+                    raise RuntimeError("Malformed Windows runner response") from None
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
                 if action == "launch" and (
                     not isinstance(error, subprocess.CalledProcessError) or error.returncode == 255
@@ -494,20 +128,29 @@ class WindowsRunner:
                 time.sleep(1 if deadline is None else min(1, max(0, deadline - time.monotonic())))
 
     def _accept_state(self, state):
-        if not isinstance(state, dict):
-            raise _MonitorFailure("Invalid Windows runner state")
+        if not isinstance(state, dict) or state.keys() - {
+            *RUNNER_OWNER_FIELDS,
+            *RUNNER_PROCESS_FIELDS,
+            "phase",
+            "returncode",
+        }:
+            raise RuntimeError("Invalid Windows runner state")
         if any(state.get(key) != self.record[key] for key in RUNNER_OWNER_FIELDS):
-            raise _MonitorFailure("Windows runner state ownership changed")
+            raise RuntimeError("Windows runner state ownership changed")
         phase = state.get("phase")
-        if phase not in MONITOR_PHASES:
-            raise _MonitorFailure("Unknown Windows runner state")
+        if phase not in RUNNER_OBSERVED_PHASES:
+            raise RuntimeError("Unknown Windows runner state")
+        if phase != "exited" and "returncode" in state:
+            raise RuntimeError("Unexpected Windows runner exit code")
+        if phase == "absent" and any(key in state for key in RUNNER_PROCESS_FIELDS):
+            raise RuntimeError("Absent Windows runner has process identities")
         if self.state is not None:
-            if self.state["phase"] in MONITOR_TERMINAL_PHASES and self.state != state:
-                raise _MonitorFailure("Windows runner terminal state changed")
+            if self.state["phase"] in RUNNER_TERMINAL_PHASES and self.state != state:
+                raise RuntimeError("Windows runner terminal state changed")
             if (self.state["phase"] != "absent" and phase == "absent") or (
                 self.state["phase"] == "running" and phase == "starting"
             ):
-                raise _MonitorFailure("Windows runner state regressed")
+                raise RuntimeError("Windows runner state regressed")
         for key in RUNNER_PROCESS_FIELDS:
             identity = state.get(key)
             if identity is not None:
@@ -519,32 +162,31 @@ class WindowsRunner:
                         for value in identity
                     )
                 ):
-                    raise _MonitorFailure("Invalid Windows runner process identity")
+                    raise RuntimeError("Invalid Windows runner process identity")
                 if key in self.identities and self.identities[key] != identity:
-                    raise _MonitorFailure("Windows runner process ownership changed")
+                    raise RuntimeError("Windows runner process ownership changed")
                 self.identities[key] = identity
         if phase in ("running", "exited") and any(
             state.get(key) is None for key in RUNNER_PROCESS_FIELDS
         ):
-            raise _MonitorFailure("Windows runner process identities missing")
+            raise RuntimeError("Windows runner process identities missing")
         if phase == "exited":
             code = state.get("returncode")
             if type(code) is not int:
-                raise _MonitorFailure("Windows runner exit code missing")
+                raise RuntimeError("Windows runner exit code missing")
             self.returncode = code
         self.state = state
         return phase
 
     def inspect(self, *, deadline=None):
-        state = self._monitor_snapshot(deadline=deadline)
+        state = self.request("status", deadline=deadline)
+        phase = self._accept_state(state)
         if self.vm.receipt.get("guestRunnerState") != state:
             self.vm.receipt["guestRunnerState"] = state
             self.vm.save()
-        return state["phase"]
+        return phase
 
     def poll(self, *, deadline=None):
-        if deadline is not None and not self.monitor_ready:
-            deadline = min(deadline, time.monotonic() + MONITOR_STALE_SECONDS)
         phase = self.inspect(deadline=deadline)
         if phase != "exited" and phase != "running":
             raise RuntimeError("Windows runner lost or failed after launch confirmation")
@@ -552,29 +194,18 @@ class WindowsRunner:
 
     def wait(self, timeout=None):
         deadline = time.monotonic() + (30 if timeout is None else timeout)
-        try:
-            while time.monotonic() < deadline:
-                phase = self.inspect(deadline=deadline)
-                if phase == "exited":
-                    return self.returncode
-                if phase != "running":
-                    raise RuntimeError("Windows runner lost or failed while waiting")
-                time.sleep(min(1, max(0, deadline - time.monotonic())))
-            raise subprocess.TimeoutExpired("Windows guest runner", timeout)
-        finally:
-            self.close_monitor()
+        while time.monotonic() < deadline:
+            phase = self.inspect(deadline=deadline)
+            if phase == "exited":
+                return self.returncode
+            if phase != "running":
+                raise RuntimeError("Windows runner lost or failed while waiting")
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        raise subprocess.TimeoutExpired("Windows guest runner", timeout)
 
     def collect_logs(self, timeout=60):
-        if (
-            self.monitor_error
-            or self.state is None
-            or self.state["phase"] != "exited"
-            or self.monitor is not None
-            and not self.monitor_done
-        ):
+        if self.state is None or self.state["phase"] != "exited":
             raise RuntimeError("Runner logs may only be transported after observed exit")
-        # One-off transport after observed exit, before VM stop. Never opens a
-        # polling console while the runner may still be executing native input.
         deadline = time.monotonic() + timeout
         while self.offset < LOG_LIMIT:
             result = self.request("logs", deadline=deadline, offset=self.offset)
@@ -1226,17 +857,18 @@ class Parallels:
         self.receipt["guestRunner"] = record
         self.save()  # Persist the attempt before any launch effect, including unknown outcomes.
         process = self.process = WindowsRunner(self, record, log)
-        process.start_monitor()
         setup = (
             RUNNER_PATH_CHECK + "$d=" + quote(directory) + ";"
             "if(-not(Test-RunnerPath $d $true) -or -not(Test-RunnerPath ($d+'\\run.cmd') $false)){throw 'Runner directory changed'};"
             "[void](Test-RunnerPath " + quote(job / "gitconfig") + " $false);"
             "Set-Location -LiteralPath $d;"
         )
-        # Resubmit only identical transport frames, under the guest's exclusive
-        # claim. An existing claim performs no writes/spawn, even if incomplete.
+        # Prove the Session 0 inspection channel before sending launch input.
+        # An unacknowledged frame only permits a replay if the exact claim is absent.
         launch_deadline = time.monotonic() + 30
         try:
+            if process.inspect(deadline=launch_deadline) != "absent":
+                raise RuntimeError("Windows runner control is already claimed")
             for attempt in range(3):
                 if time.monotonic() >= launch_deadline:
                     break
@@ -1256,6 +888,8 @@ class Parallels:
                     self.receipt["guestRunnerLaunch"] = "unacknowledged"
                     self.receipt["guestRunnerLaunchTransportLosses"] = attempt + 1
                     if attempt == 2 or time.monotonic() >= launch_deadline:
+                        break
+                    if process.inspect(deadline=launch_deadline) != "absent":
                         break
                     time.sleep(min(1, max(0, launch_deadline - time.monotonic())))
                 else:
@@ -1360,14 +994,12 @@ class Parallels:
         ):
             raise RuntimeError("Recovery requires the recorded Windows job and running VM")
         self.verify()
-        # The one-off status request checks the registered guest directory and
-        # supervisor source without starting a monitor or any project code.
+        # The read-only system request rechecks ownership before retaining artifacts.
         runner = WindowsRunner(self, record, self.log)
         runner._accept_state(previous)
         deadline = time.monotonic() + 30
         while True:
-            state = runner.request("status", deadline=deadline)
-            phase = runner._accept_state(state)
+            phase = runner.inspect(deadline=deadline)
             if phase == "exited" and self.is_running():
                 break
             if phase != "running":
@@ -1376,8 +1008,6 @@ class Parallels:
             if remaining <= 0:
                 raise TimeoutError("Windows runner did not exit before recovery deadline")
             time.sleep(min(1, remaining))
-        self.receipt["guestRunnerState"] = state
-        self.save()
         return self.collect_artifacts(
             directory, destination, deadline=time.monotonic() + ARTIFACT_RECOVERY_SECONDS
         )
@@ -1460,13 +1090,6 @@ class Parallels:
             before_publish=check_deadline,
         )
 
-    def cleanup(self):
-        try:
-            self._cleanup_vm()
-        finally:
-            if isinstance(self.process, WindowsRunner):
-                self.process.close_monitor()
-
     def _observe_stopped(self, process):
         if not process.get("identity"):
             raise RuntimeError("No owned Parallels process recorded; refusing baseline restoration")
@@ -1501,7 +1124,7 @@ class Parallels:
                 time.sleep(min(1, remaining))
         raise TimeoutError("Could not observe the owned Windows VM and process stopped")
 
-    def _cleanup_vm(self):
+    def cleanup(self):
         restored = "restoredBaseline" in self.receipt
         if "vmIdentity" not in self.receipt and not restored:
             return

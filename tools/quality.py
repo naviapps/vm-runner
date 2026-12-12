@@ -7,7 +7,6 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tomllib
 from pathlib import Path, PurePosixPath
 
@@ -59,11 +58,6 @@ def source_files():
 def tools(*, writing):
     pins = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]
     expected_python = pins["python"]
-    if tools_root := os.environ.get("VM_RUNNER_TOOLS_ROOT"):
-        prepared_python = Path(tools_root) / "python/bin/python3"
-        if prepared_python.resolve() == Path(sys.executable).resolve():
-            lock = tomllib.loads((ROOT / "provisioning/runtime-inputs.toml").read_text())
-            expected_python = lock["macos-26"]["python"]["version"]
     if platform.python_version() != expected_python:
         raise RuntimeError(f"Run quality checks with the pinned Python {expected_python}")
     options = {"ruff": "--version", "dprint": "--version"}

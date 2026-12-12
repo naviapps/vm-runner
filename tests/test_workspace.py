@@ -212,13 +212,15 @@ class WorkspaceTests(unittest.TestCase):
     def source_archive(self):
         data = self.source_bundle
         item = {
-            "repository": "test/tooling",
+            "repository": "https://forge.example.test/team/tooling.git",
             "revision": self.commit,
-            "url": "https://github.com/test/tooling.git",
+            "url": "https://forge.example.test/team/tooling.git",
             "bundle": "0.bundle",
             "sha256": hashlib.sha256(data).hexdigest(),
         }
-        (self.source / "source-pins.json").write_text(json.dumps({"test/tooling": self.commit}))
+        (self.source / "source-pins.json").write_text(
+            json.dumps({"https://forge.example.test/team/tooling.git": self.commit})
+        )
         archive = self.root / "sources.zip"
         with zipfile.ZipFile(archive, "w") as packed:
             packed.writestr("manifest.json", json.dumps([item]))
@@ -420,7 +422,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.results.exists())
 
     def test_source_file_manifest_matches_capture_on_both_profiles_without_changing_host(self):
-        name = ".navi-ci-source-files.json"
+        name = ".vm-runner-source-files.json"
         (self.source / "ignored").mkdir()
         (self.source / "ignored/tracked.py").write_text("tracked despite ignore\n")
         (self.source / "ignored/untracked.py").write_text("not selected\n")
@@ -507,11 +509,11 @@ class WorkspaceTests(unittest.TestCase):
     def test_source_file_manifest_is_selection_metadata_not_a_later_content_attestation(self):
         _, first = self.verify()
         with tarfile.open(fileobj=io.BytesIO(self.uploads[-1])) as archive:
-            original = archive.extractfile("source/.navi-ci-source-files.json").read()
+            original = archive.extractfile("source/.vm-runner-source-files.json").read()
         (self.source / "tracked.txt").write_bytes(b"later working bytes\n")
         _, second = self.verify()
         with tarfile.open(fileobj=io.BytesIO(self.uploads[-1])) as archive:
-            current = archive.extractfile("source/.navi-ci-source-files.json").read()
+            current = archive.extractfile("source/.vm-runner-source-files.json").read()
         self.assertEqual(original, current)
         self.assertEqual(
             first["workspace"]["source"]["sourceFiles"],
@@ -528,7 +530,7 @@ class WorkspaceTests(unittest.TestCase):
         self,
     ):
         original_ignore = (self.source / ".gitignore").read_text()
-        for name in (".navi-ci-source-files.json", ".NAVI-CI-SOURCE-FILES.JSON"):
+        for name in (".vm-runner-source-files.json", ".VM-RUNNER-SOURCE-FILES.JSON"):
             for directory in (False, True):
                 for ignored in (False, True):
                     with self.subTest(name=name, directory=directory, ignored=ignored):
@@ -568,7 +570,7 @@ class WorkspaceTests(unittest.TestCase):
         addfile = tarfile.TarFile.addfile
 
         def replace_tar(archive, member, fileobj=None):
-            if member.name == "source/.navi-ci-source-files.json":
+            if member.name == "source/.vm-runner-source-files.json":
                 member = copy.copy(member)
                 member.size = len(changed)
                 fileobj = io.BytesIO(changed)
@@ -577,7 +579,7 @@ class WorkspaceTests(unittest.TestCase):
         writestr = zipfile.ZipFile.writestr
 
         def replace_zip(archive, member, data, *args, **kwargs):
-            if getattr(member, "filename", member) == ".navi-ci-source-files.json":
+            if getattr(member, "filename", member) == ".vm-runner-source-files.json":
                 data = changed
             return writestr(archive, member, data, *args, **kwargs)
 
@@ -633,7 +635,7 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertIs(self.provider_factories[-1], workspace.Tart)
                 self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
                 self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
-                self.assertEqual(env["CARGO_NET_GIT_FETCH_WITH_CLI"], "true")
+                self.assertNotIn("CARGO_NET_GIT_FETCH_WITH_CLI", env)
                 self.assertNotIn("host-management-sentinel", repr(self.argv[-1]))
                 self.assertEqual(
                     json.loads((directory / "workspace.json").read_text()), receipt["workspace"]
@@ -684,7 +686,9 @@ class WorkspaceTests(unittest.TestCase):
     def test_offline_bundle_actual_commit_must_match_the_captured_pin(self):
         archive, item, data = self.source_archive()
         revision = "a" * 40
-        (self.source / "source-pins.json").write_text(json.dumps({"test/tooling": revision}))
+        (self.source / "source-pins.json").write_text(
+            json.dumps({"https://forge.example.test/team/tooling.git": revision})
+        )
         with zipfile.ZipFile(archive, "w") as packed:
             packed.writestr("manifest.json", json.dumps([item | {"revision": revision}]))
             packed.writestr("0.bundle", data)
@@ -695,7 +699,12 @@ class WorkspaceTests(unittest.TestCase):
     def test_offline_archive_must_include_every_declared_pin(self):
         archive, _, _ = self.source_archive()
         (self.source / "source-pins.json").write_text(
-            json.dumps({"test/tooling": self.commit, "test/second": self.commit})
+            json.dumps(
+                {
+                    "https://forge.example.test/team/tooling.git": self.commit,
+                    "https://git.example.test/team/tooling.git": self.commit,
+                }
+            )
         )
         with self.assertRaises(ValueError):
             self.verify(sources=archive, source_manifest="source-pins.json")
@@ -707,7 +716,9 @@ class WorkspaceTests(unittest.TestCase):
         validate = workspace.validate_archive
 
         def validate_captured(*args, **kwargs):
-            (self.source / "source-pins.json").write_text('{"test/tooling":"main"}')
+            (self.source / "source-pins.json").write_text(
+                '{"https://forge.example.test/team/tooling.git":"main"}'
+            )
             return validate(*args, **kwargs)
 
         execute = self.execution.side_effect
@@ -927,7 +938,9 @@ class WorkspaceTests(unittest.TestCase):
         )
         self.assertIn("token.rs", fixed["workspace"]["source"]["files"])
         with tarfile.open(fileobj=io.BytesIO(self.uploads[2])) as archive:
-            selection = json.loads(archive.extractfile("source/.navi-ci-source-files.json").read())
+            selection = json.loads(
+                archive.extractfile("source/.vm-runner-source-files.json").read()
+            )
         self.assertIn("token.rs", selection["files"])
         self.assertNotEqual(
             same["workspace"]["source"]["sourceFiles"]["sha256"],
@@ -1029,9 +1042,8 @@ class WorkspaceTests(unittest.TestCase):
         shell_flag = argv.index("-c")
         script = argv[shell_flag + 1]
         self.assertEqual(len(self.tart_commands), 2)
-        self.assertEqual(argv[shell_flag + 5], guest + "/artifacts")
-        self.assertIn('/bin/mkdir -m 700 "$3" || exit;', script)
-        self.assertIn('cd "$workspace" || exit;', script)
+        self.assertEqual(argv[shell_flag + 4], guest + "/artifacts")
+        self.assertIn('/bin/mkdir -m 700 "$2" && cd "$1" || exit;', script)
         self.assertIn('exec "$@"', script)
         self.assertIn("VM_RUNNER_ARTIFACTS_DIR=" + guest + "/artifacts", argv)
         self.assertIn("VM_RUNNER_OWNED_VM=1", argv)
@@ -1039,18 +1051,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("VM_RUNNER_SOURCE_MANIFEST", unset)
         self.assertIn('VALUE=literal $(never) "quoted"', argv)
         self.assertIn("-u", argv)
-        self.assertTrue(
-            any(
-                value.startswith(
-                    "PATH=/explicit/bin:/provisioned/python/bin:/provisioned/rust/bin:/provisioned/node/bin:/provisioned/dotnet:"
-                )
-                for value in argv
-            )
-        )
-        self.assertIn('[ -d "$HOME/.cargo/bin" ]', script)
-        self.assertIn("CARGO_HOME=/provisioned/cargo-home", argv)
-        self.assertIn('export DOTNET_ROOT="$tools/dotnet"', script)
-        self.assertIn('export DOTNET_BIN="$tools/dotnet/dotnet"', script)
+        self.assertIn("PATH=/explicit/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", argv)
+        self.assertFalse(any(value.startswith("CARGO_HOME=") for value in argv))
+        self.assertNotIn(".cargo", script)
+        self.assertNotIn("DOTNET", script)
         self.assertEqual(options["timeout"], 19)
         self.assertNotIn("stdin", options)
         self.assertNotIn("commandInput", receipt["workspace"])
@@ -1269,7 +1273,7 @@ class WorkspaceTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(self.uploads[0])) as archive:
             self.assertFalse(set(expected) & set(archive.namelist()))
             self.assertEqual(archive.read("Artifacts/F.framework/Versions/A/F"), b"fixture F")
-            selection = json.loads(archive.read(".navi-ci-source-files.json"))
+            selection = json.loads(archive.read(".vm-runner-source-files.json"))
         self.assertEqual(
             selection["files"],
             sorted(receipt["workspace"]["source"]["files"].keys() - set(expected)),

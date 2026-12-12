@@ -111,7 +111,7 @@ The new run still takes its own explicit command and offline source ZIP when
 needed.
 
 The guest also receives `VM_RUNNER_SOURCE_FILES`, the absolute path to the reserved
-root file `.navi-ci-source-files.json`, and `VM_RUNNER_SOURCE_FILES_SHA256`, the digest
+root file `.vm-runner-source-files.json`, and `VM_RUNNER_SOURCE_FILES_SHA256`, the digest
 of its exact bytes. This bounded selection metadata contains version 1 and a sorted
 `files` array of captured POSIX names. It is not part of the original source files
 or their content fingerprint. Each invocation creates a fresh file; unchanged
@@ -140,10 +140,10 @@ edits. The archive must contain exactly the declared repositories at their pinne
 commits. Both the workspace payload and dependency ZIP must fit
 `--maximum-bytes` independently.
 
-An owned Tart acceptance recipe that checks source integrity before and after a
+An owned Tart acceptance check that verifies source integrity before and after a
 command can use `workspace_source.verify_selected_source`. Supply the exact
 commit and content and selection SHA-256 values from the frozen host plan.
-The standard-library module can be supplied with the recipe's trusted Python
+The standard-library module can be supplied with the worker's trusted Python
 code; it needs no installed tooling or Git metadata in the guest. It checks the
 selected bytes, executable bits and link targets with the same code as host
 capture. By default it rejects extra entries; after the command, allow only
@@ -154,44 +154,33 @@ Windows transport can omit framework links and has a different filesystem contra
 
 ## Prepare private source inputs
 
-Create a JSON file inside the workspace that maps GitHub repository names to full
-lowercase commit SHAs. The project chooses the path and the revisions. For example,
-`ci/git-pins.json` could contain the following entry. Replace the sample SHA with
-the dependency's actual commit.
+Create a JSON file inside the workspace that maps each Git repository's HTTPS
+clone URL to a full lowercase commit SHA. Use the same URLs as the project's
+dependencies. For example, `ci/git-pins.json` could contain these two entries.
+Replace the sample URLs and SHAs with the addresses and commits you use.
 
 ```json
 {
-  "example/build-tools": "0123456789abcdef0123456789abcdef01234567"
+  "https://git.example.org/platform/build-tools.git": "0123456789abcdef0123456789abcdef01234567",
+  "https://forge.example.net/widgets/core.git": "89abcdef0123456789abcdef0123456789abcdef"
 }
 ```
 
-To prepare the ZIP with the installed VM Runner, use the host's GitHub CLI
-account with read access to each dependency.
-
-```sh
-python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
-  --source-manifest ci/git-pins.json --fetch --output /absolute/path/to/sources.zip
-```
-
-This uses the host's GitHub CLI credential helper and temporary bare Git
-repositories. The archive contains only source and its manifest, so no token
-enters the guest. The guest does not fetch these pinned sources. Keep an archive
-that contains private source in private storage.
-
-For offline preparation, supply a checkout or bare mirror for each declared
-repository. Each local repository must contain the pinned commit, which can be
-unpublished. VM Runner exports its Git objects regardless of the current checkout.
+Supply an existing local checkout or bare mirror for each URL. Each checkout
+must contain its pinned commit, which can be unpublished. VM Runner exports
+the selected Git objects offline, including when the working tree has edits.
 
 ```sh
 python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
   --source-manifest ci/git-pins.json \
-  --repository example/build-tools=/absolute/path/to/build-tools \
+  --repository https://git.example.org/platform/build-tools.git=/absolute/path/to/build-tools \
+  --repository https://forge.example.net/widgets/core.git=/absolute/path/to/core \
   --output /absolute/path/to/sources.zip
 ```
 
-Both preparation modes verify the archive before publishing it to a new path
-outside the workspace and dependency repositories. Run the project with that
-archive and the same workspace-relative pin file.
+The command verifies the archive and writes it to a new path outside the
+workspace and dependency repositories. Keep archives containing private source
+in private storage. Run the project with the archive and the same pin file.
 
 ```sh
 vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
@@ -203,7 +192,7 @@ vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
 Inside the existing execution lease, each provider installs the verified archive
 with its existing `install_sources` protocol before executing the local command.
 The command receives job-private `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM=1`,
-`GIT_TERMINAL_PROMPT=0`, `CARGO_NET_GIT_FETCH_WITH_CLI=true` and `VM_RUNNER_SOURCE_MANIFEST`.
+`GIT_TERMINAL_PROMPT=0` and `VM_RUNNER_SOURCE_MANIFEST`.
 Canonical dependency URLs resolve through the local mirrors on macOS and Windows;
 no sibling checkout, guest management credential or network source lookup is needed.
 The receipt records the archive digest and resolved sources. Temporary inputs are
@@ -223,23 +212,20 @@ The lease receipt records `guestNetwork` after the guest agent is ready, includi
 whether the endpoint closed during cleanup. Windows does not accept this flag.
 Normal Tart jobs and Actions keep their usual networking.
 
-## Prepared neutral environments
+## Prepared guest environments
 
-Use the [Apple restore recipes](../provisioning/README.md#build-or-recover-macos-bases)
-to rebuild the macOS profiles. [Profile adoption](OPERATIONS.md#macos-profile-adoption-and-storage-migration)
-describes how to configure the verified receipt and switch storage. A prepared
-profile checks the stopped base's exact disk identity before cloning and its
+Use [profile adoption](OPERATIONS.md#macos-profile-adoption-and-storage-migration)
+to record the identity and tool manifest of a prepared macOS base. The profile
+checks the stopped base's disk identity before cloning and its
 `tools_root/manifest.json` before project code. A missing or changed base or
 manifest fails the job. The guest is always a separate clone.
 
-For a custom vendor-derived base, install and check the
-[locked inputs](../provisioning/README.md#check-locked-inputs-and-a-vendor-derived-base)
-in the owned guest, remove setup inputs and call `session.vm.publish_clone`
-while it is still running. Publication syncs guest writes and observes a clean
-guest shutdown before cloning. Boot a new clone to verify native tools and
-the manifest before adopting the returned name and identity. Public registry
-archives may be prewarmed only after checking the selected lockfile checksums.
-Project outputs belong in their source/toolchain-bound developer workspace.
+For a custom vendor-derived base, install and verify the project's tools in
+the owned guest, remove setup inputs and call `session.vm.publish_clone` while
+it is still running. Publication syncs guest writes and observes a clean guest
+shutdown before cloning. Boot a new clone to verify native tools and the
+manifest before adopting the returned name and identity. Keep project outputs
+in their developer workspace.
 
 For Windows, follow the [baseline setup and acceptance requirements](OPERATIONS.md#windows-arm64).
 Before sealing, disconnect setup media. Parallels device edits can reset omitted
@@ -251,9 +237,8 @@ powered-off snapshot. It returns the new UUID without adopting it. Retain the
 prior accepted baseline until native acceptance passes. Source-only caches and
 public tool bases have separate provenance and must not be interchanged.
 
-The Windows recipe prepares `tools_root/cargo-home` for a worker-local public
-Cargo cache. Select it with `CARGO_HOME` when a job uses Cargo. Cleanup discards
-all job changes. macOS exposes the prepared Python, Rust, Node and .NET tools.
+On macOS and Windows, set profile `path` and `environment` to select project
+tools and any caches prepared by the operator. Cleanup discards job changes.
 
 ## Local execution API and CLI
 
@@ -587,15 +572,3 @@ DTO, manifest/revision validation, migration assertion or release policy lives i
 Native Windows acceptance runs separately in an owned worker. The deterministic
 tests exercise framing, source extraction,
 argv, ownership, deadlines, interruption and artifact failures without a VM.
-
-### Use x64 .NET in a Windows ARM64 job
-
-Use `--include-dotnet-x64` when staging the
-[Windows provisioning inputs](../provisioning/windows/README.md) for a worker
-that needs both SDKs. Provisioning installs and verifies the x64 executable
-under `tools_root\dotnet-x64\dotnet.exe` and records its SDK version.
-
-Select that executable by absolute path when invoking the build. For a build
-that reads `DOTNET_BIN`, set it to the executable, and use its containing
-directory for `DOTNET_ROOT_X64` and `DOTNET_ROOT` when required. Verify the
-SDK version in the consuming job.

@@ -355,7 +355,7 @@ prlctl = {json.dumps(str(root / "missing-prlctl"))}
             (
                 "cpu = 6",
                 "cpu = 6\npath = [42]",
-                "profiles.macos-26: Guest path must be an explicit list",
+                "profiles.macos-26: Guest path must be a list of absolute directories",
             ),
             (
                 "os_build = 26300",

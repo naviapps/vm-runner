@@ -37,7 +37,6 @@ jobs:
       BEHAVIOR: ${{ inputs.behavior }}
     steps:
       - name: Verify native, isolated guest execution
-        id: native
         if: runner.os == 'macOS'
         env:
           EXPECTED_SHA: ${{ github.sha }}
@@ -50,12 +49,6 @@ jobs:
           test "$RUNNER_ARCH" = ARM64
           test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${ACTIONS_RUNNER_INPUT_JITCONFIG:-}"
           printf 'source=%s\nos=%s\narchitecture=%s\n' "$EXPECTED_SHA" "$(sw_vers -productVersion)" "$(uname -m)"
-          if [[ "$BEHAVIOR" == success && -n "${VM_RUNNER_TOOLS_ROOT:-}" ]]; then
-            prepared_python="$VM_RUNNER_TOOLS_ROOT/python/bin/python3"
-            [[ "$prepared_python" != *$'\n'* && "$prepared_python" != *$'\r'* ]] || exit 1
-            [[ -x "$prepared_python" && "$prepared_python" -ef "$(command -v python3)" ]] || exit 1
-            printf 'python_path=%s\n' "$prepared_python" >> "$GITHUB_OUTPUT"
-          fi
           case "$BEHAVIOR" in
             success) true ;;
             failure) exit 7 ;;
@@ -79,67 +72,15 @@ jobs:
         if: env.BEHAVIOR == 'success'
         with:
           persist-credentials: false
-      - name: Install check tools with a single Python provider
+      - name: Install VM Runner check tools
         if: env.BEHAVIOR == 'success' && runner.os == 'macOS'
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        env:
-          MISE_DISABLE_TOOLS: ${{ steps.native.outputs.python_path != '' && 'python' || '' }}
-          UV_PYTHON: ${{ steps.native.outputs.python_path }}
-          UV_PYTHON_DOWNLOADS: never
         with:
           version: "2026.11.14"
           cache: false
           add_shims_to_path: false
-      - name: Check the exact controller source with one Python
+      - name: Check the VM Runner source
         if: env.BEHAVIOR == 'success' && runner.os == 'macOS'
         env:
           MISE_AUTO_INSTALL: "0"
-          MISE_DISABLE_TOOLS: ${{ steps.native.outputs.python_path != '' && 'python' || '' }}
-          PREPARED_PYTHON: ${{ steps.native.outputs.python_path }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -n "$PREPARED_PYTHON" ]]; then
-            python="$PREPARED_PYTHON"
-          else
-            python="$(mise which python3)"
-          fi
-          mise exec -- "$python" -I -B - "$python" <<'PY'
-          import os, platform, subprocess, sys, tempfile, tomllib
-          from pathlib import Path
-
-          with Path('mise.toml').open('rb') as manifest:
-              expected = tomllib.load(manifest)['tools']['python']
-          if os.environ['PREPARED_PYTHON']:
-              with Path('provisioning/runtime-inputs.toml').open('rb') as manifest:
-                  expected = tomllib.load(manifest)['macos-26']['python']['version']
-          executable = Path(sys.executable).resolve(strict=True)
-          if platform.machine() != 'arm64' or platform.python_version() != expected:
-              raise SystemExit(f'Expected arm64 Python {expected}, got {platform.machine()} {platform.python_version()}')
-          if executable != Path(sys.argv[1]).resolve(strict=True):
-              raise SystemExit('Python executable does not match the selected provider')
-          print(f'Python {expected} arm64: {executable}', flush=True)
-
-          # Ask the running Pyflakes interpreter for its base instead of assuming a venv path.
-          with tempfile.TemporaryDirectory() as directory:
-              probe = Path(directory)
-              result = probe / 'base-executable'
-              (probe / 'sitecustomize.py').write_text(
-                  'import sys\nfrom pathlib import Path\n'
-                  f'Path({str(result)!r}).write_text(sys._base_executable)\n',
-                  encoding='utf-8',
-              )
-              subprocess.run(
-                  ['pyflakes', '--version'], check=True,
-                  env=dict(os.environ, PYTHONPATH=directory, PYTHONDONTWRITEBYTECODE='1'),
-              )
-              if not result.is_file():
-                  raise SystemExit('Pyflakes did not report its Python executable')
-              base = Path(result.read_text(encoding='utf-8')).resolve(strict=True)
-              if base != executable:
-                  raise SystemExit(f'Pyflakes uses {base}, expected {executable}')
-              print(f'Pyflakes uses {base}', flush=True)
-          PY
-          mise exec -- "$python" -B -m tools.quality check
-          mise exec -- "$python" -B -m unittest discover -s tests -v
-          mise exec -- "$python" -B tools/check-package.py
+        run: mise run check

@@ -22,10 +22,12 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from . import local
 from .artifacts import MAXIMUM_BYTES, copy_with_digest
 from .guest_environment import (
-    environment_values,
     guest_environment,
-    reject_reserved_environment,
+    posix_profile_environment,
+    posix_profile_path,
+    validate_guest_path,
     windows_path,
+    windows_profile_environment,
 )
 from .sources import _offline_git, validate_archive
 from .tart import Tart
@@ -559,20 +561,12 @@ def verify_workspace(
     _require_workspace_root(root)
     paths = selected.get("path", [])
     environment = selected.get("environment", {})
-    if (
-        not isinstance(paths, list)
-        or any(not isinstance(path, str) or "\0" in path for path in paths)
-        or not isinstance(environment, dict)
-        or any(
-            not isinstance(key, str)
-            or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key)
-            or value is not None
-            and (not isinstance(value, str) or "\0" in value)
-            for key, value in environment.items()
-        )
-    ):
-        raise ValueError("Invalid explicit guest environment/path")
-    reject_reserved_environment(environment)
+    if windows:
+        paths = validate_guest_path(paths)
+        environment = windows_profile_environment(environment)
+    else:
+        paths = posix_profile_path(paths)
+        environment = posix_profile_environment(environment)
     tools = selected.get("tools_root")
     if tools:
         path_type = PureWindowsPath if windows else PurePosixPath
@@ -585,18 +579,6 @@ def verify_workspace(
             raise ValueError("Guest tools_root must be absolute")
         if windows:
             paths = [str(path_type(tools) / "python"), str(path_type(tools) / "git/cmd"), *paths]
-        else:
-            suffixes = (
-                "python/bin",
-                "rust/bin",
-                "node/bin",
-                "dotnet",
-                "git/bin",
-                "cargo/bin",
-                "bin",
-            )
-            paths = [*paths, *(str(path_type(tools) / suffix) for suffix in suffixes)]
-            environment = {"CARGO_HOME": str(path_type(tools) / "cargo-home")} | environment
     selected["path"] = paths
     if not tools and any(
         "{tools_root}" in value
@@ -605,7 +587,6 @@ def verify_workspace(
     ):
         raise ValueError("Command requires profile tools_root")
     if windows:
-        environment = environment_values(environment)
         selected["environment"] = dict(environment)
         executable = (
             command[0].replace("{tools_root}", tools or "").replace("{workspace}", r"C:\workspace")
@@ -758,7 +739,6 @@ def verify_workspace(
                     GIT_CONFIG_GLOBAL=str(path_type(directory) / "gitconfig"),
                     GIT_CONFIG_NOSYSTEM="1",
                     GIT_TERMINAL_PROMPT="0",
-                    CARGO_NET_GIT_FETCH_WITH_CLI="true",
                 )
             if windows:
                 session.execute(argv, cwd=guest, env=env, timeout=timeout)
@@ -771,25 +751,13 @@ def verify_workspace(
                     *[item for key, value in env.items() if value is None for item in ("-u", key)],
                     *[key + "=" + value for key, value in env.items() if value is not None],
                 ]
-                script = (
-                    '/bin/mkdir -m 700 "$3" || exit; '
-                    'workspace=$1; tools=$2; shift 3; cd "$workspace" || exit; '
-                    'if [ -d "$HOME/.cargo/bin" ]; then export PATH="$PATH:$HOME/.cargo/bin"; fi; '
-                )
-                if tools and "DOTNET_ROOT" not in env:
-                    script += (
-                        'if [ -d "$tools/dotnet" ]; then export DOTNET_ROOT="$tools/dotnet"; fi; '
-                    )
-                if tools and "DOTNET_BIN" not in env:
-                    script += 'if [ -x "$tools/dotnet/dotnet" ]; then export DOTNET_BIN="$tools/dotnet/dotnet"; fi; '
                 guest_command = [
                     *arguments,
                     "/bin/sh",
                     "-c",
-                    script + 'exec "$@"',
+                    '/bin/mkdir -m 700 "$2" && cd "$1" || exit; shift 2; exec "$@"',
                     "direct-workspace",
                     guest,
-                    tools or "",
                     artifacts,
                     *argv,
                 ]

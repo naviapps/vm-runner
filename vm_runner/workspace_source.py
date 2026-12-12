@@ -9,7 +9,7 @@ import tempfile
 from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 
-SOURCE_FILES_NAME = ".navi-ci-source-files.json"
+SOURCE_FILES_NAME = ".vm-runner-source-files.json"
 MAXIMUM_SOURCE_FILES_BYTES = 16 * 1024 * 1024
 TRANSFER_BYTES = 1024 * 1024
 

@@ -91,8 +91,8 @@ def exercise(vm, results):
                         raise subprocess.CalledProcessError(255, ["fixture-dropped-launch"])
                 result = normal(script, **options)
                 if loss == "after-ack" and payload["action"] == "launch" and len(launches) == 1:
-                    # The real RPC already returned: the start is acknowledged.
-                    # Resubmission must return at the existing exclusive claim.
+                    # The real RPC returned. The Session 0 probe must confirm
+                    # the existing claim before the host can proceed.
                     record["fixtureRealLaunchAcknowledged"] = True
                     save()
                     raise subprocess.CalledProcessError(255, ["fixture-lost-ack"])
@@ -125,7 +125,7 @@ def exercise(vm, results):
                 record["fixtureConsole"] = consoles
                 # Console handle/visibility are observations, not WM acceptance
                 # conditions. A pseudoconsole may expose a nonzero handle.
-                expected_requests = 2 if loss else 1
+                expected_requests = 2 if loss == "before-start" else 1
                 if (
                     actual != code
                     or count != 1

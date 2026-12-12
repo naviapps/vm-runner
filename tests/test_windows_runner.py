@@ -40,16 +40,6 @@ class RunnerTransportTests(unittest.TestCase):
         patch("vm_runner.parallels.time.sleep", side_effect=self.advance).start()
         self.vm.powershell = Mock(side_effect=self.transport)
 
-        # These existing tests isolate the one-shot launch/log protocol and its
-        # state guards; the real streaming carrier is covered independently.
-        def snapshot(runner, *, deadline=None):
-            state = runner.request("status", deadline=deadline)
-            runner._accept_state(state)
-            return state
-
-        patch.object(WindowsRunner, "start_monitor").start()
-        patch.object(WindowsRunner, "_monitor_snapshot", snapshot).start()
-
     def advance(self, seconds):
         self.clock += seconds
 
@@ -58,6 +48,7 @@ class RunnerTransportTests(unittest.TestCase):
         action = spec["action"]
         self.calls.append((action, script, options))
         if action == "launch":
+            self.assertIs(options["user"], True)
             self.assertNotIn("jit-secret-fixture", script)
             self.assertNotIn("jit-secret-fixture", options.get("env", {}))
             self.assertEqual(spec["secret"], "jit-secret-fixture")
@@ -80,7 +71,12 @@ class RunnerTransportTests(unittest.TestCase):
                 raise self.failure
             return Mock(stdout=b"")
         if action == "status":
-            state = dict(self.state or spec, phase="absent") if self.absent else self.state
+            self.assertIs(options["user"], False)
+            self.assertNotIn("secret", spec)
+            if self.absent or self.state is None:
+                state = {key: spec[key] for key in guest.RUNNER_OWNER_FIELDS} | {"phase": "absent"}
+            else:
+                state = self.state
             return Mock(stdout=json.dumps(state).encode())
         if action == "logs":
             content = b"owned runner output\r\n"
@@ -107,10 +103,10 @@ class RunnerTransportTests(unittest.TestCase):
         self.assertIsNone(process.poll())
         self.assertEqual(self.receipt["guestRunnerLaunch"], "acknowledged")
         self.assertEqual(self.receipt["guestRunnerState"], self.state)
-        self.assertEqual([call[0] for call in self.calls], ["launch", "status", "status"])
+        self.assertEqual([call[0] for call in self.calls], ["status", "launch", "status", "status"])
         self.assertNotIn("jit-secret-fixture", json.dumps(self.receipt))
 
-    def test_lost_ack_pipe_and_timeout_resubmit_identical_claim_without_second_start(self):
+    def test_lost_ack_pipe_and_timeout_observe_existing_claim_without_replaying(self):
         failures = (
             subprocess.CalledProcessError(255, ["rpc"], output=b"secret response"),
             BrokenPipeError("sensitive input"),
@@ -125,11 +121,8 @@ class RunnerTransportTests(unittest.TestCase):
                 process = self.launch()
                 self.assertIsNone(process.poll())
                 launches = [call for call in self.calls if call[0] == "launch"]
-                self.assertEqual(len(launches), 3)
+                self.assertEqual(len(launches), 1)
                 self.assertEqual(self.startups, 1)
-                self.assertTrue(
-                    all(call[2]["input"] == launches[0][2]["input"] for call in launches)
-                )
                 self.assertEqual(self.receipt["guestRunnerLaunch"], "unacknowledged")
                 self.assertNotIn("sensitive", json.dumps(self.receipt))
 
@@ -157,12 +150,12 @@ class RunnerTransportTests(unittest.TestCase):
         self.assertEqual(launches[0][2]["input"], launches[1][2]["input"])
         self.assertEqual(self.receipt["guestRunnerLaunchRequests"], 2)
 
-    def test_lost_acknowledged_reply_is_resubmitted_then_confirms_same_process(self):
+    def test_lost_acknowledged_reply_confirms_same_process_without_replay(self):
         normal = self.vm.powershell.side_effect
 
         def lose_first_ack(script, **options):
             result = normal(script, **options)
-            if len(self.calls) == 1:
+            if json.loads(options["input"])["action"] == "launch":
                 raise subprocess.CalledProcessError(255, ["lost-ack"])
             return result
 
@@ -170,13 +163,65 @@ class RunnerTransportTests(unittest.TestCase):
         process = self.launch()
         self.assertIsNone(process.poll())
         self.assertEqual(self.startups, 1)
-        self.assertEqual(self.receipt["guestRunnerLaunchRequests"], 2)
+        self.assertEqual(self.receipt["guestRunnerLaunchRequests"], 1)
 
     def test_policy_launch_failure_does_not_resubmit(self):
-        self.vm.powershell.side_effect = subprocess.CalledProcessError(1, ["denied"])
+        normal = self.vm.powershell.side_effect
+
+        def deny_launch(script, **options):
+            if json.loads(options["input"])["action"] == "launch":
+                raise subprocess.CalledProcessError(1, ["denied"])
+            return normal(script, **options)
+
+        self.vm.powershell.side_effect = deny_launch
         with self.assertRaisesRegex(RuntimeError, "ownership inspection failed"):
             self.launch()
+        self.assertEqual(self.vm.powershell.call_count, 2)
+        self.assertEqual(self.receipt["guestRunnerLaunchRequests"], 1)
+
+    def test_failed_system_preflight_never_submits_an_interactive_launch(self):
+        self.vm.powershell.side_effect = subprocess.CalledProcessError(1, ["session-denied"])
+        with self.assertRaisesRegex(RuntimeError, "status transport or ownership"):
+            self.launch()
         self.vm.powershell.assert_called_once()
+        self.assertIs(self.vm.powershell.call_args.kwargs["user"], False)
+        self.assertNotIn("guestRunnerLaunchRequests", self.receipt)
+
+    def test_already_claimed_runner_blocks_the_launch_before_mutating(self):
+        self.state = None
+        normal = self.vm.powershell.side_effect
+
+        def claimed(script, **options):
+            spec = json.loads(options["input"])
+            if spec["action"] == "status":
+                owner = {key: spec[key] for key in guest.RUNNER_OWNER_FIELDS}
+                return Mock(stdout=json.dumps(owner | {"phase": "starting"}).encode())
+            return normal(script, **options)
+
+        self.vm.powershell.side_effect = claimed
+        with self.assertRaisesRegex(RuntimeError, "already claimed"):
+            self.launch()
+        self.vm.powershell.assert_called_once()
+
+    def test_status_poll_rejects_large_malformed_or_unexpected_payloads(self):
+        process = self.launch()
+        bad_payloads = (
+            (b"x" * (guest.STATUS_BYTES_LIMIT + 1), "status exceeds its byte limit"),
+            (bytes([255]), "Malformed Windows runner response"),
+            (
+                json.dumps(self.state | {"unrecognized": "do not report"}).encode(),
+                "Invalid Windows runner state",
+            ),
+        )
+        for payload, message in bad_payloads:
+            with self.subTest(message=message):
+                self.vm.powershell.reset_mock()
+                self.vm.powershell.side_effect = None
+                self.vm.powershell.return_value = Mock(stdout=payload)
+                with self.assertRaisesRegex(RuntimeError, message):
+                    process.poll()
+                self.vm.powershell.assert_called_once()
+                self.assertNotIn("unrecognized", self.receipt["guestRunnerState"])
 
     def test_launch_and_confirmation_share_bounded_budgets(self):
         self.drop_before_start = 3
@@ -270,6 +315,37 @@ class RunnerTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "during launch"):
             self.launch()
         self.assertEqual(sum(call[0] == "launch" for call in self.calls), 1)
+
+
+class SystemStatusTests(unittest.TestCase):
+    def test_status_only_reads_the_runner_from_session_zero(self):
+        for success, session in ((True, 0), (True, 3), (False, 0)):
+            with self.subTest(success=success, session=session):
+
+                def identify(pid, pointer):
+                    self.assertEqual(pid, os.getpid())
+                    pointer._obj.value = session
+                    return success
+
+                kernel = SimpleNamespace(ProcessIdToSessionId=Mock(side_effect=identify))
+                spec = {"action": "status", "nonce": "owned"}
+                state = {"phase": "absent"}
+                with (
+                    patch.object(guest.ctypes, "WinDLL", return_value=kernel, create=True),
+                    patch.object(guest, "status", return_value=state) as observe,
+                    patch.object(guest.sys, "argv", ["probe"]),
+                    patch.object(guest.sys, "stdin", io.StringIO(json.dumps(spec))),
+                    patch.object(guest.sys, "stdout", io.StringIO()) as output,
+                    patch.object(guest.sys, "stderr", io.StringIO()),
+                ):
+                    if success and session == 0:
+                        self.assertEqual(guest.main(), 0)
+                        self.assertEqual(json.loads(output.getvalue()), state)
+                        observe.assert_called_once_with(spec)
+                    else:
+                        self.assertEqual(guest.main(), 1)
+                        self.assertFalse(output.getvalue())
+                        observe.assert_not_called()
 
 
 class SourceOwnershipTests(unittest.TestCase):
@@ -516,6 +592,64 @@ class SourceSetupTests(unittest.TestCase):
                 run("rev-parse", "HEAD", repository=mirror), run("rev-parse", "HEAD~1")
             )
             self.assertEqual({path: path.read_bytes() for path in recorded}, recorded)
+
+    def test_git_rewrites_same_path_on_two_hosts_to_their_own_pinned_bundles(self):
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("The source mirror fixture requires Git")
+        self.spec["git"] = git
+        urls = ("https://git.example.org/team/a.b", "https://localhost:8443/team/a.b")
+        entries = []
+        with patch.object(guest.subprocess, "run", self.real_run):
+            for index, url in enumerate(urls):
+                origin = self.root / f"origin-{index}"
+                origin.mkdir()
+                git_line(origin, "init", "--initial-branch=main", executable=git)
+                git_line(
+                    origin, "commit", "--allow-empty", "--no-gpg-sign", "-m", url, executable=git
+                )
+                bundle = self.bundle.with_name(f"{index}.bundle")
+                git_line(origin, "bundle", "create", str(bundle), "HEAD", executable=git)
+                entries.append(
+                    {
+                        "url": url,
+                        "bundle": bundle.name,
+                        "revision": git_line(origin, "rev-parse", "HEAD", executable=git),
+                        "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
+                    }
+                )
+            (self.root / "workspace/manifest.json").write_text(json.dumps(entries))
+            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+            for entry in entries:
+                # The test helper allows only file transport. Git must use the generated rewrite.
+                head = git_line(
+                    self.root,
+                    "-c",
+                    f"include.path={self.root / 'runner/gitconfig'}",
+                    "ls-remote",
+                    entry["url"],
+                    "HEAD",
+                    executable=git,
+                )
+                self.assertEqual(head, entry["revision"] + "\tHEAD")
+
+    def test_source_url_rejects_alias_ports_unsafe_segments_and_git_configuration_syntax(self):
+        for suffix in (
+            ":0/r",
+            ":0443/r",
+            ":443/r",
+            ":65536/r",
+            "/r/",
+            "//r",
+            "/.GiT/r",
+            "/r;comment",
+            "/r%2fs",
+            '/r"x',
+            "/r\\x",
+            "/r\nkey=value",
+        ):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(guest.valid_source_url("https://example.org" + suffix))
 
     def test_partial_setup_claim_never_executes_git_or_moves_sources(self):
         control = self.root / "runner/.source-setup"

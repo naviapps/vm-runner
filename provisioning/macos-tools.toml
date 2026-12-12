@@ -1,8 +1,0 @@
-[xcode]
-version = "27.2"
-build = "27B52"
-
-[guest_agent]
-version = "0.15.0"
-url = "https://github.com/openai/tart-guest-agent/releases/download/v0.15.0/tart-guest-agent-darwin-all.tar.gz"
-sha256 = "eb47f402f18e742a8ea96344115ca776179f9c4c67494bc0c46a10a68db280b7"
