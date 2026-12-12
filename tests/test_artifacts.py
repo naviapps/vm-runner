@@ -84,7 +84,7 @@ class GuestArchiveTests(unittest.TestCase):
         self.assertIsNone(json.loads(result.stdout))
         self.assertFalse(self.output.exists())
 
-    def test_new_archive_rejects_source_changes_after_fingerprinting(self):
+    def test_new_archive_rejects_source_changes_after_inventory(self):
         source = self.root / "result.bin"
         source.write_bytes(b"original")
         open_path = Path.open
@@ -120,6 +120,23 @@ class GuestArchiveTests(unittest.TestCase):
         self.assertIn("cache source or ownership changed", changed.stderr)
         self.assertEqual(self.output.read_bytes(), data)
         self.assertEqual(self.output.stat().st_mtime_ns, modified)
+
+    def test_completed_archive_with_legacy_owner_proof_is_reusable(self):
+        (self.root / "result.bin").write_bytes(b"native result")
+        first = self.archive()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        data = self.output.read_bytes()
+        owner = self.output.with_suffix(".zip.owner")
+        with zipfile.ZipFile(self.output) as archive:
+            marker = archive.comment
+        owner.write_bytes(marker)
+
+        replay = self.archive()
+
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(replay.stdout, first.stdout)
+        self.assertEqual(self.output.read_bytes(), data)
+        self.assertEqual(owner.read_bytes(), marker)
 
     def test_replay_verifies_content_of_owned_archive_with_matching_manifest(self):
         (self.root / "result.bin").write_bytes(b"original")

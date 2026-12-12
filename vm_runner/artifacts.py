@@ -32,7 +32,7 @@ def checked(path):
         raise RuntimeError("Artifact links are not supported")
     return info
 checked(root)
-sizes = {}
+files = {}
 total = 0
 def fail(error):
     raise error
@@ -51,20 +51,26 @@ for directory, folders, names in os.walk(root, onerror=fail, followlinks=False):
                 f"while counting {path.relative_to(root).as_posix()!r}; "
                 "retain deliverables and diagnostics only"
             )
-        sizes[path.relative_to(root).as_posix()] = info.st_size
-if not sizes:
+        files[path.relative_to(root).as_posix()] = info
+if not files:
     print("null")
     sys.exit()
-def content_digest(name, expected_size, destination=None):
+files = dict(sorted(files.items()))
+
+def identity(info):
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+def verify_source(name, observed):
+    if identity(observed) != identity(files[name]):
+        raise RuntimeError(f"Guest artifact content changed during collection: {name!r}")
+
+def content_digest(name, destination=None):
     path = root / name
-    info = checked(path)
-    if not stat.S_ISREG(info.st_mode):
-        raise RuntimeError("Artifact is not a regular file")
+    verify_source(name, checked(path))
     digest = hashlib.sha256()
-    remaining = expected_size
+    remaining = files[name].st_size
     with path.open("rb") as stream:
-        if not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise RuntimeError(f"Guest artifact was replaced during collection: {name!r}")
+        verify_source(name, os.fstat(stream.fileno()))
         while remaining and (chunk := stream.read(min(chunk_size, remaining))):
             remaining -= len(chunk)
             digest.update(chunk)
@@ -72,27 +78,47 @@ def content_digest(name, expected_size, destination=None):
                 destination.write(chunk)
         if remaining or stream.read(1):
             raise RuntimeError(f"Guest artifact size changed during collection: {name!r}")
+        verify_source(name, os.fstat(stream.fileno()))
+    verify_source(name, checked(path))
     return digest.digest()
-files = {name: content_digest(name, size) for name, size in sorted(sizes.items())}
-fingerprint = hashlib.sha256(str(root).encode())
-for name, digest in files.items():
-    fingerprint.update(name.encode() + b"\0" + digest)
-marker = b"navi-ci-artifacts-v1:" + fingerprint.hexdigest().encode()
+
+content_prefix = b"navi-ci-artifacts-v1:"
+root_digest = hashlib.sha256(str(root).encode())
+reservation = b"navi-ci-artifacts-owner-v2:" + root_digest.hexdigest().encode()
+
+def content_marker(digests):
+    fingerprint = root_digest.copy()
+    for name, digest in digests.items():
+        fingerprint.update(name.encode() + b"\0" + digest)
+    return content_prefix + fingerprint.hexdigest().encode()
+
 owner = output.with_suffix(output.suffix + ".owner")
 if output.exists() and not owner.exists():
     raise RuntimeError("Refusing an unowned artifact destination")
+legacy_marker = None
+digests = None
 try:
     with owner.open("xb") as stream:
-        stream.write(marker)
+        stream.write(reservation)
 except FileExistsError:
     checked(owner)
     with owner.open("rb") as stream:
-        previous = stream.read(len(marker) + 1)
-    if previous != marker:
-        if marker.startswith(previous):
+        previous = stream.read(len(reservation) + 1)
+    if previous != reservation:
+        if reservation.startswith(previous) or content_prefix.startswith(previous):
             print(json.dumps({"pending": True}))
             sys.exit()
-        raise RuntimeError("Artifact cache source or ownership changed")
+        if not previous.startswith(content_prefix):
+            raise RuntimeError("Artifact cache source or ownership changed")
+        # Older workers stored the final content marker in the owner file.
+        digests = {name: content_digest(name) for name in files}
+        legacy_marker = content_marker(digests)
+        if previous != legacy_marker:
+            if legacy_marker.startswith(previous):
+                print(json.dumps({"pending": True}))
+                sys.exit()
+            raise RuntimeError("Artifact cache source or ownership changed")
+
 try:
     archive_stream = output.open("x+b")
     fresh = True
@@ -102,37 +128,47 @@ except FileExistsError:
     fresh = False
 with archive_stream as stream:
     if fresh:
+        written = {}
         with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.comment = marker
-            for name, digest in files.items():
+            for name in files:
                 info = zipfile.ZipInfo.from_file(root / name, name, strict_timestamps=False)
                 info.compress_type = archive.compression
                 with archive.open(info, "w") as destination:
-                    if content_digest(name, sizes[name], destination) != digest:
-                        raise RuntimeError(f"Guest artifact content changed during collection: {name!r}")
+                    written[name] = content_digest(name, destination)
                 if stream.tell() > limit:
                     raise RuntimeError("Guest artifact exceeds size limit")
+            for name in files:
+                verify_source(name, checked(root / name))
+            marker = content_marker(written)
+            if legacy_marker is not None and marker != legacy_marker:
+                raise RuntimeError("Artifact cache source or ownership changed")
+            archive.comment = marker
     info = os.fstat(stream.fileno())
     if not os.path.samestat(info, checked(output)):
         raise RuntimeError("Guest artifact archive was replaced during collection")
     size = info.st_size
     if size > limit:
         raise RuntimeError("Guest artifact exceeds size limit")
-    stream.seek(0)
-    prefix = stream.read(4)
-    if prefix and not b"PK\x03\x04".startswith(prefix):
-        raise RuntimeError("Artifact destination is not an owned ZIP")
-    try:
-        cached = zipfile.ZipFile(stream)
-    except zipfile.BadZipFile:
-        print(json.dumps({"pending": True}))
-        sys.exit()
-    with cached:
-        if cached.comment != marker or sorted(cached.namelist()) != list(files):
-            raise RuntimeError("Artifact cache manifest changed")
-        # Fresh entries were verified while writing. Recovered entries still need a full read.
-        if not fresh:
-            for name, digest in files.items():
+    if not fresh:
+        stream.seek(0)
+        prefix = stream.read(4)
+        if prefix and not b"PK\x03\x04".startswith(prefix):
+            raise RuntimeError("Artifact destination is not an owned ZIP")
+        try:
+            cached = zipfile.ZipFile(stream)
+        except zipfile.BadZipFile:
+            print(json.dumps({"pending": True}))
+            sys.exit()
+        with cached:
+            if sorted(cached.namelist()) != list(files):
+                raise RuntimeError("Artifact cache manifest changed")
+            if digests is None:
+                digests = {name: content_digest(name) for name in files}
+                if cached.comment != content_marker(digests):
+                    raise RuntimeError("Artifact cache source or ownership changed")
+            elif cached.comment != legacy_marker:
+                raise RuntimeError("Artifact cache manifest changed")
+            for name, digest in digests.items():
                 with cached.open(name) as member:
                     if hashlib.file_digest(member, "sha256").digest() != digest:
                         raise RuntimeError("Artifact cache content changed")

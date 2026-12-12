@@ -316,8 +316,10 @@ The ZIP clamps modification times to its supported date range while leaving the
 original files untouched.
 Windows collection also applies the 64 MiB limit to the total uncompressed inputs
 before hashing or creating the ZIP. Keep build caches outside the artifact directory.
-Windows retention verifies ownership and source identity before reusing a completed
-archive after a lost transport response. Bounded transport retries never repeat
+The owner file reserves the source root. A new ZIP binds source bytes in its
+comment while writing each entry. Windows retention verifies ownership, current
+source bytes and ZIP entries before reusing a completed archive after a lost
+transport response. Bounded transport retries never repeat
 runner startup or native OS effects. The [local Windows API reference](LOCAL-VERIFICATION.md#local-windows-arm64-acceptance)
 describes its workspace, upload and collection recovery rules.
 The receipt preserves GitHub's terminal conclusion even if artifact retention fails;
