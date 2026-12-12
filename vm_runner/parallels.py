@@ -646,7 +646,10 @@ def guest_probe_marker(stage):
 def record_guest_probe_failure(diagnostics, error):
     # Ignore arbitrary output and the last unterminated line, including when
     # slicing or a timed-out transport truncated a marker.
-    stderr = (getattr(error, "stderr", None) or b"")[:GUEST_PROBE_DIAGNOSTIC_LIMIT]
+    stderr = getattr(error, "stderr", None) or b""
+    if isinstance(stderr, str):
+        stderr = stderr.encode("utf-8", errors="replace")
+    stderr = stderr[:GUEST_PROBE_DIAGNOSTIC_LIMIT]
     stage = "unobserved"
     for line in reversed(stderr.split(b"\n")[:-1]):
         if observed := GUEST_PROBE_STAGES.get(line.removesuffix(b"\r")):

@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from vm_runner.utm import UTMWindowsLifecycle, _identity, _validate_policy, bundle_sha256
 
@@ -57,7 +58,8 @@ class FakeUTM(UTMWindowsLifecycle):
         self.log = io.BytesIO()
         self.state = {BASE: "stopped"}
         self.events = []
-        self.interrupt_clone = False
+        self.clone_error = None
+        self.clone_name = JOB
 
     def save(self):
         self.saved.append(set(self.receipt))
@@ -66,7 +68,9 @@ class FakeUTM(UTMWindowsLifecycle):
         return set(self.state)
 
     def _details(self, vm_id, **_):
-        home, name = (self.base, self.profile["vm_name"]) if vm_id == BASE else (self.clone, JOB)
+        home, name = (
+            (self.base, self.profile["vm_name"]) if vm_id == BASE else (self.clone, self.clone_name)
+        )
         return {
             "identity": _identity(vm_id, name, home),
             "backend": "qemu",
@@ -77,10 +81,10 @@ class FakeUTM(UTMWindowsLifecycle):
         self.events.append((operation, arguments))
         if operation == "clone":
             assert "windowsCloneAttempt" in self.saved[-1]
-            write_bundle(self.clone, CLONE, JOB)
+            write_bundle(self.clone, CLONE, self.clone_name)
             self.state[CLONE] = "stopped"
-            if self.interrupt_clone:
-                raise subprocess.TimeoutExpired("utmctl clone", 1)
+            if self.clone_error:
+                raise self.clone_error
         elif operation == "start":
             assert "windowsStartAttempted" in self.saved[-1]
             self.state[arguments[-1].lower()] = "started"
@@ -125,16 +129,57 @@ class UTMLifecycleTests(unittest.TestCase):
             ],
         )
 
-    def test_interrupted_clone_is_never_guessed_or_recreated(self):
-        self.vm.interrupt_clone = True
-        with self.assertRaises(subprocess.TimeoutExpired):
+    def test_clone_exit_failure_is_reconciled_without_resubmitting(self):
+        self.vm.clone_error = subprocess.CalledProcessError(1, "utmctl clone")
+        self.vm.create()
+        self.assertEqual(self.vm.receipt["vmIdentity"]["id"], CLONE)
+        self.vm._cleanup_vm()
+        self.assertEqual(
+            self.vm.events,
+            [("clone", (BASE.upper(), "--name", JOB)), ("delete", (CLONE.upper(),))],
+        )
+
+    def test_clone_interruption_is_preserved_before_reconciling_for_cleanup(self):
+        self.vm.clone_error = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
             self.vm.create()
-        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
-            self.vm._cleanup_vm()
+        self.assertNotIn("vmIdentity", self.vm.receipt)
         with self.assertRaisesRegex(RuntimeError, "already attempted"):
             self.vm.create()
+        self.vm._cleanup_vm()
+        self.assertEqual(
+            self.vm.events,
+            [("clone", (BASE.upper(), "--name", JOB)), ("delete", (CLONE.upper(),))],
+        )
+        self.assertEqual(self.vm.receipt["discardedWindowsClone"], CLONE)
+
+    def test_unconfirmed_clone_name_is_never_claimed_or_deleted(self):
+        self.vm.clone_error = subprocess.TimeoutExpired("utmctl clone", 1)
+        self.vm.clone_name = "Default UTM clone"
+        with self.assertRaisesRegex(RuntimeError, "expected stopped job clone"):
+            self.vm.create()
+        with self.assertRaisesRegex(RuntimeError, "expected stopped job clone"):
+            self.vm._cleanup_vm()
         self.assertEqual(self.vm.events, [("clone", (BASE.upper(), "--name", JOB))])
-        self.assertNotIn("cleanBaseline", self.vm.receipt)
+        self.assertNotIn("vmIdentity", self.vm.receipt)
+
+    def test_changed_firmware_prevents_recovering_an_unclaimed_clone(self):
+        self.vm.clone_error = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.vm.create()
+        (self.vm.clone / "Data" / "tpmdata").write_bytes(b"changed during copy")
+        with self.assertRaisesRegex(RuntimeError, "sealed EFI and TPM state"):
+            self.vm._cleanup_vm()
+        self.assertNotIn("vmIdentity", self.vm.receipt)
+
+    def test_multiple_new_registrations_prevent_recovering_an_unclaimed_clone(self):
+        self.vm.clone_error = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.vm.create()
+        self.vm.state["4b55fa3c-34c9-472c-9a53-c8dba0ffd42d"] = "stopped"
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            self.vm._cleanup_vm()
+        self.assertNotIn("vmIdentity", self.vm.receipt)
 
     def test_externally_started_clone_is_preserved(self):
         self.vm.create()
@@ -162,3 +207,26 @@ class UTMLifecycleTests(unittest.TestCase):
         (self.vm.base / "alias").symlink_to("config.plist")
         with self.assertRaisesRegex(ValueError, "ordinary files"):
             bundle_sha256(self.vm.base)
+
+
+class UTMScriptingReadTests(unittest.TestCase):
+    def test_registration_read_retries_a_transient_mac_event_error(self):
+        lifecycle = UTMWindowsLifecycle()
+        lifecycle.env = {}
+        busy = subprocess.CalledProcessError(1, "osascript", stderr="UTM is unavailable. (-600)\n")
+        success = subprocess.CompletedProcess("osascript", 0, "registered\n", "")
+        with (
+            patch("vm_runner.utm.subprocess.run", side_effect=[busy, success]) as run,
+            patch("vm_runner.utm.time.sleep"),
+        ):
+            self.assertEqual(lifecycle._apple_script("registered", timeout=5), "registered\n")
+        self.assertEqual(run.call_count, 2)
+
+    def test_registration_read_preserves_unexpected_errors(self):
+        lifecycle = UTMWindowsLifecycle()
+        lifecycle.env = {}
+        failure = subprocess.CalledProcessError(1, "osascript", stderr="Invalid object (-1728)\n")
+        with patch("vm_runner.utm.subprocess.run", side_effect=failure) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                lifecycle._apple_script("registration", timeout=5)
+        run.assert_called_once()

@@ -246,14 +246,27 @@ class UTMWindowsLifecycle:
         )
 
     def _apple_script(self, source, *arguments, timeout=DEFAULT_COMMAND_TIMEOUT):
-        return subprocess.run(
-            ["/usr/bin/osascript", "-e", source, *arguments],
-            env=self.env,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        ).stdout
+        command = ["/usr/bin/osascript", "-e", source, *arguments]
+        deadline = time.monotonic() + timeout
+        for attempt in range(3):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command[0], timeout)
+            try:
+                return subprocess.run(
+                    command,
+                    env=self.env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                ).stdout
+            except subprocess.CalledProcessError as error:
+                # Read-only App Events can race the GUI dispatching another VM.
+                transient = (error.stderr or "").strip().endswith(("(-600)", "(-10004)"))
+                if attempt == 2 or not transient:
+                    raise
+                time.sleep(min(0.25, max(0, deadline - time.monotonic())))
 
     def _inventory(self, *, timeout=DEFAULT_COMMAND_TIMEOUT):
         values = [
@@ -316,34 +329,58 @@ class UTMWindowsLifecycle:
             windowsCloneAttempt={"registeredBefore": before, "name": self.name},
         )
         self.save()
-        self._utm(
-            "clone",
-            base["id"].upper(),
-            "--name",
-            self.name,
-            timeout=self.profile.get("clone_timeout", 1800),
-            stdout=self.log,
-            stderr=self.log,
-        )
-        new = self._inventory().difference(before)
-        if len(new) != 1:
+        try:
+            self._utm(
+                "clone",
+                base["id"].upper(),
+                "--name",
+                self.name,
+                timeout=self.profile.get("clone_timeout", 1800),
+                stdout=self.log,
+                stderr=self.log,
+            )
+        except subprocess.CalledProcessError as error:
+            if error.returncode < 0:
+                raise
+        except subprocess.TimeoutExpired:
+            pass
+        self._claim_registered_clone()
+
+    def _claim_registered_clone(self):
+        attempt = self.receipt["windowsCloneAttempt"]
+        before = set(attempt["registeredBefore"])
+        if (
+            attempt["name"] != self.name
+            or not valid_vm_name(self.name)
+            or self.profile["vm_id"] not in before
+            or "baseIdentity" not in self.receipt
+        ):
+            raise RuntimeError("UTM clone intent does not belong to this job and base")
+        registered = self._inventory()
+        new = registered.difference(before)
+        if len(new) != 1 or not before.issubset(registered):
             raise RuntimeError(
                 "UTM clone creation outcome is ambiguous; inspect the recorded receipt"
             )
-        details = self._details(new.pop())
+        (clone_id,) = new
+        base = self._base()
+        details = self._details(clone_id)
         clone = details["identity"]
         if (
-            clone["name"] != self.name
+            clone["id"] != clone_id
+            or clone["name"] != self.name
             or clone["path"] == base["path"]
             or (clone["device"], clone["inode"]) == (base["device"], base["inode"])
             or details["status"] != "stopped"
         ):
             raise RuntimeError("UTM did not register the expected stopped job clone")
-        self.receipt["vmIdentity"] = clone
-        self.save()
         _validate_policy(details)
         if _firmware_digests(clone["path"]) != _firmware_digests(base["path"]):
             raise RuntimeError("UTM failed to copy the sealed EFI and TPM state")
+        if self._inventory() != registered or self._details(clone_id) != details:
+            raise RuntimeError("UTM clone registration changed while proving ownership")
+        self.receipt["vmIdentity"] = clone
+        self.save()
 
     def start(self):
         details = self.verify()
@@ -375,11 +412,9 @@ class UTMWindowsLifecycle:
 
     def _cleanup_vm(self):
         if "vmIdentity" not in self.receipt:
-            if "windowsCloneAttempt" in self.receipt:
-                raise RuntimeError(
-                    "UTM clone outcome is unconfirmed; inspect the recorded inventory"
-                )
-            return
+            if "windowsCloneAttempt" not in self.receipt:
+                return
+            self._claim_registered_clone()
         identity = self.receipt["vmIdentity"]
         if self.vm_id == self.profile["vm_id"] or identity == self.receipt["baseIdentity"]:
             raise RuntimeError("Refusing to discard the UTM Windows base")
