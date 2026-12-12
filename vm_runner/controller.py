@@ -15,7 +15,6 @@ from pathlib import Path
 from .artifacts import copy_with_digest
 from .config import DEFAULT_POLL_SECONDS, match_profile
 from .github import GitHub, GitHubError, GitHubPaginationChanged, queued_job_reason
-from .local_receipt import WindowsBuildEvidenceError, require_windows_build_evidence
 from .parallels import Parallels, WindowsRunner
 from .sources import prepared as prepare_sources
 from .state import (
@@ -383,7 +382,6 @@ def require_worker_resources(config, profile):
             else None
         )
         require_external_storage(worker["home"], uuid)
-    require_windows_build_evidence(worker)
 
 
 def run_job(config, repository, run, job, profile, github):
@@ -512,11 +510,6 @@ def run_job(config, repository, run, job, profile, github):
             else:
                 raise TimeoutError("Job exceeded the controller deadline")
         except BaseException as error:
-            if not receipt.get("registrationAttempted") and isinstance(
-                error, WindowsBuildEvidenceError
-            ):
-                receipt.update(outcome="windows-build-evidence-unavailable", error=str(error))
-                return directory
             if not receipt.get("registrationAttempted") and (
                 isinstance(error, TartExecutableError)
                 or isinstance(error, StorageUnavailable)
@@ -582,7 +575,7 @@ def ready_jobs(config, github, *, once):
             continue
         try:
             require_worker_resources(config, profile)
-        except (StorageUnavailable, TartExecutableError, WindowsBuildEvidenceError) as error:
+        except (StorageUnavailable, TartExecutableError) as error:
             if once:
                 raise
             print(f"{profile}: {error}; leaving jobs queued", file=sys.stderr, flush=True)
@@ -626,11 +619,7 @@ def serve(config, once=False):
                         raise
                     time.sleep(1)
                     continue
-                except (
-                    StorageUnavailable,
-                    TartExecutableError,
-                    WindowsBuildEvidenceError,
-                ) as error:
+                except (StorageUnavailable, TartExecutableError) as error:
                     if once:
                         raise
                     print(

@@ -22,8 +22,6 @@ from vm_runner.parallels import (
     script_frame,
     validate_machine,
 )
-from vm_runner.state import write_json
-from vm_runner.windows_provisioning import BUILD_TARGETS
 
 
 class ParallelsTests(unittest.TestCase):
@@ -94,160 +92,63 @@ class ParallelsTests(unittest.TestCase):
             ("snapshot-switch", "designated", "-i", "baseline", "--skip-resume"),
         )
 
-    def build_evidence_fixture(self):
-        vm_id = "00000000-0000-4000-8000-000000000002"
-        snapshot = "{00000000-0000-4000-8000-000000000003}"
+    def test_hosted_runner_passes_explicit_paths_and_environment_as_data(self):
+        tools = PureWindowsPath(r"C:\CI worker's tools")
+        payload = "$(not a command)\n'still literal'"
         self.profile.update(
-            vm_id=vm_id,
-            baseline=snapshot,
-            os_build=26300,
-            tools_root=r"C:\tools",
-            work_root=r"C:\work",
-            workspace_root=r"C:\w",
+            tools_root=str(tools),
+            work_root=r"C:\worker's jobs",
+            path=[r"C:\extra/path"],
+            environment={"custom Value": payload, "another": None},
         )
-        self.vm.vm_id = vm_id
-        self.details["ID"] = vm_id
-        self.vm.validate_policy = Mock()
-        evidence_path = Path(self.temporary.name) / "lease.json"
-        previous = "{00000000-0000-4000-8000-000000000004}"
-        evidence = {
-            "schema": 1,
-            "backend": "parallels",
-            "lease": "00000000-0000-4000-8000-000000000001",
-            "state": "finished",
-            "exitCode": 0,
-            "vmProfile": dict(self.profile, baseline=previous),
-            "vmIdentity": dict(self.vm.identity(), baseline=previous),
-            "publishedBaseline": snapshot,
-            "windowsProvisioning": {
-                "receiptSHA256": "a" * 64,
-                "bundleSHA256": "b" * 64,
-                "buildTargets": list(BUILD_TARGETS),
-            },
-        }
-        self.profile["build_evidence"] = {"receipt": str(evidence_path), "target": BUILD_TARGETS[1]}
-        self.write_build_evidence(evidence_path, evidence)
-        snapshots = {snapshot: {"state": "poweroff"}}
-        self.vm.run = Mock(return_value=Mock(stdout=json.dumps(snapshots).encode()))
-        self.vm.details.reset_mock()
-        return evidence_path, evidence
-
-    def write_build_evidence(self, path, evidence):
-        write_json(path, evidence)
-        self.profile["build_evidence"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-
-    def test_restore_requires_the_selected_baseline_build_evidence(self):
-        path, evidence = self.build_evidence_fixture()
-        evidence["windowsProvisioning"]["executedBuildTargets"] = list(BUILD_TARGETS)
-        evidence["windowsProvisioning"]["dotnetX64"] = "10.0.403"
-        self.write_build_evidence(path, evidence)
-        self.vm.create()
-        self.assertEqual(self.vm.run.call_args.args[0], "snapshot-switch")
+        self.vm.verify = Mock()
+        job = PureWindowsPath(self.profile["work_root"]) / self.vm.name
+        with patch("vm_runner.parallels.WindowsRunner") as runner:
+            runner.return_value.inspect.return_value = "running"
+            self.vm.launch_runner(str(job), "fixture-jit", self.vm.log)
+        flags = runner.return_value.request.call_args.kwargs
+        self.assertNotIn(payload, flags["setup"])
+        self.assertNotIn("fixture-jit", flags["setup"])
+        self.assertIn(
+            r"[void](Test-RunnerPath 'C:\worker''s jobs\vm-runner-job\gitconfig' $false);",
+            flags["setup"],
+        )
         self.assertEqual(
-            self.receipt["windowsBuildEvidence"],
-            {
-                "leaseSHA256": self.profile["build_evidence"]["sha256"],
-                "target": BUILD_TARGETS[1],
-                "receiptSHA256": evidence["windowsProvisioning"]["receiptSHA256"],
-                "bundleSHA256": evidence["windowsProvisioning"]["bundleSHA256"],
-                "executedBuildTargets": list(BUILD_TARGETS),
-                "dotnetX64": "10.0.403",
-            },
+            flags["path"], [str(tools / "python"), str(tools / "git/cmd"), r"C:\extra\path"]
         )
-
-    def test_hosted_runner_exports_x64_dotnet_only_with_verified_capability(self):
-        path, evidence = self.build_evidence_fixture()
-        tools = r"C:\CI worker's tools"
-        self.profile["tools_root"] = evidence["vmProfile"]["tools_root"] = tools
-        directory = str(PureWindowsPath(self.profile["work_root"]) / self.vm.name)
-
-        for version in (None, "10.0.403"):
-            with self.subTest(dotnet_x64=version):
-                if version is not None:
-                    evidence["windowsProvisioning"]["dotnetX64"] = version
-                self.write_build_evidence(path, evidence)
-                self.receipt.pop("guestRunner", None)
-                self.vm.create()
-                with patch("vm_runner.parallels.WindowsRunner") as runner:
-                    runner.return_value.inspect.return_value = "running"
-                    self.vm.launch_runner(directory, "fixture-jit", self.vm.log)
-                setup = runner.return_value.request.call_args.kwargs["setup"]
-
-                job = PureWindowsPath(directory)
-                self.assertIn(f"$env:VM_RUNNER_ARTIFACTS_DIR='{job / 'artifacts'}';", setup)
-                self.assertIn(
-                    f"$env:VM_RUNNER_SOURCE_MANIFEST='{job / 'sources/manifest.json'}';", setup
-                )
-                dotnet_x64 = "$dotnetX64" if version is not None else "$null"
-                self.assertIn(f"$env:VM_RUNNER_DOTNET_X64_BIN={dotnet_x64};", setup)
-                self.assertIn("$env:VM_RUNNER_PREPARED_MANIFEST_SHA256=$null;", setup)
-                self.assertNotIn("$env:VM_RUNNER_OWNED_VM=", setup)
-                self.assertIn(r"$env:DOTNET_BIN='C:\CI worker''s tools\dotnet\dotnet.exe';", setup)
-                self.assertIn(r"$env:DOTNET_ROOT='C:\CI worker''s tools\dotnet';", setup)
-                self.assertIn(
-                    r"$env:PATH='C:\CI worker''s tools\python;C:\CI worker''s tools\git\cmd;"
-                    r"C:\CI worker''s tools\cargo\bin;C:\CI worker''s tools\dotnet;'+$env:PATH;",
-                    setup,
-                )
-                if version is None:
-                    self.assertNotIn("dotnet-x64", setup)
-                else:
-                    self.assertIn(
-                        r"$dotnetX64='C:\CI worker''s tools\dotnet-x64\dotnet.exe';", setup
-                    )
-                    self.assertIn("Test-RunnerPath $dotnetX64 $false", setup)
+        environment = flags["environment"]
+        self.assertEqual(environment["CUSTOM VALUE"], payload)
+        self.assertIsNone(environment["ANOTHER"])
+        self.assertEqual(environment["VM_RUNNER_ARTIFACTS_DIR"], str(job / "artifacts"))
+        self.assertEqual(
+            environment["VM_RUNNER_SOURCE_MANIFEST"], str(job / "sources/manifest.json")
+        )
+        self.assertIsNone(environment["VM_RUNNER_PREPARED_MANIFEST_SHA256"])
+        self.assertEqual(environment["GIT_CONFIG_GLOBAL"], str(job / "gitconfig"))
+        self.assertIsNone(environment["GH_TOKEN"])
+        self.assertIsNone(environment["GITHUB_TOKEN"])
+        self.assertNotIn("VM_RUNNER_OWNED_VM", environment)
+        self.assertNotIn("CARGO_HOME", environment)
+        self.assertNotIn("DOTNET_BIN", environment)
+        self.assertNotIn("fixture-jit", repr(environment))
 
     def test_profile_cannot_override_reserved_runner_environment(self):
-        self.build_evidence_fixture()
+        self.profile.update(
+            vm_id="00000000-0000-4000-8000-000000000002",
+            baseline="{00000000-0000-4000-8000-000000000003}",
+            os_build=26300,
+        )
         validate_machine(self.profile | {"environment": {"CARGO_HOME": r"C:\tools\cargo"}})
-        for name in ("VM_RUNNER_DOTNET_X64_BIN", "vm_runner_source_manifest"):
+        for name in (
+            "vm_runner_source_manifest",
+            "Git_Config_Global",
+            "GIT_CONFIG_COUNT",
+            "GITHUB_TOKEN",
+            "gh_token",
+            "Actions_Runner_Input_JitConfig",
+        ):
             with self.subTest(variable=name), self.assertRaisesRegex(ValueError, "reserved"):
                 validate_machine(self.profile | {"environment": {name: "override"}})
-
-    def test_invalid_build_evidence_refuses_before_vm_inspection_or_restore(self):
-        path, evidence = self.build_evidence_fixture()
-        for changed in (
-            {"state": "cleanup-required"},
-            {"exitCode": 1},
-            {"publishedBaseline": "{00000000-0000-4000-8000-000000000004}"},
-            {"vmProfile": evidence["vmProfile"] | {"os_build": 26200}},
-            {"vmProfile": evidence["vmProfile"] | {"tools_root": r"C:\other-tools"}},
-        ):
-            with self.subTest(changed=changed):
-                self.write_build_evidence(path, evidence | changed)
-                with self.assertRaisesRegex(ValueError, "Windows build evidence"):
-                    self.vm.create()
-        self.write_build_evidence(path, evidence)
-        path.write_bytes(path.read_bytes() + b"\n")
-        with self.assertRaisesRegex(ValueError, "Windows build evidence"):
-            self.vm.create()
-        self.write_build_evidence(path, evidence)
-        path.chmod(0o644)
-        with self.assertRaisesRegex(ValueError, "Windows build evidence"):
-            self.vm.create()
-        path.unlink()
-        with self.assertRaisesRegex(ValueError, "Windows build evidence"):
-            self.vm.create()
-        other = path.with_name("other.json")
-        write_json(other, evidence)
-        path.symlink_to(other)
-        with self.assertRaisesRegex(ValueError, "Windows build evidence"):
-            self.vm.create()
-        self.vm.details.assert_not_called()
-        self.vm.run.assert_not_called()
-        self.vm.save.assert_not_called()
-        self.assertNotIn("vmIdentity", self.receipt)
-
-    def test_build_evidence_for_a_replaced_vm_cannot_claim_or_restore_it(self):
-        path, evidence = self.build_evidence_fixture()
-        evidence["vmIdentity"]["inode"] += 1
-        self.write_build_evidence(path, evidence)
-        with self.assertRaisesRegex(ValueError, "Windows build evidence"):
-            self.vm.create()
-        self.vm.details.assert_not_called()
-        self.vm.run.assert_not_called()
-        self.vm.save.assert_not_called()
-        self.assertNotIn("vmIdentity", self.receipt)
 
     def test_cleanup_refuses_replaced_home_and_reused_process(self):
         self.receipt["vmIdentity"] = self.vm.identity()
@@ -540,7 +441,7 @@ class ParallelsTests(unittest.TestCase):
         self.profile["build_evidence"] = {
             "receipt": str(Path(self.temporary.name) / "missing" / "lease.json"),
             "sha256": "a" * 64,
-            "target": BUILD_TARGETS[1],
+            "target": "x86_64-pc-windows-msvc",
         }
         self.vm.cleanup()
         self.assertEqual(self.receipt["restoredBaseline"], "baseline")
@@ -616,7 +517,6 @@ class ParallelsTests(unittest.TestCase):
         running = dict(self.details, State="running")
         stopped = dict(self.details)
         self.vm.details.side_effect = [running, stopped, stopped]
-        self.receipt["windowsProvisioning"] = {"buildTargets": list(BUILD_TARGETS)}
         self.assertEqual(self.vm.publish_baseline("prepared", "Public tools only"), baseline)
         self.vm.info.assert_called_once()
         self.vm.is_running.assert_called_once()
@@ -625,110 +525,18 @@ class ParallelsTests(unittest.TestCase):
             [(running,), (stopped,), (stopped,)],
         )
         self.assertEqual(self.receipt["publishedBaseline"], baseline)
-        self.assertNotIn("windowsProvisioning", self.receipt)
         self.assertEqual(self.profile["baseline"], "baseline")
 
-    def provisioning_fixture(self, **overrides):
-        self.profile.update(
-            os_build=26300, tools_root=r"C:\tools", work_root=r"C:\work", workspace_root=r"C:\w"
-        )
-        data = json.dumps(
-            {
-                "schema": 2,
-                "architecture": "arm64",
-                "activated": True,
-                "secureBoot": True,
-                "tpmReady": True,
-                "build": "26300",
-                "bundleSha256": "b" * 64,
-                "buildTargets": list(BUILD_TARGETS),
-                "toolsRoot": self.profile["tools_root"],
-                "workRoot": self.profile["work_root"],
-                "workspaceRoot": self.profile["workspace_root"],
-            }
-            | overrides
-        ).encode()
-        self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=base64.b64encode(data)))
-        return hashlib.sha256(data).hexdigest()
-
-    def test_publication_binds_verified_target_receipt_to_new_snapshot(self):
-        baseline = self.publication_fixture()
-        digest = self.provisioning_fixture(
-            executedBuildTargets=list(BUILD_TARGETS),
-            tools={"dotnet": "10.0.403"},
-            dotnetX64="10.0.403",
-        )
-
-        def inspect_before_stopping(*args):
-            self.vm.run.assert_not_called()
-            self.assertIn(r"C:\tools\windows-provisioning.json", args[0])
-            self.assertIn("ReadBytes($limit+1)", args[0])
-            return Mock(stdout=observation)
-
-        observation = self.vm._idempotent_powershell.return_value.stdout
-        self.vm._idempotent_powershell.side_effect = inspect_before_stopping
-        self.assertEqual(
-            self.vm.publish_baseline("prepared", "Public tools only", provisioning_sha256=digest),
-            baseline,
-        )
-        self.assertEqual(
-            self.receipt["windowsProvisioning"],
-            {
-                "receiptSHA256": digest,
-                "bundleSHA256": "b" * 64,
-                "buildTargets": list(BUILD_TARGETS),
-                "executedBuildTargets": list(BUILD_TARGETS),
-                "dotnetX64": "10.0.403",
-            },
-        )
-        self.assertEqual(self.receipt["publishedBaseline"], baseline)
-
-    def test_bad_provisioning_evidence_never_stops_the_guest_or_seals_snapshot(self):
-        for overrides, override_digest, message in (
-            ({}, "d" * 64, "differs from the supplied SHA-256"),
-            ({"schema": 1}, None, "lacks verified build targets"),
-            ({"buildTargets": [BUILD_TARGETS[0]]}, None, "lacks verified build targets"),
-            ({"executedBuildTargets": [BUILD_TARGETS[0]]}, None, "Invalid executed Windows"),
-            ({"build": "26100"}, None, "lacks verified build targets"),
-            ({"toolsRoot": r"C:\other"}, None, "different guest paths"),
-            ({"secureBoot": 1}, None, "lacks verified build targets"),
-            ({"dotnetX64": "10.0.403"}, None, "version differs from the native SDK version"),
-            (
-                {"dotnetX64": "10.0.403", "tools": {"dotnet": "10.0.404"}},
-                None,
-                "version differs from the native SDK version",
-            ),
-            (
-                {"dotnetX64": "10.0.403-preview.1", "tools": {"dotnet": "10.0.403-preview.1"}},
-                None,
-                "Invalid verified Windows x64",
-            ),
-        ):
-            with self.subTest(overrides=overrides, override_digest=override_digest):
-                self.publication_fixture()
-                digest = self.provisioning_fixture(**overrides)
-                with self.assertRaisesRegex(ValueError, message):
-                    self.vm.publish_baseline(
-                        "prepared",
-                        "Public tools only",
-                        provisioning_sha256=override_digest or digest,
-                    )
-                self.vm.run.assert_not_called()
-                self.assertNotIn("publishedBaseline", self.receipt)
-                self.assertNotIn("windowsProvisioning", self.receipt)
-
-    def test_unknown_snapshot_outcome_records_one_attempt_without_publishing_evidence(self):
+    def test_unknown_snapshot_outcome_records_one_attempt_without_publishing_a_baseline(self):
         self.publication_fixture()
-        digest = self.provisioning_fixture()
         self.vm.run.side_effect = [
             Mock(),
             Mock(stdout="{}"),
             subprocess.TimeoutExpired("snapshot", 600),
         ]
         with self.assertRaises(subprocess.TimeoutExpired):
-            self.vm.publish_baseline("prepared", "Public tools only", provisioning_sha256=digest)
+            self.vm.publish_baseline("prepared", "Public tools only")
         self.assertEqual(self.receipt["baselinePublicationAttempted"], "prepared")
-        self.assertNotIn("windowsProvisioning", self.receipt)
         self.assertNotIn("publishedBaseline", self.receipt)
         self.assertEqual(sum(c.args[0] == "snapshot" for c in self.vm.run.call_args_list), 1)
 

@@ -62,42 +62,15 @@ class WindowsIdentityValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "os_build must be a positive integer"):
             local_windows.validate({"prlctl": "/bin/prlctl"}, settings)
 
-    def test_build_evidence_configuration_does_not_open_the_retained_receipt(self):
-        settings = {
-            "receipt": "/missing/job/lease.json",
-            "sha256": "a" * 64,
-            "target": "x86_64-pc-windows-msvc",
-        }
+    def test_configuration_rejects_retired_build_evidence(self):
         example = (
             Path(__file__).resolve().parents[1] / "vm_runner/config.example.toml"
         ).read_text()
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "ci.toml"
-            config.write_text(
-                example
-                + "\n[profiles.windows-11.build_evidence]\n"
-                + "".join(f"{key} = {json.dumps(value)}\n" for key, value in settings.items())
-            )
-            self.assertEqual(load(config)["profiles"]["windows-11"]["build_evidence"], settings)
-        local_windows.validate(
-            {"prlctl": "/bin/prlctl"}, dict(profile(Path("/tmp")), build_evidence=settings)
-        )
-        for changed in (
-            {"receipt": "../job/lease.json"},
-            {"receipt": "/job/../lease.json"},
-            {"receipt": "/job/vm.log"},
-            {"sha256": "a" * 40},
-            {"target": "win-x64"},
-            {"unexpected": True},
-        ):
-            with (
-                self.subTest(changed=changed),
-                self.assertRaisesRegex(ValueError, "Windows build evidence"),
-            ):
-                local_windows.validate(
-                    {"prlctl": "/bin/prlctl"},
-                    dict(profile(Path("/tmp")), build_evidence=settings | changed),
-                )
+            config.write_text(example + "\n[profiles.windows-11.build_evidence]\n")
+            with self.assertRaisesRegex(ValueError, "build_evidence"):
+                load(config)
 
     def test_custom_display_name_requires_explicit_dedication(self):
         host = {"prlctl": "/bin/prlctl"}

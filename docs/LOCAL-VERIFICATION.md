@@ -108,7 +108,7 @@ To verify exactly the source used by a previous direct Tart run, pass
 `--expect-snapshot`. This uses the captured source in a finished receipt,
 including one whose guest command failed, and compares it with a fresh capture.
 The new run still takes its own explicit command and offline source ZIP when
-needed. App, Windows and incomplete receipts cannot supply this expectation.
+needed.
 
 The guest also receives `VM_RUNNER_SOURCE_FILES`, the absolute path to the reserved
 root file `.navi-ci-source-files.json`, and `VM_RUNNER_SOURCE_FILES_SHA256`, the digest
@@ -251,9 +251,9 @@ powered-off snapshot. It returns the new UUID without adopting it. Retain the
 prior accepted baseline until native acceptance passes. Source-only caches and
 public tool bases have separate provenance and must not be interchanged.
 
-`tools_root/cargo-home` holds the worker-local public Cargo cache; cleanup discards
-all job changes. macOS additionally exposes its prepared Python, Rust, Node and
-.NET tools. Missing tools remain an explicit provisioning failure, not a test pass.
+The Windows recipe prepares `tools_root/cargo-home` for a worker-local public
+Cargo cache. Select it with `CARGO_HOME` when a job uses Cargo. Cleanup discards
+all job changes. macOS exposes the prepared Python, Rust, Node and .NET tools.
 
 ## Local execution API and CLI
 
@@ -359,8 +359,7 @@ Unfinished job entries seen in that scan also count. Use the exact directory
 or receipt path when the result root contains several jobs or is in concurrent use.
 
 The command reads one `lease.json` snapshot and reports its path, SHA-256, lease,
-state and exit code. App payload runs include the captured App commit, archive
-digest, suite and recorded test selection. Direct workspace runs report the
+state and exit code. Direct workspace runs report the
 captured workspace's Git commit, content digest and dirty flag. A workspace may
 be a staging checkout, such as a website transport repository; its commit
 identifies that checkout.
@@ -368,18 +367,12 @@ Local Windows uploads report the transport's `sourceArchive` byte count,
 SHA-256 and completion state. Completion records that the guest verified and
 extracted the transferred ZIP. The project supplies its own build and test evidence.
 `--expect-commit` checks only the recorded revision and fails if none is recorded.
-On Tart, `--expect-source-sha256` compares `payloadSHA256` for an App run or
-`contentSha256` for a direct workspace. Use the prepared App archive digest or
-the workspace content digest used with `verify-workspace --expect-content-sha256`.
+On Tart, `--expect-source-sha256` compares `contentSha256` for a direct workspace.
+Use the workspace content digest used with `verify-workspace --expect-content-sha256`.
 On Parallels, the option requires a completed upload and compares
-`sourceArchive.sha256` from the transferred ZIP, including when the receipt
-contains App or workspace source context. The workspace provenance fingerprint
+`sourceArchive.sha256` from the transferred ZIP. The workspace provenance fingerprint
 also includes Git metadata and differs from the workspace content digest.
-Callers that record App payload context can also require the exact suite with
-`--expect-suite`, ordered test selection with repeatable `--expect-ui-test`, and
-unit filter with `--expect-unit-filter`. A different or missing recorded selection
-fails even when the commit and archive match. These options check the request;
-use the guest logs to verify which tests executed and what they asserted.
+Caller-provided context stays in `lease.json` for the caller to interpret.
 
 Failed or unfinished runs can be inspected without `--require-success`. That
 option requires a recorded finished state and zero exit code. The command needs
@@ -420,68 +413,25 @@ To check selected files from either archive in scratch, put copies of the
 original `lease.json` and retained archive beside them at their original relative
 paths. Pass the copied receipt explicitly with `--verify-artifact-member`.
 
-### Seal a Windows baseline with build evidence
+### Publish a Windows baseline
 
-The Windows bootstrap records its verified native ARM64 MSVC host and the
-ARM64 and x64 build targets in `ToolsRoot\windows-provisioning.json`.
-Record the file SHA-256 during the trusted provisioning session. Pass that
-recorded lowercase digest to the publication operation for the owned guest.
+After preparing and checking the owned guest, disconnect setup media and
+publish a stopped snapshot from the running session.
 
 ```python
-baseline = session.vm.publish_baseline(
-    "prepared-toolchain", "Public tools only", provisioning_sha256=trusted_receipt_digest
-)
+baseline = session.vm.publish_baseline("prepared-worker", "Public tools only")
 ```
 
-The operation reads and checks the corresponding file in the owned guest before
-stopping it. Keep the finished job's `lease.json` alongside the VM UUID and newly
-published snapshot UUID. To check the retained evidence on the host, supply
-the exact IDs and build target without starting the VM.
+Keep the VM UUID, returned snapshot UUID and finished `lease.json`. Read the
+receipt without starting the VM to verify which snapshot was published.
 
 ```sh
-python3 -B -m vm_runner.local_receipt /path/to/finished-job/lease.json \
-  --expect-windows-build "$vm_id" "$snapshot_id" x86_64-pc-windows-msvc
+python3 -B -m vm_runner.local_receipt /path/to/finished-job/lease.json --require-success
 ```
 
-The snapshot UUID includes its braces, as returned by publication. The summary
-reports the provisioning and bundle digests and the verified targets for that
-snapshot. When present, `executedBuildTargets` records the targets for which the
-bootstrap linked and ran its Rust probe. Use `--expect-executed-windows-build`
-with the same arguments to require that execution evidence. Older baselines
-sealed without target checks have unknown capabilities. Run the product gate
-for the app and package results.
-
-For a baseline staged with `--include-dotnet-x64`, the summary reports the
-checked SDK version as `dotnetX64`. Add `--expect-dotnet-x64` to either Windows
-build expectation to require that exact SDK version on the selected baseline.
-The check fails if the version differs or the retained evidence has no x64 SDK.
-Set `dotnet_version` to the SDK version required by the caller.
-
-```sh
-python3 -B -m vm_runner.local_receipt /path/to/finished-job/lease.json \
-  --expect-executed-windows-build "$vm_id" "$snapshot_id" x86_64-pc-windows-msvc \
-  --expect-dotnet-x64 "$dotnet_version"
-```
-
-To require a verified Rust build target when admitting local and Actions jobs,
-add an optional `build_evidence` table to the Windows profile. Use the top-level
-`receiptSHA256` from the command output and the exact path to its private,
-retained `lease.json`.
-
-```toml
-[profiles.windows-11.build_evidence]
-receipt = "/absolute/path/to/finished-job/lease.json"
-sha256 = "<SHA-256 of the finished lease.json>"
-target = "x86_64-pc-windows-msvc"
-```
-
-For `execute_job`, pass the same `build_evidence` mapping in the profile.
-Admission checks the finished lease, VM identity, powered-off snapshot ID,
-guest OS build and tool/work paths before restoring the baseline. The new
-job receipt records the checked target and lease, provisioning and bundle digests
-under `windowsBuildEvidence`. An unavailable or mismatched lease blocks new
-jobs using that profile. Recovery of a previously claimed VM uses the original
-job receipt.
+`windowsBaseline` reports the exact VM and snapshot UUIDs. The project's
+native acceptance should verify required tools and build targets on the new
+snapshot before enrolling it. Keep any provisioning receipt with those results.
 
 ### Local Windows ARM64 acceptance
 
@@ -648,5 +598,4 @@ under `tools_root\dotnet-x64\dotnet.exe` and records its SDK version.
 Select that executable by absolute path when invoking the build. For a build
 that reads `DOTNET_BIN`, set it to the executable, and use its containing
 directory for `DOTNET_ROOT_X64` and `DOTNET_ROOT` when required. Verify the
-recorded SDK version with the
-[Windows build evidence procedure](#seal-a-windows-baseline-with-build-evidence).
+SDK version in the consuming job.

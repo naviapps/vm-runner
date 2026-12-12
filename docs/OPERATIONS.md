@@ -499,9 +499,26 @@ only for the lifetime of a job. Install a standard ARM64 Python runtime at
 .NET, MSVC and other tools as required by
 the consumer's command. The [Windows provisioning recipe](../provisioning/windows/README.md)
 stages and verifies these tools on an already activated worker.
-Configure [sealed build evidence](LOCAL-VERIFICATION.md#seal-a-windows-baseline-with-build-evidence)
-for profiles that require a verified native ARM64 or x64 build target. The
-controller leaves affected Actions jobs queued if their evidence is unavailable.
+Use the Windows profile's `path` and `environment` to select tools for local
+and Actions jobs. Windows workspace checks and Actions jobs prepend the
+baseline Python and Git directories. For the prepared recipe, add these values
+to the existing profile for workloads that use Cargo and .NET.
+
+```toml
+[profiles.windows-11]
+path = ['C:\vm-runner\tools\cargo\bin', 'C:\vm-runner\tools\dotnet']
+
+[profiles.windows-11.environment]
+RUSTUP_HOME = 'C:\vm-runner\tools\rustup'
+CARGO_HOME = 'C:\vm-runner\tools\cargo-home'
+CARGO_NET_GIT_FETCH_WITH_CLI = "true"
+DOTNET_ROOT = 'C:\vm-runner\tools\dotnet'
+DOTNET_BIN = 'C:\vm-runner\tools\dotnet\dotnet.exe'
+PYTHONUTF8 = "1"
+```
+
+Run the project's own toolchain checks and native acceptance on the selected
+worker before adopting a [published baseline](LOCAL-VERIFICATION.md#publish-a-windows-baseline).
 The official ARM64 runner is installed in a
 new private work directory for each job. Do not seal sources or runner credentials
 into the baseline. Keep `workspace_root` short (for example `C:\w`): GitHub nests

@@ -986,7 +986,6 @@ class WorkspaceTests(unittest.TestCase):
             ("macos", "VM_RUNNER_ARTIFACTS_DIR"),
             ("macos", "VM_RUNNER_PREPARED_MANIFEST_SHA256"),
             ("windows", "vm_runner_source_files"),
-            ("windows", "VM_RUNNER_DOTNET_X64_BIN"),
         ):
             with self.subTest(profile=profile, key=key):
                 self.config["profiles"][profile]["environment"] = {key: "user override"}
@@ -1195,8 +1194,10 @@ class WorkspaceTests(unittest.TestCase):
         )
         self.assertEqual(env["VM_RUNNER_OWNED_VM"], "1")
         self.assertIsNone(env["VM_RUNNER_SOURCE_MANIFEST"])
+        self.assertEqual(env["CARGO_HOME"], r"C:\Tools\cargo")
         self.assertIn(r"C:\Tools\git\cmd", spec["path"])
-        self.assertIn(r"C:\Tools\cargo\bin", spec["path"])
+        self.assertNotIn(r"C:\Tools\cargo\bin", spec["path"])
+        self.assertNotIn("DOTNET_BIN", env)
         registered = receipt["workspace"]["source"]["archive"]
         self.assertEqual(registered["format"], "zip")
         self.assertEqual(
@@ -1263,7 +1264,7 @@ class WorkspaceTests(unittest.TestCase):
         _, links = self.framework()
         _, receipt = self.verify(profile="windows")
         expected = sorted("Artifacts/F.framework/" + name for name in links)
-        self.assertEqual(self.argv[0][0]["environment"]["CARGO_HOME"], r"C:\Tools\cargo-home")
+        self.assertNotIn("CARGO_HOME", self.argv[0][0]["environment"])
         self.assertEqual(receipt["workspace"]["source"]["archive"]["omittedLinks"], expected)
         with zipfile.ZipFile(io.BytesIO(self.uploads[0])) as archive:
             self.assertFalse(set(expected) & set(archive.namelist()))

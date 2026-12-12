@@ -518,7 +518,6 @@ class VMTests(unittest.TestCase):
             "VM_RUNNER_SOURCE_MANIFEST",
             "VM_RUNNER_TOOLS_ROOT",
             "VM_RUNNER_PREPARED_MANIFEST_SHA256",
-            "VM_RUNNER_DOTNET_X64_BIN",
         ]
         standard = ["PATH", "CARGO_HOME", "DOTNET_ROOT", "DOTNET_BIN", "VM_RUNNER_OWNED_VM"]
         args = " ".join(f'"${{{name}-unset}}"' for name in [*variables, *standard])
@@ -571,7 +570,6 @@ class VMTests(unittest.TestCase):
                     str(runner / "sources/manifest.json"),
                     tools or "unset",
                     expected,
-                    "unset",
                 )
                 expected_standard = [base_path, "unset", "unset", "unset", "1"]
                 if tools:

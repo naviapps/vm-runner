@@ -38,9 +38,7 @@ Use this option with `--cache` when the saved bundle contains the x64 archive.
 
 Bootstrap installs the optional SDK under `ToolsRoot\dotnet-x64`. It checks
 the x64 PE machine and runs that executable to verify the pinned local SDK.
-Actions workers use the ARM64 SDK by default. If [sealed build evidence](../../docs/LOCAL-VERIFICATION.md#seal-a-windows-baseline-with-build-evidence)
-records `dotnetX64`, a job can pass `VM_RUNNER_DOTNET_X64_BIN` as `DOTNET_BIN`.
-For local verification, select the installed executable with the
+Select the installed executable explicitly with the
 [x64 .NET setup](../../docs/LOCAL-VERIFICATION.md#use-x64-net-in-a-windows-arm64-job).
 Hosted jobs can obtain pinned build tools through
 [dependency enrollment](../../docs/OPERATIONS.md#private-dependency-enrollment).
@@ -95,10 +93,8 @@ $receipt = 'C:\vm-runner\tools\windows-provisioning.json'
 (Get-FileHash -LiteralPath $receipt -Algorithm SHA256).Hash.ToLowerInvariant()
 ```
 
-A version 1 receipt contains no recorded target capabilities. Older version 2
-receipts may contain only the developer-shell and standard-library checks. See
-[baseline sealing and offline verification](../../docs/LOCAL-VERIFICATION.md#seal-a-windows-baseline-with-build-evidence)
-to bind the build checks to a selected VM and snapshot.
+Keep the provisioning receipt alongside the project's native verification
+results and the [published baseline identity](../../docs/LOCAL-VERIFICATION.md#publish-a-windows-baseline).
 
 If an installer fails, inspect the failure before reusing any partially prepared
 paths. If the candidate already has the exact Build Tools,

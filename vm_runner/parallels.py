@@ -14,15 +14,9 @@ from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
 
 from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, WINDOWS_ARCHIVE, store_chunks
-from .guest_environment import guest_environment, reject_reserved_environment
-from .local_receipt import (
-    WindowsBuildEvidenceError,
-    require_windows_build_evidence,
-    validate_windows_build_evidence,
-)
+from .guest_environment import guest_environment, validate_guest_path, windows_profile_environment
 from .state import ExecutionInterrupted, process_identity
 from .vm import DEFAULT_BOOT_TIMEOUT, DEFAULT_JOB_TIMEOUT
-from .windows_provisioning import RECEIPT_LIMIT, RECEIPT_NAME, is_sha256, verify_provisioning
 from .windows_runner_guest import (
     LOG_CHUNK,
     LOG_LIMIT,
@@ -87,10 +81,7 @@ def validate_machine(profile):
             raise ValueError("Noncanonical VM or baseline ID")
     except (ValueError, TypeError, AttributeError) as error:
         raise ValueError("Explicit designated VM and baseline UUIDs are required") from error
-    environment = profile.get("environment", {})
-    if isinstance(environment, dict):
-        reject_reserved_environment(environment)
-    validate_windows_build_evidence(profile)
+    windows_profile_environment(profile.get("environment", {}))
     os_build = profile.get("os_build")
     if type(os_build) is not int or os_build <= 0:
         raise ValueError("Windows os_build must be a positive integer")
@@ -803,21 +794,16 @@ class Parallels:
         return details
 
     def create(self):
-        evidence = require_windows_build_evidence(self.profile)
         details = self.details()
         self._require_stopped(details)
         self.validate_policy(details)
         identity = self._identity_from_details(details)
-        if evidence is not None and identity != evidence[0]:
-            raise WindowsBuildEvidenceError("Windows build evidence belongs to a different VM")
         self._baseline_snapshot()
         details = self.details()
         if self._identity_from_details(details) != identity:
             raise RuntimeError("Windows CI machine ownership changed")
         self._require_stopped(details)
         self.receipt["vmIdentity"] = identity
-        if evidence is not None:
-            self.receipt["windowsBuildEvidence"] = evidence[1]
         self.save()
         self.validate_policy(self._restore_baseline())
 
@@ -1061,31 +1047,7 @@ class Parallels:
             and self.details()["State"] == "running"
         )
 
-    def _verify_provisioning_receipt(self, expected_sha256):
-        path = PureWindowsPath(self.profile["tools_root"]) / RECEIPT_NAME
-        script = (
-            RUNNER_PATH_CHECK
-            + "$p="
-            + quote(path)
-            + ";if(-not(Test-RunnerPath $p $false)){throw 'Missing Windows provisioning receipt'};"
-            + "$f=[IO.File]::OpenRead($p);try{"
-            + f"$limit={RECEIPT_LIMIT};"
-            + "if($f.Length -gt $limit){throw 'Windows provisioning receipt exceeds its limit'};"
-            + "$r=[IO.BinaryReader]::new($f);$data=$r.ReadBytes($limit+1);"
-            + "if($data.Length -gt $limit){throw 'Windows provisioning receipt exceeds its limit'};"
-            + "[Convert]::ToBase64String($data)"
-            + "}finally{$f.Dispose()}"
-        )
-        output = self._idempotent_powershell(
-            script, "provisioning receipt inspection"
-        ).stdout.strip()
-        if len(output) > 4 * ((RECEIPT_LIMIT + 2) // 3):
-            raise ValueError("Windows provisioning receipt exceeds its limit")
-        return verify_provisioning(
-            base64.b64decode(output, validate=True), expected_sha256, self.profile
-        )
-
-    def publish_baseline(self, name, description, *, provisioning_sha256=None):
+    def publish_baseline(self, name, description):
         """Seal an owned, stopped environment; callers explicitly adopt the UUID.
 
         Provisioning never promotes a baseline after arbitrary project execution.
@@ -1100,19 +1062,12 @@ class Parallels:
             or "\0" in description
         ):
             raise ValueError("Explicit bounded baseline name and description are required")
-        if provisioning_sha256 is not None and not is_sha256(provisioning_sha256):
-            raise ValueError("Windows provisioning receipt requires a full lowercase SHA-256")
         self.validate_policy(self.verify())
         if not self.is_running():
             raise RuntimeError(
                 "Baseline publication requires an owned running guest for final inspection"
             )
         self.receipt["preparedGuest"] = self.info()
-        provisioning = (
-            None
-            if provisioning_sha256 is None
-            else self._verify_provisioning_receipt(provisioning_sha256)
-        )
         self.run("stop", self.vm_id, stdout=self.log, stderr=self.log)
         details = self.verify()
         if details["State"] != "stopped":
@@ -1147,10 +1102,6 @@ class Parallels:
             raise RuntimeError("Published baseline identity or stopped state differs")
         self.validate_policy(self.details())
         self.receipt["publishedBaseline"] = baseline
-        if provisioning is None:
-            self.receipt.pop("windowsProvisioning", None)
-        else:
-            self.receipt["windowsProvisioning"] = provisioning
         self.save()
         return baseline
 
@@ -1245,17 +1196,27 @@ class Parallels:
         self.verify()
         job = PureWindowsPath(directory)
         tools = PureWindowsPath(self.profile["tools_root"])
-        runner_environment = {
-            "VM_RUNNER_ARTIFACTS_DIR": quote(job / "artifacts"),
-            "VM_RUNNER_SOURCE_MANIFEST": quote(job / "sources/manifest.json"),
+        paths = [
+            str(tools / "python"),
+            str(tools / "git/cmd"),
+            *validate_guest_path(self.profile.get("path", [])),
+        ]
+        environment = windows_profile_environment(self.profile.get("environment", {})) | {
+            "GH_TOKEN": None,
+            "GITHUB_TOKEN": None,
+            "GIT_CONFIG": None,
+            "GIT_CONFIG_COUNT": None,
+            "GIT_CONFIG_PARAMETERS": None,
+            "GIT_CONFIG_GLOBAL": str(job / "gitconfig"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            **guest_environment(
+                {
+                    "VM_RUNNER_ARTIFACTS_DIR": str(job / "artifacts"),
+                    "VM_RUNNER_SOURCE_MANIFEST": str(job / "sources/manifest.json"),
+                }
+            ),
         }
-        verify_dotnet_x64 = ""
-        if "dotnetX64" in self.receipt.get("windowsBuildEvidence", {}):
-            verify_dotnet_x64 = (
-                "$dotnetX64=" + quote(tools / "dotnet-x64/dotnet.exe") + ";"
-                "if(-not(Test-RunnerPath $dotnetX64 $false)){throw 'Missing verified Windows x64 .NET SDK'};"
-            )
-            runner_environment["VM_RUNNER_DOTNET_X64_BIN"] = "$dotnetX64"
         source = RUNNER_SOURCE.read_text()
         record = {
             "directory": directory,
@@ -1266,30 +1227,11 @@ class Parallels:
         self.save()  # Persist the attempt before any launch effect, including unknown outcomes.
         process = self.process = WindowsRunner(self, record, log)
         process.start_monitor()
-        paths = ";".join(
-            str(tools / suffix) for suffix in ("python", "git/cmd", "cargo/bin", "dotnet")
-        )
-        environment_setup = "".join(
-            f"$env:{name}={expression if expression is not None else '$null'};"
-            for name, expression in guest_environment(runner_environment).items()
-        )
         setup = (
             RUNNER_PATH_CHECK + "$d=" + quote(directory) + ";"
             "if(-not(Test-RunnerPath $d $true) -or -not(Test-RunnerPath ($d+'\\run.cmd') $false)){throw 'Runner directory changed'};"
-            "$env:GIT_CONFIG_GLOBAL=" + quote(job / "gitconfig") + ";"
-            "[void](Test-RunnerPath $env:GIT_CONFIG_GLOBAL $false);"
-            "$env:GIT_CONFIG_NOSYSTEM='1';$env:GIT_TERMINAL_PROMPT='0';$env:CARGO_NET_GIT_FETCH_WITH_CLI='true';"
-            "$env:PATH=" + quote(paths + ";") + "+$env:PATH;"
-            "$env:RUSTUP_HOME=" + quote(tools / "rustup") + ";"
-            "$env:CARGO_HOME=" + quote(tools / "cargo-home") + ";"
-            "$env:DOTNET_ROOT=" + quote(tools / "dotnet") + ";"
-            "$env:DOTNET_BIN="
-            + quote(tools / "dotnet/dotnet.exe")
-            + ";"
-            + verify_dotnet_x64
-            + environment_setup
-            + "$env:PYTHONUTF8='1';$env:DOTNET_CLI_TELEMETRY_OPTOUT='1';$env:DOTNET_NOLOGO='1';"
-            "$env:DOTNET_CLI_UI_LANGUAGE='en';Set-Location " + quote(directory) + ";"
+            "[void](Test-RunnerPath " + quote(job / "gitconfig") + " $false);"
+            "Set-Location -LiteralPath $d;"
         )
         # Resubmit only identical transport frames, under the guest's exclusive
         # claim. An existing claim performs no writes/spawn, even if incomplete.
@@ -1305,6 +1247,8 @@ class Parallels:
                         "launch",
                         deadline=launch_deadline,
                         setup=setup,
+                        path=paths,
+                        environment=environment,
                         secret=secret,
                         source=source,
                     )

@@ -21,7 +21,12 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import local
 from .artifacts import MAXIMUM_BYTES, copy_with_digest
-from .guest_environment import guest_environment, reject_reserved_environment
+from .guest_environment import (
+    environment_values,
+    guest_environment,
+    reject_reserved_environment,
+    windows_path,
+)
 from .sources import _offline_git, validate_archive
 from .tart import Tart
 from .vm import DEFAULT_JOB_TIMEOUT
@@ -578,20 +583,20 @@ def verify_workspace(
             or ".." in path_type(tools).parts
         ):
             raise ValueError("Guest tools_root must be absolute")
-        suffixes = (
-            ("python", "git/cmd", "cargo/bin", "dotnet")
-            if windows
-            else ("python/bin", "rust/bin", "node/bin", "dotnet", "git/bin", "cargo/bin", "bin")
-        )
-        paths = [*paths, *(str(path_type(tools) / suffix) for suffix in suffixes)]
-        environment = dict(environment)
-        cargo_configured = (
-            any(key.upper() == "CARGO_HOME" for key in environment)
-            if windows
-            else "CARGO_HOME" in environment
-        )
-        if not cargo_configured:
-            environment["CARGO_HOME"] = str(path_type(tools) / "cargo-home")
+        if windows:
+            paths = [str(path_type(tools) / "python"), str(path_type(tools) / "git/cmd"), *paths]
+        else:
+            suffixes = (
+                "python/bin",
+                "rust/bin",
+                "node/bin",
+                "dotnet",
+                "git/bin",
+                "cargo/bin",
+                "bin",
+            )
+            paths = [*paths, *(str(path_type(tools) / suffix) for suffix in suffixes)]
+            environment = {"CARGO_HOME": str(path_type(tools) / "cargo-home")} | environment
     selected["path"] = paths
     if not tools and any(
         "{tools_root}" in value
@@ -600,13 +605,7 @@ def verify_workspace(
     ):
         raise ValueError("Command requires profile tools_root")
     if windows:
-        from .local_windows import environment_values, windows_path
-
         environment = environment_values(environment)
-        if tools:
-            environment.setdefault("RUSTUP_HOME", str(PureWindowsPath(tools) / "rustup"))
-            environment.setdefault("DOTNET_ROOT", str(PureWindowsPath(tools) / "dotnet"))
-            environment.setdefault("DOTNET_BIN", str(PureWindowsPath(tools) / "dotnet/dotnet.exe"))
         selected["environment"] = dict(environment)
         executable = (
             command[0].replace("{tools_root}", tools or "").replace("{workspace}", r"C:\workspace")

@@ -181,7 +181,10 @@ def supervise(spec):
     try:
         if not kernel.SetThreadExecutionState(0x80000003):
             raise ctypes.WinError(ctypes.get_last_error())
-        environment = os.environ.copy()
+        environment = {**os.environ, **spec.get("environment", {})}
+        environment = {key: value for key, value in environment.items() if value is not None}
+        if paths := spec.get("path", []):
+            environment["PATH"] = ";".join([*paths, environment.get("PATH", "")])
         environment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = secret
         del secret
         command = str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")

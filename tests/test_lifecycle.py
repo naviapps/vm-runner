@@ -27,7 +27,6 @@ from vm_runner.controller import (
     serve,
 )
 from vm_runner.github import GitHub, GitHubError, GitHubPaginationChanged
-from vm_runner.local_receipt import WindowsBuildEvidenceError
 from vm_runner.parallels import Parallels, WindowsRunner
 from vm_runner.sources import prepared
 from vm_runner.state import ExecutionInterrupted, Lease, LeaseBusy, interruptible, phase, write_json
@@ -419,30 +418,6 @@ macAddress = "00:00:00:00:00:01"
         storage.assert_called_once_with(home, None)
         tart.assert_not_called()
 
-    def test_missing_windows_build_evidence_leaves_windows_queued_and_mac_ready(self):
-        self.config["profiles"]["windows-11"]["build_evidence"] = {
-            "receipt": str(self.root / "missing" / "lease.json"),
-            "sha256": "a" * 64,
-            "target": "x86_64-pc-windows-msvc",
-        }
-        github = Mock()
-        jobs = [("example/desktop-app", {"id": n}, {"id": n}) for n in (1, 2)]
-        github.queued.return_value = jobs
-        with (
-            patch("vm_runner.controller.match_profile", side_effect=["windows-11", "macos-26"]),
-            patch("vm_runner.controller.require_tart_volume"),
-            patch("sys.stderr") as errors,
-        ):
-            self.assertEqual(
-                list(ready_jobs(self.config, github, once=False)), [(*jobs[-1], "macos-26")]
-            )
-        self.assertIn("Windows build evidence", errors.write.call_args_list[0].args[0])
-        with self.assertRaises(WindowsBuildEvidenceError):
-            run_job(self.config, *jobs[0], "windows-11", github)
-        github.verify_repository.assert_not_called()
-        github.request.assert_not_called()
-        self.assertFalse((Path(self.config["host"]["state"]) / "jobs").exists())
-
     def test_worker_unavailable_before_creation_does_not_cancel_the_queued_job(self):
         repository = "example/desktop-app"
         run = {"id": 1, "run_attempt": 1, "head_sha": "a" * 40, "path": "workflow.yml"}
@@ -450,11 +425,6 @@ macAddress = "00:00:00:00:00:01"
         for profile, error, outcome in (
             ("macos-26", StorageUnavailable("Unmounted"), "storage-unavailable"),
             ("macos-26", TartExecutableError("Launcher"), "tart-unavailable"),
-            (
-                "windows-11",
-                WindowsBuildEvidenceError("Missing evidence"),
-                "windows-build-evidence-unavailable",
-            ),
         ):
             github = Mock()
             github.request.return_value = {"status": "queued"}

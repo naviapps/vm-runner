@@ -3,7 +3,6 @@
 import base64
 import hashlib
 import json
-import re
 import subprocess
 import tempfile
 import time
@@ -13,6 +12,7 @@ from functools import partial
 from pathlib import Path, PureWindowsPath
 
 from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, copy_with_digest
+from .guest_environment import environment_values, validate_guest_path, windows_path
 from .parallels import (
     private_directory_acl,
     python_stdin_script,
@@ -25,8 +25,8 @@ from .windows_local_guest import (
     SOURCE_CHUNK_BYTES,
     source_members,
 )
-from .windows_provisioning import GUEST_ROOT_FIELDS
 
+GUEST_ROOT_FIELDS = ("tools_root", "work_root", "workspace_root")
 GUEST_SOURCE = Path(__file__).with_name("windows_local_guest.py")
 SOURCE_UPLOAD_TIMEOUT = 300
 
@@ -51,43 +51,6 @@ def _source_snapshot(payload, *, deadline=None):
         yield snapshot, size, digest
 
 
-def windows_path(value):
-    if not isinstance(value, str) or "\0" in value:
-        raise ValueError("Windows paths must be strings without NUL")
-    path = PureWindowsPath(value)
-    if (
-        not path.is_absolute()
-        or not re.fullmatch(r"[A-Za-z]:", path.drive)
-        or ".." in path.parts
-        or len(path.parts) < 2
-    ):
-        raise ValueError("Windows paths must be absolute local-drive paths below the drive root")
-    return str(path)
-
-
-def validate_guest_path(paths):
-    if not isinstance(paths, list):
-        raise ValueError("Guest path must be an explicit list")
-    for path in paths:
-        windows_path(path)
-
-
-def environment_values(value):
-    if not isinstance(value, dict) or any(
-        not isinstance(key, str)
-        or not key
-        or "=" in key
-        or "\0" in key
-        or item is not None
-        and (not isinstance(item, str) or "\0" in item)
-        for key, item in value.items()
-    ):
-        raise ValueError("Guest environment must map names to string values or null")
-    if len({key.upper() for key in value}) != len(value):
-        raise ValueError("Windows environment names must be unique without regard to case")
-    return {key.upper(): item for key, item in value.items()}
-
-
 def validate(host, profile):
     """Validate static settings and return the normalized guest roots."""
     if not Path(host["prlctl"]).is_absolute():
@@ -106,7 +69,6 @@ def validate(host, profile):
         for b in paths[index + 1 :]
     ):
         raise ValueError("Windows tools, work and workspace roots must not overlap")
-    environment_values(profile.get("environment", {}))
     validate_guest_path(profile.get("path", []))
     for key in ("boot_timeout", "job_timeout"):
         timeout = profile.get(key, 300)

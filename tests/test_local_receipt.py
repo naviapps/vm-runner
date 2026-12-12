@@ -11,10 +11,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from vm_runner.local_receipt import main
-from vm_runner.windows_provisioning import BUILD_TARGETS
 
 LEASE = "00000000-0000-4000-8000-000000000001"
-APP = "1" * 40
+OTHER_COMMIT = "1" * 40
 WORKSPACE = "2" * 40
 DIGEST = "3" * 64
 
@@ -292,39 +291,20 @@ class LocalReceiptTests(unittest.TestCase):
         alias.symlink_to(root, target_is_directory=True)
         self.assert_rejected_at("ordinary result root", "--result-root", str(alias))
 
-    def test_app_summary_hashes_the_recorded_bytes_and_names_the_suite(self):
-        digest = self.write_receipt(
-            host={"state": "/ignored/controller/path"},
-            context={
-                "sources": {"commits": {"app": APP}},
-                "payloadSHA256": DIGEST,
-                "suite": "check",
-            },
-        )
+    def test_summary_hashes_receipt_bytes_without_interpreting_caller_context(self):
+        context = {"sources": {"commits": {"app": "caller-owned"}}, "suite": ["legacy"]}
+        digest = self.write_receipt(context=context)
         self.assertEqual(
-            self.inspect(
-                "--expect-commit",
-                APP,
-                "--expect-source-sha256",
-                DIGEST,
-                "--expect-suite",
-                "check",
-                "--require-success",
-            ),
+            self.inspect("--require-success"),
             {
                 "receipt": str(self.path),
                 "receiptSHA256": digest,
                 "lease": LEASE,
                 "state": "finished",
                 "exitCode": 0,
-                "source": {
-                    "kind": "app-payload",
-                    "commit": APP,
-                    "payloadSHA256": DIGEST,
-                    "suite": "check",
-                },
             },
         )
+        self.assertEqual(json.loads(self.path.read_bytes())["context"], context)
 
     def test_direct_workspace_reports_its_own_commit_and_dirty_state(self):
         self.write_receipt(
@@ -351,19 +331,13 @@ class LocalReceiptTests(unittest.TestCase):
                 "dirty": True,
             },
         )
-        self.assert_rejected(f"found {WORKSPACE}", "--expect-commit", APP)
+        self.assert_rejected(f"found {WORKSPACE}", "--expect-commit", OTHER_COMMIT)
         self.assert_rejected(f"found contentSha256 {DIGEST}", "--expect-source-sha256", "4" * 64)
-        self.assert_rejected("found no App suite", "--expect-suite", "check")
 
     def test_windows_source_digest_requires_a_completed_upload(self):
         archive = {"bytes": 848, "sha256": DIGEST, "complete": True}
         self.write_receipt(
             backend="parallels",
-            context={
-                "sources": {"commits": {"app": APP}},
-                "payloadSHA256": "4" * 64,
-                "suite": "check",
-            },
             sourceArchive=archive | {"transportRetries": [{"offset": 0, "attempt": 2}]},
         )
         args = ("--expect-source-sha256", DIGEST, "--require-success")
@@ -376,11 +350,7 @@ class LocalReceiptTests(unittest.TestCase):
         self.assert_rejected("Windows source archive upload is incomplete", *args)
         self.write_receipt(
             backend="parallels",
-            context={
-                "sources": {"commits": {"app": APP}},
-                "payloadSHA256": DIGEST,
-                "suite": "check",
-            },
+            context={"payloadSHA256": DIGEST},
         )
         self.assert_rejected("found no source SHA-256", *args)
         self.write_receipt(backend="tart", sourceArchive=archive)
@@ -402,218 +372,27 @@ class LocalReceiptTests(unittest.TestCase):
         self.write_receipt(backend="parallels", sourceArchive=None)
         self.assert_rejected("Invalid Windows source archive metadata")
 
-    def test_windows_build_evidence_requires_the_exact_finished_vm_and_snapshot(self):
+    def test_summarizes_published_windows_snapshot_identity(self):
         vm_id = "00000000-0000-4000-8000-000000000002"
         snapshot = "{00000000-0000-4000-8000-000000000003}"
-        provenance = {
-            "receiptSHA256": DIGEST,
-            "bundleSHA256": "a" * 64,
-            "buildTargets": list(BUILD_TARGETS),
-        }
         fields = {
             "backend": "parallels",
             "publishedBaseline": snapshot,
             "vmIdentity": {"id": vm_id},
         }
-        self.write_receipt(**fields)
-        self.assertNotIn("windowsBaseline", self.inspect())
-        expectation = ("--expect-windows-build", vm_id, snapshot, BUILD_TARGETS[1])
-        message = "No verified Windows build target for the selected VM and snapshot"
-        self.assert_rejected(message, *expectation)
-        self.write_receipt(**fields, windowsProvisioning=provenance, state="running")
-        self.assert_rejected(message, *expectation)
-        self.write_receipt(**fields, windowsProvisioning=provenance)
-        self.assertEqual(
-            self.inspect(*expectation)["windowsBaseline"],
-            {"vmID": vm_id, "snapshot": snapshot} | provenance,
-        )
-        executed = ("--expect-executed-windows-build", vm_id, snapshot, BUILD_TARGETS[1])
-        self.assert_rejected("No executed Windows build target", *executed)
-        self.write_receipt(
-            **fields,
-            windowsProvisioning=provenance
-            | {"executedBuildTargets": list(BUILD_TARGETS), "dotnetX64": "10.0.403"},
-        )
-        self.assertEqual(
-            self.inspect(*executed)["windowsBaseline"],
-            {"vmID": vm_id, "snapshot": snapshot}
-            | provenance
-            | {"executedBuildTargets": list(BUILD_TARGETS), "dotnetX64": "10.0.403"},
-        )
-        for version in (None, 403, "10.0.0403", "10.0.403-preview.1"):
-            with self.subTest(version=version):
-                self.write_receipt(
-                    **fields, windowsProvisioning=provenance | {"dotnetX64": version}
-                )
-                self.assert_rejected("Invalid verified Windows x64 .NET SDK version", *expectation)
-        self.write_receipt(
-            **fields,
-            windowsProvisioning=provenance
-            | {"executedBuildTargets": list(reversed(BUILD_TARGETS))},
-        )
-        self.assert_rejected("Invalid executed Windows build targets", *expectation)
-        self.write_receipt(**fields, windowsProvisioning=provenance)
-        for changed in (
-            (LEASE, snapshot, BUILD_TARGETS[1]),
-            (vm_id, "{" + LEASE + "}", BUILD_TARGETS[1]),
-            (vm_id, snapshot, "i686-pc-windows-msvc"),
+        for metadata in ({}, {"windowsProvisioning": {"buildTargets": "legacy"}}):
+            self.write_receipt(**fields, **metadata)
+            self.assertEqual(
+                self.inspect("--require-success")["windowsBaseline"],
+                {"vmID": vm_id, "snapshot": snapshot},
+            )
+        for invalid in (
+            {"publishedBaseline": snapshot.strip("{}")},
+            {"vmIdentity": {"id": "not-a-uuid"}},
+            {"backend": "tart"},
         ):
-            self.assert_rejected(message, "--expect-windows-build", *changed)
-        self.write_receipt(
-            **fields, windowsProvisioning=provenance | {"receiptSHA256": "unverified"}
-        )
-        self.assert_rejected("Invalid published Windows build evidence", *expectation)
-
-    def test_dotnet_x64_expectation_requires_exact_version_and_windows_baseline(self):
-        vm_id = "00000000-0000-4000-8000-000000000002"
-        snapshot = "{00000000-0000-4000-8000-000000000003}"
-        target = BUILD_TARGETS[1]
-        build = ("--expect-windows-build", vm_id, snapshot, target)
-        executed = ("--expect-executed-windows-build", vm_id, snapshot, target)
-        dotnet = ("--expect-dotnet-x64", "10.0.403")
-        self.assert_rejected("--expect-dotnet-x64 requires --expect-windows-build", *dotnet)
-        for version in ("", "10.0", "10.00.403", "10.0.403-preview.1"):
-            with self.subTest(version=version):
-                self.assert_rejected(
-                    "--expect-dotnet-x64 requires a stable SDK version",
-                    *build,
-                    "--expect-dotnet-x64",
-                    version,
-                )
-
-        fields = {
-            "backend": "parallels",
-            "publishedBaseline": snapshot,
-            "vmIdentity": {"id": vm_id},
-        }
-        provenance = {
-            "receiptSHA256": DIGEST,
-            "bundleSHA256": "a" * 64,
-            "buildTargets": list(BUILD_TARGETS),
-        }
-        self.write_receipt(**fields, windowsProvisioning=provenance)
-        self.assertNotIn("dotnetX64", self.inspect(*build)["windowsBaseline"])
-        self.assert_rejected("found no recorded version", *build, *dotnet)
-
-        fields["windowsProvisioning"] = provenance | {"dotnetX64": "10.0.403"}
-        self.write_receipt(**fields)
-        self.assert_rejected("No executed Windows build target", *executed, *dotnet)
-
-        fields["windowsProvisioning"]["executedBuildTargets"] = list(BUILD_TARGETS)
-        self.write_receipt(**fields)
-        for scope in (build, executed):
-            self.assertEqual(self.inspect(*scope, *dotnet), self.inspect(*scope))
-        self.assert_rejected(
-            "Expected Windows x64 .NET SDK 10.0.404, found 10.0.403",
-            *build,
-            "--expect-dotnet-x64",
-            "10.0.404",
-        )
-        for scope in (
-            ("--expect-windows-build", LEASE, snapshot, target),
-            ("--expect-windows-build", vm_id, "{" + LEASE + "}", target),
-        ):
-            self.assert_rejected("No verified Windows build target", *scope, *dotnet)
-        self.write_receipt(**fields, exitCode=1)
-        self.assert_rejected("No verified Windows build target", *build, *dotnet)
-        self.write_receipt(**fields, state="running")
-        self.assert_rejected("No executed Windows build target", *executed, *dotnet)
-
-    def test_app_evidence_refuses_another_archive_or_suite_at_the_same_commit(self):
-        self.write_receipt(
-            context={
-                "sources": {"commits": {"app": APP}},
-                "payloadSHA256": DIGEST,
-                "suite": "ui",
-            },
-        )
-        self.assert_rejected(
-            f"found payloadSHA256 {DIGEST}",
-            "--expect-commit",
-            APP,
-            "--expect-source-sha256",
-            "4" * 64,
-        )
-        self.assert_rejected(
-            "found 'ui'",
-            "--expect-commit",
-            APP,
-            "--expect-source-sha256",
-            DIGEST,
-            "--expect-suite",
-            "check",
-        )
-
-    def test_ui_evidence_refuses_partial_or_different_selection_in_the_same_payload_and_suite(self):
-        first = "UITests/Workflows/testFirst"
-        second = "UITests/Workflows/testSecond"
-        self.write_receipt(
-            context={
-                "sources": {"commits": {"app": APP}},
-                "payloadSHA256": DIGEST,
-                "suite": "ui",
-                "uiTests": [first, second],
-                "unitFilter": None,
-            },
-        )
-        expected_source = (
-            "--expect-commit",
-            APP,
-            "--expect-source-sha256",
-            DIGEST,
-            "--expect-suite",
-            "ui",
-        )
-        summary = self.inspect(
-            *expected_source, "--expect-ui-test", first, "--expect-ui-test", second
-        )
-        self.assertEqual(summary["source"]["uiTests"], [first, second])
-        for selectors in ([first], [second, first], [first, "UITests/Workflows/testOther"]):
-            with self.subTest(selectors=selectors):
-                args = [arg for selector in selectors for arg in ("--expect-ui-test", selector)]
-                self.assert_rejected("Expected App UI test selectors", *expected_source, *args)
-        self.assert_rejected(
-            "found no recorded App unit test filter", "--expect-unit-filter", "Other"
-        )
-
-    def test_all_suite_can_verify_both_selections(self):
-        selector = "UITests/Workflows/testFirst"
-        unit_filter = "EditingTests|SelectionTests"
-        self.write_receipt(
-            context={
-                "sources": {"commits": {"app": APP}},
-                "payloadSHA256": DIGEST,
-                "suite": "all",
-                "uiTests": [selector],
-                "unitFilter": unit_filter,
-            },
-        )
-        summary = self.inspect(
-            "--expect-suite",
-            "all",
-            "--expect-ui-test",
-            selector,
-            "--expect-unit-filter",
-            unit_filter,
-        )
-        self.assertEqual(summary["source"]["unitFilter"], unit_filter)
-        self.assert_rejected(
-            "Expected App unit test filter", "--expect-unit-filter", "EditingTests"
-        )
-
-    def test_absent_or_malformed_selection_does_not_satisfy_an_expectation(self):
-        context = {
-            "sources": {"commits": {"app": APP}},
-            "payloadSHA256": DIGEST,
-            "suite": "ui",
-        }
-        self.write_receipt(context=context)
-        self.assert_rejected(
-            "found no recorded App UI test selectors", "--expect-ui-test", "Expected"
-        )
-        for malformed in ({"uiTests": "not a list"}, {"uiTests": [False]}, {"unitFilter": False}):
-            with self.subTest(malformed=malformed):
-                self.write_receipt(context=context | malformed)
+            with self.subTest(invalid=invalid):
+                self.write_receipt(**(fields | invalid))
                 self.assert_rejected("Invalid local lease receipt")
 
     def test_failed_or_unfinished_runs_remain_readable_without_the_success_guard(self):
@@ -751,7 +530,7 @@ class LocalReceiptTests(unittest.TestCase):
     def test_source_expectation_refuses_receipts_without_a_known_commit(self):
         self.write_receipt(context={"sources": ["caller-owned source metadata"]})
         self.assertNotIn("source", self.inspect())
-        self.assert_rejected("found no source commit", "--expect-commit", APP)
+        self.assert_rejected("found no source commit", "--expect-commit", OTHER_COMMIT)
         self.assert_rejected("found no source SHA-256", "--expect-source-sha256", DIGEST)
         self.assert_rejected("requires a full lowercase SHA-256", "--expect-source-sha256", "bad")
 

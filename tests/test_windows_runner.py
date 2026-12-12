@@ -612,6 +612,7 @@ class GuestRunnerTests(unittest.TestCase):
         child.wait.return_value = 7
         kernel = Mock()
         inherited = {}
+        literal = "$(not code)\n'user literal'"
 
         def create(*args, **kwargs):
             inherited.update(kwargs["env"])
@@ -625,15 +626,31 @@ class GuestRunnerTests(unittest.TestCase):
                 "identity",
                 side_effect=[{"pid": 21, "created": 1}, {"pid": 22, "created": 2}],
             ),
-            patch.dict("os.environ", {"SystemRoot": r"C:\Windows"}),
+            patch.dict("os.environ", {"SystemRoot": r"C:\Windows", "GH_TOKEN": "inherited"}),
             patch.object(guest.subprocess, "Popen", side_effect=create) as launch,
         ):
-            guest.supervise(dict(self.spec, secret="ephemeral-jit"))
+            guest.supervise(
+                dict(
+                    self.spec,
+                    secret="ephemeral-jit",
+                    path=[r"C:\Python", r"C:\Git\cmd"],
+                    environment={
+                        "ACTION VALUE": literal,
+                        "EMPTY": "",
+                        "GH_TOKEN": None,
+                        "PATH": r"D:\caller path",
+                    },
+                )
+            )
         self.assertEqual(guest.read_json(control / "state.json")["returncode"], 7)
         self.assertNotIn("ephemeral-jit", (control / "state.json").read_text())
         self.assertNotIn("ephemeral-jit", repr(launch.call_args.args))
         self.assertNotIn("ACTIONS_RUNNER_INPUT_JITCONFIG", launch.call_args.kwargs["env"])
         self.assertEqual(inherited["ACTIONS_RUNNER_INPUT_JITCONFIG"], "ephemeral-jit")
+        self.assertEqual(inherited["ACTION VALUE"], literal)
+        self.assertEqual(inherited["EMPTY"], "")
+        self.assertNotIn("GH_TOKEN", inherited)
+        self.assertEqual(inherited["PATH"], r"C:\Python;C:\Git\cmd;D:\caller path")
         self.assertEqual(launch.call_args.kwargs["creationflags"], 0x08000000)
         self.assertEqual(kernel.SetThreadExecutionState.call_args_list[-1].args, (0x80000000,))
 

@@ -5,6 +5,7 @@ import re
 import tomllib
 from pathlib import Path
 
+from .local_windows import GUEST_ROOT_FIELDS
 from .local_windows import validate as validate_windows
 from .sources import manifest_path, valid_repository
 from .vm import (
@@ -13,7 +14,6 @@ from .vm import (
     validate_tart_resources,
     validate_tart_source,
 )
-from .windows_provisioning import GUEST_ROOT_FIELDS
 
 DEFAULT_RUNNER_LABEL = "vm-runner"
 DEFAULT_RUN_LABEL_PREFIX = "vm-runner-run"
@@ -37,7 +37,6 @@ PROVIDER_FIELDS = {
         "dedicated",
         "baseline",
         "os_build",
-        "build_evidence",
         *GUEST_ROOT_FIELDS,
     },
 }
