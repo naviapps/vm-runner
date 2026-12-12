@@ -200,8 +200,10 @@ incomplete cleanup block execution. Recovered results are always failures. A liv
 owner is never stopped, and a pending Actions receipt requires the CI service
 rather than making local verification call GitHub.
 Recovery checks disk identity and PID/start-time/command identity before stopping
-anything. An unverified partial clone or changed identity needs inspection;
-the controller refuses destructive guessing. Keep one state directory per host.
+anything. Local recovery and queue diagnostics verify the registered receipt
+through its opened directory. Linked or replaced receipts invalidate that read.
+An unverified partial clone or changed identity needs inspection. Keep one state
+directory per host.
 If GitHub identity verification fails, recovery still cleans up its verified
 local VM. The receipt stays pending with the verification error. Restore the
 approved repository enrollment and GitHub access to retry runner cleanup.

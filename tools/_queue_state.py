@@ -1,22 +1,21 @@
 """Read-only evidence of local controller execution; never reserve the host."""
 
-import json
 import os
-import stat
 import subprocess
-from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from vm_runner.job_identity import valid_vm_name
 from vm_runner.state import (
-    local_receipt_matches_pointer,
+    absolute_state_directory,
     process_identity,
     process_matches_identity,
-    registered_local_receipt_path,
+    read_registered_local_receipt,
+    read_state_json,
+    require_stable_directory,
+    state_directory,
     valid_process_identity,
 )
 
-MAX_RECEIPT_BYTES = 1024 * 1024
 MAX_JOB_DIRECTORIES = 4096
 _UNKNOWN_PROCESS = object()
 _STATES = {
@@ -51,78 +50,6 @@ _OUTCOMES = {
     "success",
     "timed_out",
 }
-
-
-def _identity(info):
-    return info.st_dev, info.st_ino
-
-
-def _version(info):
-    return _identity(info), info.st_ctime_ns, info.st_mtime_ns, info.st_size
-
-
-@contextmanager
-def _directory(parent, name, *, owned=False, private=False):
-    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    try:
-        info = os.fstat(descriptor)
-        if owned and (info.st_uid != os.getuid() or info.st_mode & (0o077 if private else 0o022)):
-            raise ValueError("Unsafe state directory")
-        yield descriptor, info
-        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if not stat.S_ISDIR(current.st_mode) or _identity(current) != _identity(info):
-            raise ValueError("State directory changed")
-    finally:
-        os.close(descriptor)
-
-
-@contextmanager
-def _absolute_directory(path):
-    if path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts:
-        raise ValueError("Expected a canonical absolute state path")
-    with ExitStack() as stack:
-        descriptor, _ = stack.enter_context(_directory(None, "/"))
-        for part in path.parts[1:-1]:
-            descriptor, _ = stack.enter_context(_directory(descriptor, part))
-        yield stack.enter_context(_directory(descriptor, path.name, owned=True, private=True))
-
-
-def _read_json(directory, name, *, absent=False):
-    try:
-        initial = os.stat(name, dir_fd=directory, follow_symlinks=False)
-    except FileNotFoundError:
-        if absent:
-            return None
-        raise
-    if (
-        not stat.S_ISREG(initial.st_mode)
-        or initial.st_uid != os.getuid()
-        or initial.st_mode & 0o077
-        or initial.st_nlink != 1
-        or not 0 < initial.st_size <= MAX_RECEIPT_BYTES
-    ):
-        raise ValueError("Unsafe state file")
-    # O_NONBLOCK also prevents hanging if a regular file is replaced with a FIFO.
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    with os.fdopen(fd, "rb") as stream:
-        if _version(os.fstat(stream.fileno())) != _version(initial):
-            raise ValueError("State file changed before reading")
-        data = stream.read(MAX_RECEIPT_BYTES + 1)
-        if (
-            len(data) != initial.st_size
-            or _version(os.fstat(stream.fileno())) != _version(initial)
-            or _version(os.stat(name, dir_fd=directory, follow_symlinks=False)) != _version(initial)
-        ):
-            raise ValueError("State file changed while reading")
-    value = json.loads(data)
-    if not isinstance(value, dict):
-        raise ValueError("Invalid state document")
-    return value
-
-
-def _stable_directory(descriptor, initial):
-    if _version(os.fstat(descriptor)) != _version(initial):
-        raise ValueError("State directory entries changed while reading")
 
 
 def _positive_int(value):
@@ -170,8 +97,8 @@ def _summary(receipt):
 def _action_receipt(jobs, name):
     if not valid_vm_name(name):
         raise ValueError("Invalid job directory name")
-    with _directory(jobs, name, owned=True, private=True) as (descriptor, initial):
-        receipt = _read_json(descriptor, "receipt.json")
+    with state_directory(jobs, name, owned=True, private=True) as (descriptor, initial):
+        receipt = read_state_json(descriptor, "receipt.json")
         if receipt.get("name") != name:
             raise ValueError("Receipt directory identity differs")
         summary = _summary(receipt)
@@ -190,21 +117,7 @@ def _action_receipt(jobs, name):
             # Historical local diagnostics can have a terminal attempt number
             # without GitHub routing fields. They cannot identify a target run.
             raise ValueError("Invalid standalone receipt attempt")
-        _stable_directory(descriptor, initial)
-    return receipt, summary
-
-
-def _local_receipt(pointer, host):
-    # Validate the registered directory identity before inspecting an external result path.
-    path = registered_local_receipt_path(host, pointer)
-    with _absolute_directory(path.parent) as (descriptor, initial):
-        if pointer.get("directoryIdentity") != {"device": initial.st_dev, "inode": initial.st_ino}:
-            raise ValueError("Local receipt directory identity differs")
-        receipt = _read_json(descriptor, path.name)
-        if not local_receipt_matches_pointer(receipt, pointer, path):
-            raise ValueError("Local receipt does not match its pointer")
-        summary = _summary(receipt)
-        _stable_directory(descriptor, initial)
+        require_stable_directory(descriptor, initial)
     return receipt, summary
 
 
@@ -218,13 +131,13 @@ def observe_host(config, repository, run_id, attempt):
     uncertain = False
     try:
         host = config["host"]
-        with _absolute_directory(Path(host["state"])) as (state, state_initial):
-            pointer = _read_json(state, "local-job.json", absent=True)
+        with absolute_state_directory(Path(host["state"])) as (state, state_initial):
+            pointer = read_state_json(state, "local-job.json", absent=True)
             if pointer is not None:
-                receipt, summary = _local_receipt(pointer, host)
+                _, receipt = read_registered_local_receipt(host, pointer)
                 active.append(
                     dict(
-                        summary,
+                        _summary(receipt),
                         kind="local",
                         owner=_owner_status(
                             receipt.get("owner"),
@@ -233,7 +146,7 @@ def observe_host(config, repository, run_id, attempt):
                         ),
                     )
                 )
-            with _directory(state, "jobs", owned=True) as (jobs, jobs_initial):
+            with state_directory(state, "jobs", owned=True) as (jobs, jobs_initial):
                 names = sorted(os.listdir(jobs))
                 if len(names) > MAX_JOB_DIRECTORIES:
                     raise ValueError("Too many job directories for bounded diagnosis")
@@ -261,8 +174,8 @@ def observe_host(config, repository, run_id, attempt):
                                 owner=_owner_status(receipt.get("owner"), observations),
                             )
                         )
-                _stable_directory(jobs, jobs_initial)
-            _stable_directory(state, state_initial)
+                require_stable_directory(jobs, jobs_initial)
+            require_stable_directory(state, state_initial)
     except _READ_ERRORS:
         uncertain = True
 

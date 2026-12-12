@@ -6,14 +6,16 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .job_identity import local_job_lease
 
+MAX_RECEIPT_BYTES = 1024 * 1024
 LOCAL_RECEIPT_IDENTITY_FIELDS = ("schema", "name", "lease", "backend", "host", "owner")
 
 
@@ -62,16 +64,94 @@ def require_finished_actions(directory):
 
 
 def local_host_settings(host, provider):
-    if provider == "parallels":
-        return {key: host[key] for key in ("state", "prlctl")}
-    settings = {key: host[key] for key in ("state", "tart_home", "tart")}
-    if "tart_volume_uuid" in host:
+    keys = ("state", "prlctl") if provider == "parallels" else ("state", "tart_home", "tart")
+    settings = {key: host[key] for key in keys}
+    for key, value in settings.items():
+        if not Path(value).is_absolute():
+            raise ValueError(f"host.{key} must be absolute")
+    if provider == "tart" and "tart_volume_uuid" in host:
         settings["tart_volume_uuid"] = host["tart_volume_uuid"]
     return settings
 
 
-def registered_local_receipt_path(host, pointer):
-    """Validate the persisted pointer before opening an external result directory."""
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _version(info):
+    return _identity(info), info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+
+@contextmanager
+def state_directory(parent, name, *, owned=False, private=False):
+    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        info = os.fstat(descriptor)
+        if owned and (info.st_uid != os.getuid() or info.st_mode & (0o077 if private else 0o022)):
+            raise ValueError("Unsafe state directory")
+        yield descriptor, info
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISDIR(current.st_mode) or _identity(current) != _identity(info):
+            raise ValueError("State directory changed")
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def absolute_state_directory(path):
+    if path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts:
+        raise ValueError("Expected a canonical absolute state path")
+    with ExitStack() as stack:
+        descriptor, _ = stack.enter_context(state_directory(None, "/"))
+        for part in path.parts[1:-1]:
+            descriptor, _ = stack.enter_context(state_directory(descriptor, part))
+        yield stack.enter_context(state_directory(descriptor, path.name, owned=True, private=True))
+
+
+def read_state_json(directory, name, *, absent=False, maximum_bytes=MAX_RECEIPT_BYTES):
+    """Read one private JSON file through its directory and verify its identity."""
+    try:
+        initial = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        if absent:
+            return None
+        raise
+    if (
+        not stat.S_ISREG(initial.st_mode)
+        or initial.st_uid != os.getuid()
+        or initial.st_mode & 0o077
+        or initial.st_nlink != 1
+        or initial.st_size <= 0
+        or maximum_bytes is not None
+        and initial.st_size > maximum_bytes
+    ):
+        raise ValueError("Unsafe state file")
+    # O_NONBLOCK also prevents hanging if a regular file is replaced with a FIFO.
+    version = _version(initial)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        if _version(os.fstat(stream.fileno())) != version:
+            raise ValueError("State file changed before reading")
+        data = stream.read(initial.st_size + 1)
+        if (
+            len(data) != initial.st_size
+            or _version(os.fstat(stream.fileno())) != version
+            or _version(os.stat(name, dir_fd=directory, follow_symlinks=False)) != version
+        ):
+            raise ValueError("State file changed while reading")
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid state document")
+    return value
+
+
+def require_stable_directory(descriptor, initial):
+    if _version(os.fstat(descriptor)) != _version(initial):
+        raise ValueError("State directory entries changed while reading")
+
+
+def read_registered_local_receipt(host, pointer, *, maximum_bytes=MAX_RECEIPT_BYTES):
+    """Bind a registered result to the same directory and receipt during inspection."""
     name, lease, backend = pointer["name"], pointer["lease"], pointer["backend"]
     path = Path(pointer["path"])
     if (
@@ -88,18 +168,20 @@ def registered_local_receipt_path(host, pointer):
         or pointer["host"] != local_host_settings(host, backend)
     ):
         raise ValueError("Invalid local receipt pointer")
-    return path
-
-
-def local_receipt_matches_pointer(receipt, pointer, path):
-    if any(receipt[key] != pointer[key] for key in LOCAL_RECEIPT_IDENTITY_FIELDS):
-        return False
-    backend, profile = pointer["backend"], receipt["vmProfile"]
-    return (
-        receipt["receiptPath"] == str(path)
-        and profile.get("provider", "tart") == backend
-        and receipt["vmName"] == (profile["vm_name"] if backend == "parallels" else pointer["name"])
-    )
+    with absolute_state_directory(path.parent) as (directory, initial):
+        if pointer["directoryIdentity"] != {"device": initial.st_dev, "inode": initial.st_ino}:
+            raise ValueError("Local receipt directory identity differs")
+        receipt = read_state_json(directory, path.name, maximum_bytes=maximum_bytes)
+        profile = receipt["vmProfile"]
+        if (
+            any(receipt[key] != pointer[key] for key in LOCAL_RECEIPT_IDENTITY_FIELDS)
+            or receipt["receiptPath"] != str(path)
+            or profile.get("provider", "tart") != backend
+            or receipt["vmName"] != (profile["vm_name"] if backend == "parallels" else name)
+        ):
+            raise ValueError("Local receipt does not match its pointer")
+        require_stable_directory(directory, initial)
+    return path, receipt
 
 
 def digest_process_identity(identity):

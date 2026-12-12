@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from vm_runner import local
+from vm_runner import local, state
 from vm_runner.parallels import Parallels
 from vm_runner.state import Lease, write_json
 from vm_runner.vm import Runtime, TartVM
@@ -1239,20 +1239,57 @@ class LocalRecoveryTests(unittest.TestCase):
             self.recover()
         self.assertFalse(self.factories)
 
-    def test_symlink_or_nonprivate_receipt_is_not_followed(self):
+    def test_unsafe_registered_receipts_block_recovery_before_provider_use(self):
         retained = self.directory / "retained.json"
         self.path.rename(retained)
         self.path.symlink_to(retained)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "Invalid registered"):
             self.recover()
         self.path.unlink()
-        retained.rename(self.path)
+        os.link(retained, self.path)
+        with self.assertRaisesRegex(RuntimeError, "Invalid registered"):
+            self.recover()
+        retained.unlink()
         self.path.chmod(0o644)
-        with self.assertRaisesRegex(RuntimeError, "Unsafe local recovery path"):
+        with self.assertRaisesRegex(RuntimeError, "Invalid registered"):
             self.recover()
         self.assertFalse(self.factories)
         self.assertFalse(self.events)
         self.assertTrue(self.pointer.exists())
+
+    def test_registered_receipt_replaced_after_read_blocks_recovery(self):
+        original = state.read_state_json
+
+        def replace_after_read(directory, name, **options):
+            result = original(directory, name, **options)
+            write_json(self.path, dict(result, state="finished"))
+            return result
+
+        with (
+            patch.object(state, "read_state_json", side_effect=replace_after_read),
+            self.assertRaisesRegex(RuntimeError, "Invalid registered"),
+        ):
+            self.recover()
+        self.assertEqual(json.loads(self.path.read_bytes())["state"], "finished")
+        self.assertTrue(self.pointer.exists())
+        self.assertFalse(self.factories)
+        self.assertFalse(self.events)
+
+    def test_large_receipt_recovers_through_existing_host_state_ancestor_alias(self):
+        alias = self.root / "host-alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.host["state"] = str(alias / "state")
+        record = json.loads(self.pointer.read_bytes())
+        write_json(self.pointer, dict(record, host=self.host))
+        context = {"inventory": "x" * 1024**2}
+        write_json(self.path, dict(self.receipt, host=self.host, context=context))
+
+        self.recover()
+
+        recovered = json.loads(self.path.read_bytes())
+        self.assertEqual(recovered["state"], "finished")
+        self.assertEqual(recovered["context"], context)
+        self.assertFalse(self.pointer.exists())
 
     def test_parallels_recovery_recreates_recorded_provider_and_restores_exact_baseline(self):
         self.recover()

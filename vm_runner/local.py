@@ -28,12 +28,14 @@ from .state import (
     digest_process_identity,
     interruptible,
     local_host_settings,
-    local_receipt_matches_pointer,
     phase,
     process_identity,
     process_matches_identity,
-    registered_local_receipt_path,
+    read_registered_local_receipt,
+    read_state_json,
     require_finished_actions,
+    require_stable_directory,
+    state_directory,
     sync_directory,
     sync_parent_directories,
     valid_process_identity,
@@ -181,45 +183,17 @@ def collect_tart_directory(session, root, *, exclude=(), **options):
     return session.collect_tar([*command, "-C", session.guest, root], root=root, **options)
 
 
-def _owned_path(path, *, directory=False, private=False):
+def _owned_path(path, *, directory=False):
     info = path.lstat()
     expected = stat.S_ISDIR if directory else stat.S_ISREG
-    if not expected(info.st_mode) or info.st_uid != os.getuid() or private and info.st_mode & 0o077:
+    if (
+        not expected(info.st_mode)
+        or info.st_uid != os.getuid()
+        or directory
+        and info.st_mode & 0o077
+    ):
         raise RuntimeError("Unsafe local recovery path: " + str(path))
     return {"device": info.st_dev, "inode": info.st_ino}
-
-
-def _registered_local(host, pointer):
-    # The single execution lease permits at most one outstanding local job.
-    # Validate the pointer before opening anything outside the host state.
-    _owned_path(pointer, private=True)
-    record = json.loads(pointer.read_text())
-    try:
-        path = registered_local_receipt_path(host, record)
-        owner = record["owner"]
-        if (
-            any(
-                not Path(value).is_absolute()
-                for key, value in record["host"].items()
-                if key != "tart_volume_uuid"
-            )
-            or type(owner["pid"]) is not int
-            or owner["pid"] <= 0
-            or not valid_process_identity(
-                owner["identity"], allow_digest=record["backend"] == "tart"
-            )
-            or path.resolve() != path
-        ):
-            raise ValueError("Local registry identity mismatch")
-        if _owned_path(path.parent, directory=True, private=True) != record["directoryIdentity"]:
-            raise ValueError("Local receipt directory changed")
-        _owned_path(path, private=True)
-        receipt = json.loads(path.read_text())
-        if not local_receipt_matches_pointer(receipt, record, path):
-            raise ValueError("Local receipt does not match registry")
-    except (KeyError, TypeError, ValueError, AttributeError) as error:
-        raise RuntimeError("Invalid registered local receipt") from error
-    return path, receipt
 
 
 def _remove_local_pointer(pointer):
@@ -252,10 +226,30 @@ def recover_local(host):
     Recovery only cleans up; guest operations/results are never replayed or reused.
     """
     pointer = Path(host["state"]) / "local-job.json"
-    if not pointer.exists() and not pointer.is_symlink():
+    try:
+        pointer.lstat()
+    except FileNotFoundError:
         return
-    path, receipt = _registered_local(host, pointer)
-    owner = receipt["owner"]
+    try:
+        with state_directory(None, pointer.parent, owned=True, private=True) as (
+            directory,
+            initial,
+        ):
+            # Direct workspace receipts can include a large source inventory.
+            record = read_state_json(directory, pointer.name, maximum_bytes=None)
+            owner = record["owner"]
+            if (
+                type(owner["pid"]) is not int
+                or owner["pid"] <= 0
+                or not valid_process_identity(
+                    owner["identity"], allow_digest=record["backend"] == "tart"
+                )
+            ):
+                raise ValueError("Local registry identity mismatch")
+            path, receipt = read_registered_local_receipt(host, record, maximum_bytes=None)
+            require_stable_directory(directory, initial)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+        raise RuntimeError("Invalid registered local receipt") from error
     identity = process_identity(owner["pid"], require_observation=True)
     if process_matches_identity(identity, owner["identity"]):
         raise RuntimeError("Recorded local job owner is still alive")
@@ -309,9 +303,6 @@ def execute_job(
     if type(digest_owner_identity) is not bool or digest_owner_identity and provider != "tart":
         raise ValueError("Digesting the owner identity requires an explicit boolean and Tart")
     settings = local_host_settings(host, provider)
-    for key, value in settings.items():
-        if key != "tart_volume_uuid" and not Path(value).is_absolute():
-            raise ValueError(f"host.{key} must be absolute")
     if provider == "parallels":
         from .local_windows import WindowsSession, validate
 
@@ -366,7 +357,7 @@ def execute_job(
                 | {
                     "state": "registered",
                     "path": receipt["receiptPath"],
-                    "directoryIdentity": _owned_path(directory, directory=True, private=True),
+                    "directoryIdentity": _owned_path(directory, directory=True),
                 },
             )
             vm = None

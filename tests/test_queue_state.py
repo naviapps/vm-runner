@@ -226,6 +226,14 @@ class QueueStateTests(unittest.TestCase):
             self.assertEqual(self.observe()["status"], "unknown")
             probe.assert_not_called()
 
+    def test_large_local_receipt_is_unknown_to_bounded_observation(self):
+        pointer, receipt = self.local(context={"inventory": "x" * 1024**2})
+        before = (pointer.read_bytes(), receipt.read_bytes())
+        with patch.object(state, "_observed_process") as probe:
+            self.assertEqual(self.observe()["status"], "unknown")
+            probe.assert_not_called()
+        self.assertEqual((pointer.read_bytes(), receipt.read_bytes()), before)
+
     def test_missing_or_malformed_state_is_unknown(self):
         path = self.action()
         path.write_text("not JSON", encoding="utf-8")
@@ -246,7 +254,7 @@ class QueueStateTests(unittest.TestCase):
 
     def test_atomic_receipt_replacement_is_not_reported_as_stable(self):
         path = self.action()
-        original = state._read_json
+        original = state.read_state_json
 
         def replace_after_read(directory, name, **options):
             result = original(directory, name, **options)
@@ -256,7 +264,7 @@ class QueueStateTests(unittest.TestCase):
                 replacement.replace(path)
             return result
 
-        with patch.object(state, "_read_json", side_effect=replace_after_read):
+        with patch.object(state, "read_state_json", side_effect=replace_after_read):
             self.assertEqual(
                 self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
             )
