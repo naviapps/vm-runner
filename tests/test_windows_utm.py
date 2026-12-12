@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call
@@ -28,11 +29,12 @@ class UTMRunnerTests(unittest.TestCase):
                 exited = dict(record, phase="exited", returncode=0, **processes)
                 runner.request = Mock(side_effect=[absent, running, exited])
                 runner.start_monitor()
-                self.assertIsNone(runner.poll(deadline=100))
-                self.assertEqual(runner.poll(deadline=100), 0)
-                self.assertEqual(runner.poll(deadline=100), 0)
+                deadline = time.monotonic() + 5
+                self.assertIsNone(runner.poll(deadline=deadline))
+                self.assertEqual(runner.poll(deadline=deadline), 0)
+                self.assertEqual(runner.poll(deadline=deadline), 0)
                 self.assertEqual(
                     runner.request.call_args_list[1:],
-                    [call("status", deadline=100, user=False)] * 2,
+                    [call("status", deadline=deadline, user=False)] * 2,
                 )
                 self.assertEqual(machine.receipt["guestRunnerState"], exited)
