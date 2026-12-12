@@ -262,6 +262,18 @@ class SourcesTests(unittest.TestCase):
                 prepare(config, "test/consumer", "c" * 40, github, Path(temporary))
             github.request.assert_not_called()
 
+    def test_offline_source_pin_conflicts_fail_before_archive_intake(self):
+        revision = "a" * 40
+        cargo = self.lock(f"git+https://github.com/test/source.git?rev={revision}#{revision}")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "Cargo.lock").write_text(cargo)
+            (root / "tools").mkdir()
+            (root / "tools/tooling-sources.json").write_text(json.dumps({"test/source": "b" * 40}))
+            with self.assertRaisesRegex(ValueError, "Captured source pins conflict"):
+                validate_archive(root / "absent.zip", root, root / "verified.zip")
+            self.assertFalse((root / "verified.zip").exists())
+
     def test_tooling_enrollment_requires_valid_ids_and_consistent_cross_kind_identity(self):
         example = Path(__file__).resolve().parents[1] / "vm_runner/config.example.toml"
         base = load(example)

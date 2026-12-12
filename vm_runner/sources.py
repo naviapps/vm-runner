@@ -200,6 +200,20 @@ def _download_bundles(staging, sources, github, allowed, windows_x64_sdk_tooling
         pool.shutdown(wait=True, cancel_futures=True)
 
 
+def _remote_pins(github, repository, head, paths):
+    for path in paths:
+        document = github.request(f"repos/{repository}/contents/{path}?ref={head}")
+        if (
+            document.get("encoding") != "base64"
+            or not 0 <= document.get("size", -1) <= MAXIMUM_PIN_BYTES
+        ):
+            raise RuntimeError(path + " response is not a bounded source file")
+        content = base64.b64decode("".join(document["content"].split()), validate=True)
+        if len(content) != document["size"]:
+            raise RuntimeError(path + " source length differs")
+        yield path, content.decode("utf-8")
+
+
 @contextmanager
 def prepared(
     config,
@@ -213,40 +227,26 @@ def prepared(
 ):
     """Keep a frozen Windows upload independent of its retained archive path."""
     identity = config["repositories"][repository]
-    selections = [
-        (path, selection, resolver)
-        for path, (key, resolver) in SOURCE_PINS.items()
+    selections = {
+        path: selection
+        for path, (key, _) in SOURCE_PINS.items()
         if (selection := identity.get(key, {}))
-    ]
+    }
     if not selections:
         yield None, [], None
         return
     if not re.fullmatch(r"[a-f0-9]{40}", head):
         raise RuntimeError("Source job must have an exact Git commit")
-    sources = {}
     allowed = {}
-    for _, selection, _ in selections:
+    for selection in selections.values():
         for name, expected in selection.items():
-            if name in allowed and allowed[name] != expected:
+            if allowed.setdefault(name, expected) != expected:
                 raise RuntimeError("Dependency repository identity conflicts")
-            allowed[name] = expected
-    for path, selection, resolver in selections:
-        document = github.request(f"repos/{repository}/contents/{path}?ref={head}")
-        if (
-            document.get("encoding") != "base64"
-            or not 0 <= document.get("size", -1) <= MAXIMUM_PIN_BYTES
-        ):
-            raise RuntimeError(path + " response is not a bounded source file")
-        content = base64.b64decode("".join(document["content"].split()), validate=True)
-        if len(content) != document["size"]:
-            raise RuntimeError(path + " source length differs")
-        for source in resolver(content.decode("utf-8"), selection):
-            previous = sources.get(source["repository"])
-            if previous and previous != source:
-                raise RuntimeError(
-                    "Dependency manifests require one immutable revision per repository"
-                )
-            sources[source["repository"]] = source
+    sources, _ = _resolve_pins(
+        _remote_pins(github, repository, head, selections),
+        allowlists=selections,
+        conflict=RuntimeError("Dependency manifests require one immutable revision per repository"),
+    )
     if windows_x64_sdk_tooling and windows_x64_sdk_tooling["repository"] not in sources:
         raise RuntimeError("Windows x64 SDK tooling requires a captured tooling source")
     archive = directory / "sources.zip"
@@ -275,15 +275,15 @@ def prepare(config, repository, head, github, directory, *, windows_x64_sdk_tool
         return archive, manifest
 
 
-def _archive_pins(pins):
+def _resolve_pins(pins, *, allowlists=None, conflict=None):
     expected, required = {}, set()
     for name, content in pins:
         key, resolver = SOURCE_PINS[name]
-        for source in resolver(content):
+        allowed = None if allowlists is None else allowlists[name]
+        for source in resolver(content, allowed):
             repository = source["repository"]
-            if repository in expected and expected[repository] != source:
-                raise ValueError("Captured source pins conflict")
-            expected[repository] = source
+            if expected.setdefault(repository, source) != source:
+                raise conflict or ValueError("Captured source pins conflict")
             if key == "tooling_sources":
                 required.add(repository)
     return expected, required
@@ -340,7 +340,7 @@ def _offline_git(*options, path, timeout, error, metadata_only=False):
 
 def validate_archive(archive, captured, destination, *, maximum_bytes=MAXIMUM_BYTES):
     """Freeze offline bundles and verify the captured pins before any VM operation."""
-    expected, required = _archive_pins(_captured_pins(captured))
+    expected, required = _resolve_pins(_captured_pins(captured))
     with staged_output(destination, prefix=".source-intake-") as staged:
         descriptor = os.open(archive, os.O_RDONLY | os.O_NONBLOCK)
         try:

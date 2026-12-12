@@ -13,9 +13,9 @@ from .sources import (
     MAXIMUM_PIN_BYTES,
     SOURCE_PINS,
     SOURCE_REF,
-    _archive_pins,
     _export_bundle,
     _offline_git,
+    _resolve_pins,
     _verify_archive,
     _write_archive,
     bundle,
@@ -112,7 +112,7 @@ def _prepare(workspace, repositories, output, *, fetch=False, cargo_only=False):
         raise ValueError("Source archive output must be outside the workspace and dependencies")
     pins = _read_pins(workspace, cargo_only=cargo_only)
     # Match text-mode reads while comparing raw bytes for the final drift check.
-    expected, required = _archive_pins(
+    expected, required = _resolve_pins(
         (name, data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
         for name, data in pins.items()
     )
