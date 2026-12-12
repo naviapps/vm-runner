@@ -1460,7 +1460,10 @@ class Parallels:
         python = transport_python(self.profile)
         source = base64.b64encode(WINDOWS_ARCHIVE.encode()).decode()
         # PowerShell 5's native argument binder strips embedded double quotes.
-        bootstrap = "exec(__import__('base64').b64decode('" + source + "'))"
+        # Keep the actual exception within the retained stderr budget.
+        bootstrap = (
+            f"import sys;sys.tracebacklimit=0;exec(__import__('base64').b64decode('{source}'))"
+        )
         script = (
             "& "
             + quote(python)

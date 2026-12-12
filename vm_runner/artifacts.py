@@ -58,19 +58,27 @@ if not files:
 files = dict(sorted(files.items()))
 
 def identity(info):
-    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return (
+        info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_size,
+        info.st_mtime_ns, getattr(info, "st_birthtime_ns", None),
+    )
 
-def verify_source(name, observed):
-    if identity(observed) != identity(files[name]):
+def verify_source(name, observed, expected, *, same_interface=True):
+    # Windows can report different permission bits and ctime for a path and its fd.
+    if identity(observed) != identity(expected) or same_interface and (
+        observed.st_mode != expected.st_mode or observed.st_ctime_ns != expected.st_ctime_ns
+    ):
         raise RuntimeError(f"Guest artifact content changed during collection: {name!r}")
 
 def content_digest(name, destination=None):
     path = root / name
-    verify_source(name, checked(path))
+    expected = files[name]
+    verify_source(name, checked(path), expected)
     digest = hashlib.sha256()
-    remaining = files[name].st_size
+    remaining = expected.st_size
     with path.open("rb") as stream:
-        verify_source(name, os.fstat(stream.fileno()))
+        opened = os.fstat(stream.fileno())
+        verify_source(name, opened, expected, same_interface=False)
         while remaining and (chunk := stream.read(min(chunk_size, remaining))):
             remaining -= len(chunk)
             digest.update(chunk)
@@ -78,8 +86,8 @@ def content_digest(name, destination=None):
                 destination.write(chunk)
         if remaining or stream.read(1):
             raise RuntimeError(f"Guest artifact size changed during collection: {name!r}")
-        verify_source(name, os.fstat(stream.fileno()))
-    verify_source(name, checked(path))
+        verify_source(name, os.fstat(stream.fileno()), opened)
+    verify_source(name, checked(path), expected)
     return digest.digest()
 
 content_prefix = b"navi-ci-artifacts-v1:"
@@ -159,8 +167,8 @@ with archive_stream as stream:
                 info.compress_type = archive.compression
                 with archive.open(info, "w") as destination:
                     written[name] = content_digest(name, destination)
-            for name in files:
-                verify_source(name, checked(root / name))
+            for name, expected in files.items():
+                verify_source(name, checked(root / name), expected)
             marker = content_marker(written)
             if legacy_marker is not None and marker != legacy_marker:
                 raise RuntimeError("Artifact cache source or ownership changed")

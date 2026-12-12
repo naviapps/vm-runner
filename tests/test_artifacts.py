@@ -10,6 +10,7 @@ import zipfile
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from vm_runner.artifacts import MAXIMUM_BYTES, WINDOWS_ARCHIVE, copy_with_digest, store_chunks
@@ -107,6 +108,39 @@ class GuestArchiveTests(unittest.TestCase):
         replay = self.archive(limit)
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertEqual(replay.stdout, receipt.getvalue())
+
+    def test_artifact_metadata_can_differ_between_a_path_and_open_descriptor(self):
+        content = b"native Windows output"
+        source = self.root / "result.exe"
+        source.write_bytes(content)
+        source.chmod(0o700)
+        fstat = os.fstat
+
+        def descriptor_metadata(descriptor):
+            info = fstat(descriptor)
+            return SimpleNamespace(
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+                st_mode=info.st_mode & ~0o111,
+                st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns,
+                st_ctime_ns=info.st_ctime_ns + 1,
+                st_birthtime_ns=getattr(info, "st_birthtime_ns", None),
+            )
+
+        argv = ["guest", str(self.root), str(self.output), "65536"]
+        with patch.object(sys, "argv", argv), patch.object(os, "fstat", descriptor_metadata):
+            for _ in range(2):
+                receipt = io.StringIO()
+                with patch.object(sys, "stdout", receipt):
+                    exec(WINDOWS_ARCHIVE, {})
+                packed = self.output.read_bytes()
+                self.assertEqual(
+                    json.loads(receipt.getvalue()),
+                    {"bytes": len(packed), "sha256": hashlib.sha256(packed).hexdigest()},
+                )
+        with zipfile.ZipFile(self.output) as archive:
+            self.assertEqual(archive.read("result.exe"), content)
 
     def test_zip_footer_stays_within_output_limit(self):
         (self.root / "result.bin").write_bytes(b"x")
