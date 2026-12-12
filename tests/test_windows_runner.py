@@ -1,0 +1,798 @@
+import base64
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from tests._git_fixtures import git_line
+from vm_runner import windows_local_guest as local_guest
+from vm_runner import windows_runner_guest as guest
+from vm_runner.parallels import RUNNER_SOURCE, Parallels, WindowsRunner
+
+
+class RunnerTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.receipt = {"name": "vm-runner-fixture"}
+        self.log = io.BytesIO()
+        profile = {"vm_id": "fixture", "tools_root": r"C:\tools", "work_root": r"C:\work"}
+        self.vm = Parallels(
+            {"prlctl": "never-execute"}, profile, self.receipt, Mock(), io.BytesIO()
+        )
+        self.vm.verify = Mock()
+        self.directory = r"C:\work\vm-runner-fixture"
+        self.calls = []
+        self.state = None
+        self.failure = None
+        self.drop_before_start = 0
+        self.startups = 0
+        self.absent = False
+        self.clock = 0
+        self.addCleanup(patch.stopall)
+        patch("vm_runner.parallels.time.monotonic", side_effect=lambda: self.clock).start()
+        patch("vm_runner.parallels.time.sleep", side_effect=self.advance).start()
+        self.vm.powershell = Mock(side_effect=self.transport)
+
+        # These existing tests isolate the one-shot launch/log protocol and its
+        # state guards; the real streaming carrier is covered independently.
+        def snapshot(runner, *, deadline=None):
+            state = runner.request("status", deadline=deadline)
+            runner._accept_state(state)
+            return state
+
+        patch.object(WindowsRunner, "start_monitor").start()
+        patch.object(WindowsRunner, "_monitor_snapshot", snapshot).start()
+
+    def advance(self, seconds):
+        self.clock += seconds
+
+    def transport(self, script, **options):
+        spec = json.loads(options["input"])
+        action = spec["action"]
+        self.calls.append((action, script, options))
+        if action == "launch":
+            self.assertNotIn("jit-secret-fixture", script)
+            self.assertNotIn("jit-secret-fixture", options.get("env", {}))
+            self.assertEqual(spec["secret"], "jit-secret-fixture")
+            self.assertEqual(
+                spec["sourceSHA256"], hashlib.sha256(spec["source"].encode()).hexdigest()
+            )
+            if self.drop_before_start:
+                self.drop_before_start -= 1
+                raise subprocess.CalledProcessError(255, ["rpc"])
+            if self.state is None:
+                self.startups += 1
+                self.state = {
+                    "nonce": spec["nonce"],
+                    "sourceSHA256": spec["sourceSHA256"],
+                    "phase": "running",
+                    "supervisor": {"pid": 10, "created": 100},
+                    "runner": {"pid": 11, "created": 101},
+                }
+            if self.failure is not None:
+                raise self.failure
+            return Mock(stdout=b"")
+        if action == "status":
+            state = dict(self.state or spec, phase="absent") if self.absent else self.state
+            return Mock(stdout=json.dumps(state).encode())
+        if action == "logs":
+            content = b"owned runner output\r\n"
+            return Mock(
+                stdout=json.dumps(
+                    {
+                        "offset": spec["offset"],
+                        "size": len(content),
+                        "truncated": False,
+                        "data": base64.b64encode(content[spec["offset"] :]).decode(),
+                    }
+                ).encode()
+            )
+        self.fail("Unexpected runner mutation")
+
+    def launch(self):
+        return self.vm.launch_runner(self.directory, "jit-secret-fixture", self.log)
+
+    def test_acknowledged_launch_returns_guest_handle_without_host_pid(self):
+        process = self.launch()
+        self.assertIsInstance(process, WindowsRunner)
+        self.assertFalse(hasattr(process, "pid"))
+        self.assertFalse(hasattr(process, "terminate"))
+        self.assertIsNone(process.poll())
+        self.assertEqual(self.receipt["guestRunnerLaunch"], "acknowledged")
+        self.assertEqual(self.receipt["guestRunnerState"], self.state)
+        self.assertEqual([call[0] for call in self.calls], ["launch", "status", "status"])
+        self.assertNotIn("jit-secret-fixture", json.dumps(self.receipt))
+
+    def test_lost_ack_pipe_and_timeout_resubmit_identical_claim_without_second_start(self):
+        failures = (
+            subprocess.CalledProcessError(255, ["rpc"], output=b"secret response"),
+            BrokenPipeError("sensitive input"),
+            subprocess.TimeoutExpired("rpc", 30),
+        )
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                self.receipt.pop("guestRunner", None)
+                self.state, self.startups = None, 0
+                self.failure = failure
+                self.calls.clear()
+                process = self.launch()
+                self.assertIsNone(process.poll())
+                launches = [call for call in self.calls if call[0] == "launch"]
+                self.assertEqual(len(launches), 3)
+                self.assertEqual(self.startups, 1)
+                self.assertTrue(
+                    all(call[2]["input"] == launches[0][2]["input"] for call in launches)
+                )
+                self.assertEqual(self.receipt["guestRunnerLaunch"], "unacknowledged")
+                self.assertNotIn("sensitive", json.dumps(self.receipt))
+
+    def test_ambiguous_absent_start_is_bounded_and_refuses_a_second_launch(self):
+        self.failure = subprocess.CalledProcessError(255, ["rpc"])
+        self.absent = True
+        self.drop_before_start = 3
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            self.launch()
+        self.assertEqual(self.clock, 62)
+        self.assertEqual(self.startups, 0)
+        self.assertEqual(sum(call[0] == "launch" for call in self.calls), 3)
+        self.assertIsInstance(self.vm.process, WindowsRunner)
+        with self.assertRaisesRegex(RuntimeError, "unclaimed"):
+            self.launch()
+        self.assertEqual(sum(call[0] == "launch" for call in self.calls), 3)
+
+    def test_dropped_launch_before_guest_body_recovers_same_nonce(self):
+        self.drop_before_start = 1
+        process = self.launch()
+        self.assertIsNone(process.poll())
+        launches = [call for call in self.calls if call[0] == "launch"]
+        self.assertEqual(len(launches), 2)
+        self.assertEqual(self.startups, 1)
+        self.assertEqual(launches[0][2]["input"], launches[1][2]["input"])
+        self.assertEqual(self.receipt["guestRunnerLaunchRequests"], 2)
+
+    def test_lost_acknowledged_reply_is_resubmitted_then_confirms_same_process(self):
+        normal = self.vm.powershell.side_effect
+
+        def lose_first_ack(script, **options):
+            result = normal(script, **options)
+            if len(self.calls) == 1:
+                raise subprocess.CalledProcessError(255, ["lost-ack"])
+            return result
+
+        self.vm.powershell.side_effect = lose_first_ack
+        process = self.launch()
+        self.assertIsNone(process.poll())
+        self.assertEqual(self.startups, 1)
+        self.assertEqual(self.receipt["guestRunnerLaunchRequests"], 2)
+
+    def test_policy_launch_failure_does_not_resubmit(self):
+        self.vm.powershell.side_effect = subprocess.CalledProcessError(1, ["denied"])
+        with self.assertRaisesRegex(RuntimeError, "ownership inspection failed"):
+            self.launch()
+        self.vm.powershell.assert_called_once()
+
+    def test_launch_and_confirmation_share_bounded_budgets(self):
+        self.drop_before_start = 3
+        self.absent = True
+        normal = self.vm.powershell.side_effect
+
+        def timeout(script, **options):
+            if json.loads(options["input"])["action"] == "launch":
+                self.advance(options["timeout"])
+                raise subprocess.TimeoutExpired("rpc", options["timeout"])
+            return normal(script, **options)
+
+        self.vm.powershell.side_effect = timeout
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            self.launch()
+        self.assertEqual(self.clock, 90)
+        self.assertEqual(self.receipt["guestRunnerLaunchRequests"], 1)
+
+    def test_reads_retry_only_transport_errors_and_fail_after_three(self):
+        process = self.launch()
+        healthy = Mock(stdout=json.dumps(self.state).encode())
+        self.vm.powershell.side_effect = [
+            subprocess.CalledProcessError(255, ["rpc"]),
+            subprocess.TimeoutExpired("rpc", 10),
+            healthy,
+        ]
+        self.assertIsNone(process.poll())
+        self.vm.powershell.reset_mock()
+        self.vm.powershell.side_effect = subprocess.CalledProcessError(
+            255, ["rpc"], output=b"private"
+        )
+        with self.assertRaisesRegex(RuntimeError, "inspection failed"):
+            process.poll()
+        self.assertEqual(self.vm.powershell.call_count, 3)
+        self.vm.powershell.reset_mock()
+        self.vm.powershell.side_effect = subprocess.CalledProcessError(1, ["rpc"])
+        with self.assertRaises(RuntimeError):
+            process.poll()
+        self.assertEqual(self.vm.powershell.call_count, 1)
+
+    def test_changed_nonce_source_process_and_missing_owner_fail_closed(self):
+        process = self.launch()
+        original = self.state
+        for changed in (
+            {"nonce": "foreign"},
+            {"sourceSHA256": "changed"},
+            {"runner": {"pid": 11, "created": 999}},
+            {"phase": "lost"},
+            {"phase": "failed"},
+            {"phase": "absent"},
+        ):
+            with self.subTest(change=changed):
+                self.state = dict(original, **changed)
+                with self.assertRaises(RuntimeError):
+                    process.poll()
+        self.assertEqual(sum(call[0] == "launch" for call in self.calls), 1)
+
+    def test_actual_runner_exit_and_logs_are_retained_separately(self):
+        process = self.launch()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            process.wait(timeout=2)
+        self.state.update(phase="exited", returncode=7)
+        self.assertEqual(process.poll(), 7)
+        self.assertEqual(process.wait(timeout=1), 7)
+        process.collect_logs()
+        process.collect_logs()
+        self.assertEqual(self.log.getvalue(), b"owned runner output\r\n")
+        self.assertEqual(self.receipt["guestRunnerState"]["returncode"], 7)
+        self.assertEqual(self.receipt["guestRunnerLog"]["bytes"], len(self.log.getvalue()))
+        self.state["returncode"] = 0
+        with self.assertRaisesRegex(RuntimeError, "terminal state changed"):
+            process.poll()
+
+    def test_handle_uses_its_pinned_source_for_later_reads(self):
+        process = self.launch()
+        with patch.object(
+            RUNNER_SOURCE.__class__, "read_bytes", side_effect=AssertionError("source drift")
+        ):
+            self.assertIsNone(process.poll())
+
+    def test_launch_failure_state_is_not_replayed(self):
+        normal = self.vm.powershell.side_effect
+
+        def failed_start(script, **options):
+            result = normal(script, **options)
+            if json.loads(options["input"])["action"] == "launch":
+                self.state["phase"] = "failed"
+            return result
+
+        self.vm.powershell.side_effect = failed_start
+        with self.assertRaisesRegex(RuntimeError, "during launch"):
+            self.launch()
+        self.assertEqual(sum(call[0] == "launch" for call in self.calls), 1)
+
+
+class SourceOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.spec = {
+            "work": str(self.root / "work"),
+            "workspace": str(self.root / "workspace"),
+            "lease": "owned-transfer",
+        }
+        for key in ("work", "workspace"):
+            directory = Path(self.spec[key])
+            directory.mkdir()
+            (directory / "lease.json").write_text(json.dumps({"lease": self.spec["lease"]}))
+
+    def snapshot(self):
+        return {
+            path.relative_to(self.root): path.read_bytes()
+            for path in self.root.rglob("*")
+            if path.is_file()
+        }
+
+    def test_exact_both_directory_leases_are_verified_read_only_by_guest_protocol(self):
+        before = self.snapshot()
+        with (
+            patch.object(local_guest.sys, "argv", ["guest"]),
+            patch.object(
+                local_guest.sys,
+                "stdin",
+                io.StringIO(json.dumps(self.spec | {"action": "source-owned"})),
+            ),
+            patch.object(local_guest.sys, "stdout", io.StringIO()) as output,
+        ):
+            self.assertEqual(local_guest.main(), 0)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_guest_protocol_keeps_failed_ownership_evidence_private(self):
+        marker = Path(self.spec["workspace"]) / "lease.json"
+        marker.write_text(" " * 16384 + json.dumps({"lease": self.spec["lease"]}))
+        before = self.snapshot()
+        with (
+            patch.object(
+                local_guest.sys,
+                "stdin",
+                io.StringIO(json.dumps(self.spec | {"action": "source-owned"})),
+            ),
+            patch.object(local_guest.sys, "stderr", io.StringIO()) as errors,
+        ):
+            self.assertEqual(local_guest.main(), 1)
+        self.assertEqual(errors.getvalue(), "Source directory ownership changed\n")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_either_directory_requires_exact_lease_record(self):
+        for key in ("work", "workspace"):
+            marker = Path(self.spec[key]) / "lease.json"
+            original = marker.read_bytes()
+            for value in ({"lease": "foreign"}, {"lease": self.spec["lease"], "foreign": True}):
+                marker.write_text(json.dumps(value))
+                before = self.snapshot()
+                with (
+                    self.subTest(directory=key, value=value),
+                    self.assertRaisesRegex(ValueError, "ownership changed"),
+                ):
+                    local_guest.source_owned(self.spec)
+                self.assertEqual(self.snapshot(), before)
+            marker.write_bytes(original)
+
+    def test_missing_lease_record_is_not_recreated(self):
+        marker = Path(self.spec["workspace"]) / "lease.json"
+        marker.unlink()
+        before = self.snapshot()
+        with self.assertRaises(FileNotFoundError):
+            local_guest.source_owned(self.spec)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_link_reparse_and_hardlinked_control_paths_are_rejected(self):
+        original = Path.lstat
+        changes = [
+            (self.root, {"st_file_attributes": stat.FILE_ATTRIBUTE_REPARSE_POINT}),
+            (Path(self.spec["work"]), {"st_file_attributes": stat.FILE_ATTRIBUTE_REPARSE_POINT}),
+            (Path(self.spec["workspace"]), {"st_mode": stat.S_IFLNK | 0o777}),
+            (
+                Path(self.spec["workspace"]) / "lease.json",
+                {"st_file_attributes": stat.FILE_ATTRIBUTE_REPARSE_POINT},
+            ),
+            (Path(self.spec["work"]) / "lease.json", {"st_mode": stat.S_IFLNK | 0o777}),
+            (Path(self.spec["work"]) / "lease.json", {"st_nlink": 2}),
+        ]
+        before = self.snapshot()
+        for target, changed in changes:
+
+            def lstat(path, *args, **options):
+                metadata = original(path, *args, **options)
+                if path == target:
+                    return SimpleNamespace(
+                        **(
+                            {
+                                "st_mode": metadata.st_mode,
+                                "st_nlink": metadata.st_nlink,
+                                "st_file_attributes": getattr(metadata, "st_file_attributes", 0),
+                            }
+                            | changed
+                        )
+                    )
+                return metadata
+
+            with (
+                self.subTest(path=target, changed=changed),
+                patch.object(Path, "lstat", lstat),
+                self.assertRaisesRegex(ValueError, "Unsafe source transfer"),
+            ):
+                local_guest.source_owned(self.spec)
+        self.assertEqual(self.snapshot(), before)
+
+
+class SourceSetupTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        for name in ("runner", "work", "workspace"):
+            (self.root / name).mkdir()
+        self.spec = {
+            "directory": str(self.root / "runner"),
+            "work": str(self.root / "work"),
+            "workspace": str(self.root / "workspace"),
+            "lease": "owned-source-transfer",
+            "bytes": 123,
+            "sha256": "b" * 64,
+            "git": r"C:\tools\git\cmd\git.exe",
+        }
+        for name in ("work", "workspace"):
+            (self.root / name / "lease.json").write_text(json.dumps({"lease": self.spec["lease"]}))
+        (self.root / "workspace/.source-upload.json").write_text(
+            json.dumps({key: self.spec[key] for key in ("lease", "bytes", "sha256")})
+        )
+        self.bundle = self.root / "workspace/0.bundle"
+        self.bundle.write_bytes(b"immutable bundle fixture")
+        self.item = {
+            "bundle": "0.bundle",
+            "revision": "c" * 40,
+            "sha256": hashlib.sha256(self.bundle.read_bytes()).hexdigest(),
+            "url": "https://github.com/example/private.git",
+        }
+        (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
+        self.clones = 0
+
+        def git(command, **options):
+            if "clone" in command:
+                self.clones += 1
+                Path(command[-1]).mkdir()
+                return Mock(returncode=0, stdout=b"")
+            return Mock(returncode=0, stdout=self.item["revision"].encode())
+
+        self.real_run = guest.subprocess.run
+        self.native = patch.object(guest.subprocess, "run", side_effect=git).start()
+        self.addCleanup(patch.stopall)
+
+    def test_source_records_never_publish_partial_json(self):
+        original_dump = guest.json.dump
+        observations = []
+
+        def publishing(value, output):
+            record = "owner" if "work" in value else "complete"
+            output.write("{")
+            output.flush()
+            calls = self.native.call_count
+            try:
+                result = guest.prepare_sources(self.spec)
+            except json.JSONDecodeError:
+                result = "partial JSON observed"
+            observations.append((record, result, self.native.call_count - calls))
+            output.seek(0)
+            original_dump(value, output)
+
+        with patch.object(guest.json, "dump", side_effect=publishing):
+            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        self.assertEqual(
+            observations,
+            [
+                ("owner", {"pending": True}, 0),
+                ("complete", {"pending": True}, 0),
+            ],
+        )
+        self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        self.assertEqual(self.clones, 1)
+
+    def test_repeat_setup_verifies_completed_upload_and_never_reclones(self):
+        self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        self.assertEqual(self.clones, 1)
+        self.assertFalse((self.root / "workspace").exists())
+        self.assertTrue((self.root / "runner/sources/manifest.json").exists())
+        (self.root / "runner/gitconfig").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "Completed source setup changed"):
+            guest.prepare_sources(self.spec)
+
+    def test_setup_only_acknowledges_the_bare_mirrors_pinned_head(self):
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("The source mirror fixture requires Git")
+        self.spec["git"] = git
+        origin = self.root / "origin"
+        origin.mkdir()
+
+        def run(*arguments, repository=origin):
+            return git_line(repository, *arguments, executable=git)
+
+        with patch.object(guest.subprocess, "run", self.real_run):
+            run("init", "--initial-branch=ci-source")
+            for message in ("first", "pinned"):
+                run("commit", "--allow-empty", "--no-gpg-sign", "-m", message)
+            revision = run("rev-parse", "HEAD")
+            # A valid local archive can advertise only HEAD.
+            run("bundle", "create", str(self.bundle), "HEAD")
+            self.item.update(
+                revision=revision, sha256=hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+            )
+            (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
+            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+            mirror = self.root / "runner/sources/0.git"
+            self.assertEqual(run("rev-parse", "HEAD", repository=mirror), revision)
+            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+            recorded = {
+                path: path.read_bytes()
+                for path in (
+                    self.root / "runner/gitconfig",
+                    self.root / "runner/.source-setup/complete.json",
+                )
+            }
+            run("update-ref", "--no-deref", "HEAD", run("rev-parse", "HEAD~1"), repository=mirror)
+            self.assertEqual(run("rev-parse", revision + "^{commit}", repository=mirror), revision)
+            with self.assertRaisesRegex(ValueError, "Source mirror revision differs"):
+                guest.prepare_sources(self.spec)
+            with (
+                patch.dict(os.environ, {"GIT_DIR": str(origin / ".git")}),
+                self.assertRaisesRegex(ValueError, "Source mirror revision differs"),
+            ):
+                guest.prepare_sources(self.spec)
+            self.assertEqual(
+                run("rev-parse", "HEAD", repository=mirror), run("rev-parse", "HEAD~1")
+            )
+            self.assertEqual({path: path.read_bytes() for path in recorded}, recorded)
+
+    def test_partial_setup_claim_never_executes_git_or_moves_sources(self):
+        control = self.root / "runner/.source-setup"
+        control.mkdir()
+        self.assertEqual(guest.prepare_sources(self.spec), {"pending": True})
+        self.native.assert_not_called()
+        self.assertTrue((self.root / "workspace").exists())
+        (control / "owner.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "ownership changed"):
+            guest.prepare_sources(self.spec)
+        self.native.assert_not_called()
+
+    def test_bundle_corruption_retains_partial_claim_without_retrying_clone(self):
+        self.bundle.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "checksum changed"):
+            guest.prepare_sources(self.spec)
+        self.assertEqual(guest.prepare_sources(self.spec), {"pending": True})
+        self.native.assert_not_called()
+
+    def test_wrong_lease_and_revision_fail_before_completion(self):
+        (self.root / "workspace/lease.json").write_text('{"lease":"foreign"}')
+        with self.assertRaisesRegex(ValueError, "ownership or digest changed"):
+            guest.prepare_sources(self.spec)
+        self.native.assert_not_called()
+
+    def test_mirror_revision_mismatch_cannot_publish_git_configuration(self):
+        def git(command, **options):
+            if "clone" in command:
+                Path(command[-1]).mkdir()
+            return Mock(returncode=0, stdout=b"d" * 40)
+
+        self.native.side_effect = git
+        with self.assertRaisesRegex(ValueError, "revision differs"):
+            guest.prepare_sources(self.spec)
+        self.assertFalse((self.root / "runner/gitconfig").exists())
+        self.assertFalse((self.root / "runner/.source-setup/complete.json").exists())
+        calls = self.native.call_count
+        self.assertEqual(guest.prepare_sources(self.spec), {"pending": True})
+        self.assertEqual(self.native.call_count, calls)
+
+
+class GuestRunnerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name).resolve() / "owned"
+        self.directory.mkdir()
+        (self.directory / "run.cmd").write_text("@echo fixture")
+        source = RUNNER_SOURCE.read_text()
+        self.spec = {
+            "directory": str(self.directory),
+            "nonce": "owned-nonce",
+            "sourceSHA256": hashlib.sha256(source.encode()).hexdigest(),
+        }
+        self.source = source
+
+    def prepare(self):
+        control = self.directory / ".runner-control"
+        control.mkdir()
+        (control / "owner.json").write_text(json.dumps(guest.owner(self.spec)))
+        (control / "supervisor.py").write_text(self.source)
+        return control
+
+    def test_launch_is_exclusive_detached_and_jit_is_only_in_anonymous_pipe(self):
+        child = Mock(stdin=Mock())
+        with (
+            patch.object(guest.subprocess, "DETACHED_PROCESS", 8, create=True),
+            patch.object(guest.subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000, create=True),
+            patch.object(guest.subprocess, "Popen", return_value=child) as launch,
+        ):
+            guest.launch(dict(self.spec, source=self.source, secret="ephemeral-jit"))
+            self.assertEqual(launch.call_args.kwargs["creationflags"], 0x01000008)
+            self.assertNotIn("ephemeral-jit", repr(launch.call_args))
+            child.stdin.write.assert_called_once()
+            self.assertEqual(
+                json.loads(child.stdin.write.call_args.args[0])["secret"], "ephemeral-jit"
+            )
+            child.stdin.close.assert_called_once()
+            before = {
+                p: (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in self.directory.rglob("*")
+                if p.is_file()
+            }
+            guest.launch(dict(self.spec, source=self.source, secret="ephemeral-jit"))
+            self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
+            launch.assert_called_once()
+        for path in self.directory.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"ephemeral-jit", path.read_bytes())
+
+    def test_supervisor_records_child_exit_and_restores_power_without_logging_secret(self):
+        control = self.prepare()
+        child = Mock(pid=22)
+        child.wait.return_value = 7
+        kernel = Mock()
+        inherited = {}
+
+        def create(*args, **kwargs):
+            inherited.update(kwargs["env"])
+            return child
+
+        with (
+            patch.object(guest.ctypes, "WinDLL", return_value=kernel, create=True),
+            patch.object(guest.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True),
+            patch.object(
+                guest,
+                "identity",
+                side_effect=[{"pid": 21, "created": 1}, {"pid": 22, "created": 2}],
+            ),
+            patch.dict("os.environ", {"SystemRoot": r"C:\Windows"}),
+            patch.object(guest.subprocess, "Popen", side_effect=create) as launch,
+        ):
+            guest.supervise(dict(self.spec, secret="ephemeral-jit"))
+        self.assertEqual(guest.read_json(control / "state.json")["returncode"], 7)
+        self.assertNotIn("ephemeral-jit", (control / "state.json").read_text())
+        self.assertNotIn("ephemeral-jit", repr(launch.call_args.args))
+        self.assertNotIn("ACTIONS_RUNNER_INPUT_JITCONFIG", launch.call_args.kwargs["env"])
+        self.assertEqual(inherited["ACTIONS_RUNNER_INPUT_JITCONFIG"], "ephemeral-jit")
+        self.assertEqual(launch.call_args.kwargs["creationflags"], 0x08000000)
+        self.assertEqual(kernel.SetThreadExecutionState.call_args_list[-1].args, (0x80000000,))
+
+    def test_failed_native_start_is_recorded_and_never_repeated(self):
+        control = self.prepare()
+        with (
+            patch.object(guest.ctypes, "WinDLL", return_value=Mock(), create=True),
+            patch.object(guest.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True),
+            patch.object(guest, "identity", return_value={"pid": 21, "created": 1}),
+            patch.dict("os.environ", {"SystemRoot": r"C:\Windows"}),
+            patch.object(
+                guest.subprocess, "Popen", side_effect=OSError("private exception")
+            ) as launch,
+        ):
+            with self.assertRaises(OSError):
+                guest.supervise(dict(self.spec, secret="ephemeral-jit"))
+        launch.assert_called_once()
+        state = guest.read_json(control / "state.json")
+        self.assertEqual(state["phase"], "failed")
+        self.assertNotIn("private exception", json.dumps(state))
+
+    def test_guest_status_rejects_reused_pid_owner_source_and_linked_records(self):
+        control = self.prepare()
+        state = dict(
+            guest.owner(self.spec),
+            phase="running",
+            supervisor={"pid": 10, "created": 1},
+            runner={"pid": 11, "created": 2},
+        )
+        guest.write_state(control, state)
+        with patch.object(
+            guest,
+            "process_record",
+            side_effect=lambda pid: {"pid": pid, "created": pid - 9, "alive": True},
+        ):
+            self.assertEqual(guest.status(self.spec), state)
+        with patch.object(
+            guest, "process_record", return_value={"pid": 10, "created": 999, "alive": True}
+        ):
+            with self.assertRaisesRegex(ValueError, "owner changed"):
+                guest.status(self.spec)
+        with patch.object(guest, "process_record", return_value=None):
+            self.assertEqual(guest.status(self.spec)["phase"], "lost")
+        with self.assertRaisesRegex(ValueError, "ownership changed"):
+            guest.status(dict(self.spec, nonce="foreign"))
+        (control / "supervisor.py").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "source changed"):
+            guest.status(self.spec)
+        (control / "supervisor.py").write_text(self.source)
+        record = control / "owner.json"
+        target = control / "other.json"
+        record.rename(target)
+        record.symlink_to(target)
+        with self.assertRaises(ValueError):
+            guest.status(self.spec)
+
+    def test_main_failure_emits_no_traceback_or_jit(self):
+        with (
+            patch.object(
+                guest.sys,
+                "stdin",
+                io.StringIO(json.dumps({"action": "unknown", "secret": "jit-private"})),
+            ),
+            patch.object(guest.sys, "argv", ["helper"]),
+            patch.object(guest.sys, "stderr", io.StringIO()) as output,
+        ):
+            self.assertEqual(guest.main(), 1)
+        self.assertNotIn("jit-private", output.getvalue())
+        self.assertNotIn("Traceback", output.getvalue())
+
+    def test_partial_secret_pipe_failure_keeps_exclusive_launch_claim(self):
+        child = Mock(stdin=Mock())
+        child.stdin.write.side_effect = BrokenPipeError()
+        with (
+            patch.object(guest.subprocess, "DETACHED_PROCESS", 8, create=True),
+            patch.object(guest.subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000, create=True),
+            patch.object(guest.subprocess, "Popen", return_value=child) as launch,
+        ):
+            with self.assertRaises(BrokenPipeError):
+                guest.launch(dict(self.spec, source=self.source, secret="ephemeral-jit"))
+            guest.launch(dict(self.spec, source=self.source, secret="ephemeral-jit"))
+        launch.assert_called_once()
+
+    def test_existing_partial_or_foreign_claim_never_writes_or_spawns(self):
+        control = self.directory / ".runner-control"
+        control.mkdir()
+        for partial in (True, False):
+            if not partial:
+                (control / "owner.json").write_text('{"nonce":"foreign"}')
+            before = list(control.iterdir())
+            with patch.object(guest.subprocess, "Popen") as spawn:
+                guest.launch(dict(self.spec, source=self.source, secret="ephemeral-jit"))
+                spawn.assert_not_called()
+            self.assertEqual(list(control.iterdir()), before)
+            if partial:
+                self.assertEqual(guest.status(self.spec)["phase"], "starting")
+            else:
+                with self.assertRaisesRegex(ValueError, "ownership changed"):
+                    guest.status(self.spec)
+
+    def test_win32_identity_uses_process_creation_time_and_live_handle(self):
+        kernel = Mock()
+        kernel.OpenProcess.return_value = 123
+        kernel.WaitForSingleObject.return_value = 258
+
+        def times(handle, created, exited, system, user):
+            created.dwHighDateTime, created.dwLowDateTime = 1, 2
+            return True
+
+        kernel.GetProcessTimes.side_effect = times
+        with patch.object(guest.ctypes, "WinDLL", return_value=kernel, create=True):
+            self.assertEqual(
+                guest.process_record(9), {"pid": 9, "created": (1 << 32) | 2, "alive": True}
+            )
+        kernel.CloseHandle.assert_called_once_with(123)
+
+    def test_child_exit_publication_race_does_not_report_a_lost_supervisor(self):
+        control = self.prepare()
+        state = dict(
+            guest.owner(self.spec),
+            phase="running",
+            supervisor={"pid": 10, "created": 1},
+            runner={"pid": 11, "created": 2},
+        )
+        guest.write_state(control, state)
+        with patch.object(
+            guest,
+            "process_record",
+            side_effect=[
+                {"pid": 10, "created": 1, "alive": True},
+                {"pid": 11, "created": 2, "alive": False},
+            ],
+        ):
+            self.assertEqual(guest.status(self.spec), state)
+        state.update(phase="exited", returncode=7)
+        guest.write_state(control, state)
+        with patch.object(
+            guest, "process_record", side_effect=AssertionError("historical PID reuse")
+        ):
+            self.assertEqual(guest.status(self.spec), state)
+
+    def test_windows_read_sharing_collision_retries_only_same_state_publication(self):
+        control = self.prepare()
+        real_replace = guest.os.replace
+        attempts = []
+
+        def replace(source, destination):
+            attempts.append((source, destination))
+            if len(attempts) == 1:
+                raise PermissionError("reader still open")
+            return real_replace(source, destination)
+
+        with (
+            patch.object(guest.os, "replace", side_effect=replace),
+            patch.object(guest.time, "sleep"),
+        ):
+            guest.write_state(control, dict(guest.owner(self.spec), phase="starting"))
+        self.assertEqual(attempts[0], attempts[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

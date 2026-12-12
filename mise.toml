@@ -1,0 +1,78 @@
+[tools]
+python = "3.15.2"
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
+ruff = "0.17.6"
+dprint = "0.65.0"
+uv = { version = "0.13.10", os = ["macos", "linux"] }
+"pypi:pyflakes" = { version = "4.1.0", os = ["macos", "linux"], depends = ["uv"] }
+
+[vars]
+minimum_python = "3.11.18"
+
+[tasks.check]
+description = "Check the source, lifecycle boundaries, and installed CLI"
+run = [{ task = "lint" }, { task = "test-python" }, { task = "check-package" }]
+
+[tasks.check-package]
+description = "Build and accept an installed VM Runner CLI outside its checkout"
+run = "mise exec -- python3 -B tools/check-package.py"
+
+[tasks.check-minimum-python]
+description = "Run the tests and installed CLI check on Python 3.11"
+env = { MISE_PYTHON_VERSION = "{{ vars.minimum_python }}", MISE_ACTIVATE_AGGRESSIVE = "1" }
+run = [{ task = "test-python" }, { task = "check-package" }]
+
+[tasks.check-supported-python]
+description = "Test both Python versions and install one verified wheel in both"
+run = [
+  { task = "lint" },
+  { task = "test-python" },
+  '''
+set -eu
+current_python="$(mise which python3)"
+export MISE_PYTHON_VERSION="{{ vars.minimum_python }}" MISE_ACTIVATE_AGGRESSIVE=1
+mise run test-python
+mise exec -- python3 -B tools/check-package.py --also-python "$current_python"
+''',
+]
+
+[tasks.test-python]
+hide = true
+run = "mise exec -- python3 -B -m unittest discover -s tests"
+
+[task_templates.release-tree]
+tools = { rust = "1.100.0" }
+dir = "tools/controller-release-tree"
+
+[tasks.prepare-release-tree]
+description = "Install verifier components and fetch locked dependencies"
+extends = "release-tree"
+run = [
+  "rustup component add rustfmt clippy",
+  "cargo fetch --locked",
+]
+
+[tasks.check-release-tree]
+description = "Check the maintainer's Rust release tree verifier offline"
+extends = "release-tree"
+run = [
+  "cargo fmt -- --check",
+  "cargo clippy --locked --offline --all-targets -- -D warnings",
+  'PATH="$(mise where python)/bin:$PATH" cargo test --locked --offline',
+]
+
+[tasks.release-tree]
+description = "Stage or fingerprint a controller release offline"
+extends = "release-tree"
+raw_args = true
+# Preserve the verifier's digest on stdout under every task output mode.
+quiet = true
+raw = true
+run = "cargo run --quiet --locked --offline --"
+
+[tasks.lint]
+run = "mise exec -- python3 -B -m tools.quality check"
+
+[tasks.format]
+run = "mise exec -- python3 -B -m tools.quality format"

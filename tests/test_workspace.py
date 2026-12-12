@@ -1,0 +1,1705 @@
+import argparse
+import base64
+import copy
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import unittest
+import uuid
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from tests._git_fixtures import git as fixture_git
+from vm_runner import local, workspace, workspace_snapshot
+from vm_runner.state import Lease, LeaseBusy
+
+
+class WorkspaceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        source = root / "repository"
+        source.mkdir()
+        cls.source_fixture = source
+        fixture_git(source, "init", "-q", "--template=")
+        (source / ".gitignore").write_text("ignored/\n.env\n")
+        (source / "tracked.txt").write_bytes(b"committed bytes\n")
+        (source / "script.py").write_text("raise AssertionError('must never run on host')\n")
+        (source / "removed.txt").write_text("removed after commit")
+        fixture_git(source, "add", ".")
+        fixture_git(source, "commit", "-qm", "fixture")
+        cls.commit = fixture_git(source, "rev-parse", "HEAD").decode().strip()
+        bundle = root / "tooling.bundle"
+        fixture_git(source, "bundle", "create", str(bundle), "HEAD")
+        cls.source_bundle = bundle.read_bytes()
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.source = self.root / "repository"
+        shutil.copytree(self.source_fixture, self.source)
+        self.results = self.root / "results"
+        self.config = {
+            "host": {
+                "state": str(self.root / "state"),
+                "tart_home": str(self.root / "tart"),
+                "tart": "/fixture/tart",
+                "prlctl": "/fixture/prlctl",
+            },
+            "profiles": {
+                "macos": {
+                    "provider": "tart",
+                    "cpu": 2,
+                    "memory": 2048,
+                    "image": "ghcr.io/example/fixture@sha256:" + "a" * 64,
+                },
+                "windows": {
+                    "provider": "parallels",
+                    "vm_name": "vm-runner-fixture",
+                    "vm_id": "12345678-1234-1234-1234-123456789abc",
+                    "baseline": "{87654321-4321-4321-4321-cba987654321}",
+                    "home": str(self.root / "fixture.pvm"),
+                    "os_build": 26300,
+                    "tools_root": r"C:\Tools",
+                    "work_root": r"C:\jobs",
+                    "workspace_root": r"C:\w",
+                },
+            },
+        }
+        self.events, self.uploads, self.argv = [], [], []
+        self.command_inputs = []
+        self.payloads, self.tart_transfers, self.tart_commands = [], [], []
+        self.failure = None
+        self.source_installs, self.provider_factories = [], []
+        self.source_setup_failure = None
+        test = self
+
+        class Provider:
+            def __init__(self, host, profile, receipt, save, log, **kwargs):
+                self.profile, self.receipt = profile, receipt
+                self.source_bytes = bytearray()
+                test.events.append("construct")
+
+            def create(self):
+                test.events.append("create")
+
+            def start(self):
+                test.events.append("start")
+
+            def info(self):
+                return {"fixture": True}
+
+            def is_running(self):
+                return True
+
+            def cleanup(self):
+                test.events.append("cleanup")
+
+            def install_sources(self, directory, archive, digest, log, *, verified_archive=None):
+                with test.assertRaises(LeaseBusy), Lease(test.config["host"]["state"]):
+                    test.fail("Source installation escaped the execution lease")
+                test.events.append("install-sources")
+                if self.profile["provider"] == "parallels":
+                    stream, size, checksum = verified_archive
+                    test.assertFalse(stream.writable())
+                    test.assertFalse(archive.exists())
+                    data = stream.read()
+                    test.assertEqual(size, len(data))
+                    test.assertEqual(checksum, digest)
+                else:
+                    test.assertIsNone(verified_archive)
+                    data = archive.read_bytes()
+                test.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+                test.source_installs.append(
+                    (directory, data, copy.deepcopy(self.receipt["gitSources"]))
+                )
+                test.payloads.append(archive)
+                if test.source_setup_failure:
+                    raise test.source_setup_failure
+
+            def execute(self, *command, **options):
+                test.tart_commands.append(command)
+                if command[:3] == ("/bin/sh", "-c", local.TART_SOURCE_SETUP):
+                    stream = options["stdin"]
+                    test.tart_transfers.append(stream)
+                    # Match the subprocess contract: consume the OS descriptor, not a Python buffer.
+                    with os.fdopen(os.dup(stream.fileno()), "rb") as source:
+                        test.uploads.append(source.read())
+                if command[:1] == ("/usr/bin/env",):
+                    test.argv.append((list(command), options))
+                    test.command_inputs.append(
+                        options["stdin"].read() if "stdin" in options else None
+                    )
+                    if test.failure:
+                        raise test.failure
+                return subprocess.CompletedProcess(command, 0)
+
+            def execute_chunks(self, *command, **options):
+                test.assertEqual(command[:2], ("/usr/bin/tar", "-cf"))
+                output = io.BytesIO()
+                with tarfile.open(fileobj=output, mode="w") as archive:
+                    member = tarfile.TarInfo("artifacts/result.txt")
+                    member.size = 7
+                    archive.addfile(member, io.BytesIO(b"fixture"))
+                yield output.getvalue()
+
+            def powershell(self, script, **options):
+                if script.startswith("$OutputEncoding="):
+                    spec = json.loads(options["input"])
+                    if spec["action"] == "chunk":
+                        chunk = base64.b64decode(spec["data"], validate=True)
+                        test.assertEqual(spec["offset"], len(self.source_bytes))
+                        test.assertEqual(spec["sha256"], hashlib.sha256(chunk).hexdigest())
+                        self.source_bytes.extend(chunk)
+                    elif spec["action"] == "extract":
+                        test.assertEqual(spec["bytes"], len(self.source_bytes))
+                        test.assertEqual(
+                            spec["sha256"], hashlib.sha256(self.source_bytes).hexdigest()
+                        )
+                        test.uploads.append(bytes(self.source_bytes))
+                    elif spec["action"] == "execute":
+                        test.argv.append((spec, options))
+                        if test.failure:
+                            raise test.failure
+                return subprocess.CompletedProcess([], 0)
+
+            def collect_artifacts(self, work, path, *, deadline):
+                path.write_bytes(b"opaque fixture artifacts")
+                return {
+                    "bytes": path.stat().st_size,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+
+        execute = local.execute_job
+
+        def run(*args, **kwargs):
+            test.provider_factories.append(kwargs.pop("provider_factory", None))
+            return execute(*args, **kwargs, provider_factory=Provider)
+
+        self.execution = self.enterContext(
+            patch.object(workspace.local, "execute_job", side_effect=run)
+        )
+        self.enterContext(patch("vm_runner.github.GitHub", side_effect=AssertionError("No GitHub")))
+        self.enterContext(patch("vm_runner.vm.TartVM.create", side_effect=AssertionError("No VM")))
+        self.enterContext(
+            patch("vm_runner.parallels.Parallels.create", side_effect=AssertionError("No VM"))
+        )
+
+    def git(self, *args):
+        return fixture_git(self.source, *args)
+
+    def verify(self, profile="macos", command=None, **kwargs):
+        return workspace.verify_workspace(
+            self.config,
+            profile,
+            self.source,
+            command
+            or (
+                [r"{tools_root}\python\python.exe", "script.py"]
+                if profile == "windows"
+                else ["/usr/bin/python3", "script.py"]
+            ),
+            self.results,
+            **kwargs,
+        )
+
+    def source_archive(self):
+        data = self.source_bundle
+        item = {
+            "repository": "test/tooling",
+            "revision": self.commit,
+            "url": "https://github.com/test/tooling.git",
+            "bundle": "0.bundle",
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        tools = self.source / "tools"
+        tools.mkdir(exist_ok=True)
+        (tools / "tooling-sources.json").write_text(json.dumps({"test/tooling": self.commit}))
+        archive = self.root / "sources.zip"
+        with zipfile.ZipFile(archive, "w") as packed:
+            packed.writestr("manifest.json", json.dumps([item]))
+            packed.writestr("0.bundle", data)
+        return archive, item, data
+
+    def test_source_provenance_is_available_without_copying_git_metadata(self):
+        for dirty in (False, True):
+            if dirty:
+                (self.source / "tracked.txt").write_text("working edit")
+            directory, receipt = self.verify(profile="windows")
+            self.assertEqual(receipt["exitCode"], 0)
+            source = receipt["workspace"]["source"]
+            env = self.argv[-1][0]["environment"]
+            self.assertEqual(env["VM_RUNNER_SOURCE_COMMIT"], self.commit)
+            self.assertEqual(env["VM_RUNNER_SOURCE_FINGERPRINT"], source["contentSha256"])
+            self.assertEqual(source["dirty"], dirty)
+
+    def test_snapshot_cli_matches_the_next_tart_capture_without_packaging(self):
+        renamed = self.root / "repository with trailing space and newline \n"
+        self.source.rename(renamed)
+        self.source = renamed
+        (self.source / "tracked.txt").write_text("working edit")
+        (self.source / "new.txt").write_text("untracked source")
+        (self.source / ".env").write_text("ignored fixture")
+        index = self.source / ".git/index"
+        original_index = index.read_bytes()
+        with (
+            patch("sys.stdout", io.StringIO()) as output,
+            patch.object(workspace, "_payload") as payload,
+        ):
+            workspace_snapshot.main([str(self.source)])
+            payload.assert_not_called()
+        expectation = self.root / "snapshot.json"
+        expectation.write_text(output.getvalue())
+        plan = json.loads(output.getvalue())
+        self.execution.assert_not_called()
+        self.assertFalse(self.results.exists())
+        self.assertEqual(index.read_bytes(), original_index)
+        self.assertTrue(plan["dirty"])
+
+        _, receipt = self.verify(expect_snapshot=expectation)
+        source = receipt["workspace"]["source"]
+        self.assertEqual(
+            plan,
+            {
+                "commit": source["commit"],
+                "dirty": source["dirty"],
+                "contentSha256": source["contentSha256"],
+                "fileCount": len(source["files"]),
+                "sourceBytes": source["bytes"],
+                "sourceFiles": source["sourceFiles"],
+            },
+        )
+
+    def test_local_git_replacements_do_not_change_the_capture(self):
+        (self.source / "tracked.txt").write_text("different source")
+        self.git("commit", "-qam", "replacement fixture")
+        replacement = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("update-ref", "HEAD", self.commit)
+        expected = workspace.snapshot_workspace(self.source)
+        self.assertTrue(expected["dirty"])
+
+        self.git("replace", self.commit, replacement)
+        self.assertEqual(workspace.snapshot_workspace(self.source), expected)
+        _, receipt = self.verify()
+        source = receipt["workspace"]["source"]
+        self.assertEqual(source["commit"], self.commit)
+        self.assertEqual(source["contentSha256"], expected["contentSha256"])
+        self.assertTrue(source["dirty"])
+        self.assertTrue(source["indexDirty"])
+
+    def test_expected_snapshot_rejects_a_different_commit_with_identical_content(self):
+        original = workspace.snapshot_workspace(self.source)
+        expectation = self.root / "snapshot.json"
+        expectation.write_text(json.dumps(original))
+        self.git("commit", "--allow-empty", "-qm", "same source files")
+        current = workspace.snapshot_workspace(self.source)
+        self.assertEqual(original["contentSha256"], current["contentSha256"])
+        self.assertNotEqual(original["commit"], current["commit"])
+        with (
+            patch.object(workspace, "_payload") as payload,
+            self.assertRaisesRegex(ValueError, "Workspace snapshot differs: commit"),
+        ):
+            self.verify(expect_snapshot=expectation)
+        payload.assert_not_called()
+        self.execution.assert_not_called()
+        self.assertFalse(self.results.exists())
+
+    def test_snapshot_guard_rejects_malformed_or_changed_selection_before_packaging(self):
+        snapshot = workspace.snapshot_workspace(self.source)
+        expectation = self.root / "snapshot.json"
+        invalid = (
+            (None, "requires a workspace_snapshot JSON object"),
+            (dict(snapshot, dirty=0), "Workspace snapshot differs: dirty"),
+            (
+                dict(snapshot, sourceFiles=dict(snapshot["sourceFiles"], sha256="a" * 64)),
+                "Workspace snapshot differs: sourceFiles",
+            ),
+        )
+        with patch.object(workspace, "_payload") as payload:
+            for data, error in invalid:
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                    expectation.write_text(json.dumps(data))
+                    self.verify(expect_snapshot=expectation)
+            duplicate = (
+                json.dumps(snapshot)[:-1] + ', "commit": ' + json.dumps(snapshot["commit"]) + "}"
+            )
+            expectation.write_text(duplicate)
+            with self.assertRaisesRegex(ValueError, "contains duplicate JSON fields"):
+                self.verify(expect_snapshot=expectation)
+            expectation.write_text(json.dumps(snapshot))
+            with self.assertRaisesRegex(ValueError, "--expect-snapshot is for Tart"):
+                self.verify(profile="windows", expect_snapshot=expectation)
+        payload.assert_not_called()
+        self.execution.assert_not_called()
+        self.assertFalse(self.results.exists())
+
+    def test_finished_failed_receipt_binds_source_but_does_not_replay_the_command(self):
+        first_input = self.root / "first-input"
+        first_input.write_bytes(b"input from the first command")
+        self.failure = subprocess.CalledProcessError(7, ["first-command"])
+        first_dir, first = self.verify(guest_stdin=first_input)
+        self.assertEqual((first["state"], first["exitCode"]), ("finished", 1))
+        previous = first_dir / "lease.json"
+        original = previous.read_bytes()
+        self.failure = None
+        self.execution.reset_mock()
+        command = ["/usr/bin/python3", "retry.py"]
+
+        _, second = self.verify(command=command, expect_receipt=previous)
+
+        self.execution.assert_called_once()
+        self.assertEqual(second["exitCode"], 0)
+        self.assertEqual(second["workspace"]["command"], command)
+        self.assertEqual(second["workspace"]["source"], first["workspace"]["source"])
+        self.assertIn("commandInput", first["workspace"])
+        self.assertNotIn("commandInput", second["workspace"])
+        self.assertEqual(self.command_inputs, [first_input.read_bytes(), None])
+        self.assertEqual(previous.read_bytes(), original)
+
+    def test_invalid_receipt_or_drift_cannot_reach_packaging_or_execution(self):
+        first_dir, receipt = self.verify()
+        self.execution.reset_mock()
+        self.results = self.root / "rejected-receipt-results"
+        invalid_file = self.root / "invalid-receipt.json"
+        bad_digest, bad_selection = copy.deepcopy(receipt), copy.deepcopy(receipt)
+        bad_digest["workspace"]["source"]["contentSha256"] = "a" * 64
+        bad_selection["workspace"]["source"]["sourceFiles"]["sha256"] = "a" * 64
+        cases = (
+            (dict(receipt, state="running"), "requires a finished direct-workspace Tart receipt"),
+            (
+                dict(receipt, backend="parallels"),
+                "requires a finished direct-workspace Tart receipt",
+            ),
+            (bad_digest, "content digest differs from its file map"),
+            (bad_selection, "source selection differs from its file map"),
+        )
+        with patch.object(workspace, "_payload") as payload:
+            for record, error in cases:
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                    invalid_file.write_text(json.dumps(record))
+                    self.verify(expect_receipt=invalid_file)
+            (self.source / "tracked.txt").write_text("different current bytes")
+            with self.assertRaisesRegex(ValueError, "Workspace snapshot differs: .*contentSha256"):
+                self.verify(expect_receipt=first_dir / "lease.json")
+            payload.assert_not_called()
+        self.execution.assert_not_called()
+        self.assertFalse(self.results.exists())
+
+    def test_expected_content_allows_the_same_dirty_snapshot(self):
+        (self.source / "tracked.txt").write_text("working edit")
+        _, first = self.verify()
+        selected = first["workspace"]["source"]
+        self.assertTrue(selected["dirty"])
+        self.execution.reset_mock()
+
+        _, next_receipt = self.verify(expect_content_sha256=selected["contentSha256"])
+
+        self.execution.assert_called_once()
+        self.assertEqual(next_receipt["exitCode"], 0)
+        self.assertEqual(
+            next_receipt["workspace"]["source"]["contentSha256"], selected["contentSha256"]
+        )
+
+    def test_provenance_fingerprint_and_changed_content_are_rejected_before_packaging(self):
+        _, first = self.verify()
+        selected = first["workspace"]["source"]
+        self.execution.reset_mock()
+        self.results = self.root / "rejected-results"
+        with patch.object(workspace, "_payload") as payload:
+            with self.assertRaisesRegex(ValueError, "Use workspace.source.contentSha256"):
+                self.verify(expect_content_sha256=selected["fingerprint"])
+            (self.source / "tracked.txt").write_text("changed after the first capture")
+            with self.assertRaisesRegex(ValueError, "Workspace content SHA-256 differs"):
+                self.verify(expect_content_sha256=selected["contentSha256"])
+            payload.assert_not_called()
+        self.execution.assert_not_called()
+        self.assertFalse(self.results.exists())
+
+    def test_source_file_manifest_matches_capture_on_both_profiles_without_changing_host(self):
+        name = ".navi-ci-source-files.json"
+        (self.source / "ignored").mkdir()
+        (self.source / "ignored/tracked.py").write_text("tracked despite ignore\n")
+        (self.source / "ignored/untracked.py").write_text("not selected\n")
+        self.git("add", "--force", "ignored/tracked.py")
+        (self.source / "tracked.txt").write_bytes(b"staged bytes\n")
+        self.git("add", "tracked.txt")
+        (self.source / "tracked.txt").write_bytes(b"working bytes\n")
+        (self.source / "removed.txt").unlink()
+        (self.source / "new 日本語.py").write_text("new selected source\n")
+        paths = [
+            ".gitignore",
+            "tracked.txt",
+            "script.py",
+            "ignored/tracked.py",
+            "ignored/untracked.py",
+            "new 日本語.py",
+        ]
+
+        def host_state():
+            result = {}
+            for relative in paths:
+                path = self.source / relative
+                info = path.stat()
+                result[relative] = (
+                    path.read_bytes(),
+                    info.st_mode,
+                    info.st_uid,
+                    info.st_gid,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                )
+            return result
+
+        before = host_state()
+        index = (self.source / ".git/index").read_bytes()
+        fingerprints = []
+        for profile in ("macos", "windows"):
+            with self.subTest(profile=profile):
+                _, receipt = self.verify(profile=profile)
+                source = receipt["workspace"]["source"]
+                fingerprints.append(source["contentSha256"])
+                if profile == "windows":
+                    with zipfile.ZipFile(io.BytesIO(self.uploads[-1])) as archive:
+                        data = archive.read(name)
+                    spec = self.argv[-1][0]
+                    environment = spec["environment"]
+                    expected_path = spec["cwd"] + "\\" + name
+                else:
+                    with tarfile.open(fileobj=io.BytesIO(self.uploads[-1])) as archive:
+                        data = archive.extractfile("source/" + name).read()
+                    environment = dict(
+                        value.split("=", 1) for value in self.argv[-1][0][1:] if "=" in value
+                    )
+                    expected_path = "/tmp/" + receipt["name"] + "/source/" + name
+                manifest = json.loads(data)
+                self.assertEqual(manifest, {"version": 1, "files": sorted(source["files"])})
+                self.assertIn("ignored/tracked.py", manifest["files"])
+                self.assertIn("new 日本語.py", manifest["files"])
+                self.assertNotIn("ignored/untracked.py", manifest["files"])
+                self.assertNotIn("removed.txt", manifest["files"])
+                self.assertNotIn(name, manifest["files"])
+                self.assertNotIn(name, source["files"])
+                self.assertEqual(source["missing"], ["removed.txt"])
+                self.assertTrue(source["indexDirty"])
+                self.assertEqual(
+                    source["files"]["tracked.txt"]["sha256"],
+                    hashlib.sha256(b"working bytes\n").hexdigest(),
+                )
+                self.assertEqual(environment["VM_RUNNER_SOURCE_FILES"], expected_path)
+                self.assertEqual(
+                    environment["VM_RUNNER_SOURCE_FILES_SHA256"], hashlib.sha256(data).hexdigest()
+                )
+                self.assertEqual(
+                    source["sourceFiles"],
+                    {"file": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)},
+                )
+                self.assertFalse((self.source / name).exists())
+                self.assertFalse((self.source / "removed.txt").exists())
+                self.assertEqual(host_state(), before)
+                self.assertEqual((self.source / ".git/index").read_bytes(), index)
+                self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), self.commit)
+        self.assertEqual(fingerprints[0], fingerprints[1])
+
+    def test_source_file_manifest_is_selection_metadata_not_a_later_content_attestation(self):
+        _, first = self.verify()
+        with tarfile.open(fileobj=io.BytesIO(self.uploads[-1])) as archive:
+            original = archive.extractfile("source/.navi-ci-source-files.json").read()
+        (self.source / "tracked.txt").write_bytes(b"later working bytes\n")
+        _, second = self.verify()
+        with tarfile.open(fileobj=io.BytesIO(self.uploads[-1])) as archive:
+            current = archive.extractfile("source/.navi-ci-source-files.json").read()
+        self.assertEqual(original, current)
+        self.assertEqual(
+            first["workspace"]["source"]["sourceFiles"],
+            second["workspace"]["source"]["sourceFiles"],
+        )
+        self.assertNotEqual(
+            first["workspace"]["source"]["contentSha256"],
+            second["workspace"]["source"]["contentSha256"],
+        )
+        self.assertNotEqual(first["name"], second["name"])
+        self.assertEqual(len(self.argv), 2)
+
+    def test_source_file_manifest_root_collisions_fail_even_when_ignored_or_parent_directories(
+        self,
+    ):
+        original_ignore = (self.source / ".gitignore").read_text()
+        for name in (".navi-ci-source-files.json", ".NAVI-CI-SOURCE-FILES.JSON"):
+            for directory in (False, True):
+                for ignored in (False, True):
+                    with self.subTest(name=name, directory=directory, ignored=ignored):
+                        target = self.source / name
+                        if directory:
+                            target.mkdir()
+                            (target / "child.py").write_text("reserved parent\n")
+                        else:
+                            target.write_text("reserved file\n")
+                        (self.source / ".gitignore").write_text(
+                            original_ignore + (name + "\n" if ignored else "")
+                        )
+                        try:
+                            with self.assertRaisesRegex(ValueError, "ownership record"):
+                                self.verify()
+                        finally:
+                            if directory:
+                                (target / "child.py").unlink()
+                                target.rmdir()
+                            else:
+                                target.unlink()
+                            (self.source / ".gitignore").write_text(original_ignore)
+        self.execution.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_source_file_manifest_size_limit_precedes_vm_construction(self):
+        with (
+            patch.object(workspace, "MAXIMUM_SOURCE_FILES_BYTES", 64),
+            self.assertRaisesRegex(ValueError, "Source file selection exceeds size limit"),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_source_file_manifest_archive_tampering_precedes_vm_construction(self):
+        changed = b'{"version":1,"files":[]}\n'
+        addfile = tarfile.TarFile.addfile
+
+        def replace_tar(archive, member, fileobj=None):
+            if member.name == "source/.navi-ci-source-files.json":
+                member = copy.copy(member)
+                member.size = len(changed)
+                fileobj = io.BytesIO(changed)
+            return addfile(archive, member, fileobj)
+
+        writestr = zipfile.ZipFile.writestr
+
+        def replace_zip(archive, member, data, *args, **kwargs):
+            if getattr(member, "filename", member) == ".navi-ci-source-files.json":
+                data = changed
+            return writestr(archive, member, data, *args, **kwargs)
+
+        for profile, target, replacement in (
+            ("macos", "tarfile.TarFile.addfile", replace_tar),
+            ("windows", "zipfile.ZipFile.writestr", replace_zip),
+        ):
+            with (
+                self.subTest(profile=profile),
+                patch(target, replacement),
+                self.assertRaisesRegex(ValueError, "Source file selection metadata changed"),
+            ):
+                self.verify(profile=profile)
+        self.execution.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_offline_sources_install_before_commands_under_same_lease_on_both_platforms(self):
+        archive, item, _ = self.source_archive()
+        original = archive.read_bytes()
+        for profile in ("macos", "windows"):
+            with (
+                self.subTest(profile=profile),
+                patch.dict(os.environ, {"GH_TOKEN": "host-management-sentinel"}),
+            ):
+                directory, receipt = self.verify(profile=profile, sources=archive)
+                self.assertEqual(receipt["exitCode"], 0)
+                self.assertEqual(receipt["gitSources"], [item])
+                self.assertEqual(
+                    receipt["sourceArchiveSHA256"], hashlib.sha256(original).hexdigest()
+                )
+                self.assertEqual(receipt["workspace"]["sources"]["manifest"], [item])
+                self.assertEqual(self.source_installs[-1][1], original)
+                installed = self.source_installs[-1][0]
+                if profile == "windows":
+                    self.assertEqual(installed, "C:\\jobs\\" + receipt["name"])
+                    env = self.argv[-1][0]["environment"]
+                    self.assertEqual(env["GIT_CONFIG_GLOBAL"], installed + "\\gitconfig")
+                    self.assertEqual(
+                        env["VM_RUNNER_SOURCE_MANIFEST"], installed + "\\sources\\manifest.json"
+                    )
+                    self.assertIsNone(self.provider_factories[-1])
+                else:
+                    self.assertEqual(installed, "/tmp/" + receipt["name"])
+                    env = dict(
+                        value.split("=", 1) for value in self.argv[-1][0][1:] if "=" in value
+                    )
+                    self.assertEqual(env["GIT_CONFIG_GLOBAL"], installed + "/gitconfig")
+                    self.assertEqual(
+                        env["VM_RUNNER_SOURCE_MANIFEST"], installed + "/sources/manifest.json"
+                    )
+                    self.assertIs(self.provider_factories[-1], workspace.Tart)
+                self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+                self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+                self.assertEqual(env["CARGO_NET_GIT_FETCH_WITH_CLI"], "true")
+                self.assertNotIn("host-management-sentinel", repr(self.argv[-1]))
+                self.assertEqual(
+                    json.loads((directory / "workspace.json").read_text()), receipt["workspace"]
+                )
+        self.assertEqual(
+            self.events, ["construct", "create", "start", "install-sources", "cleanup"] * 2
+        )
+        self.assertEqual(len(self.argv), 2)
+        self.assertTrue(all(not path.exists() for path in self.payloads))
+
+    def test_offline_source_rejections_precede_vm_construction(self):
+        archive, item, data = self.source_archive()
+        cases = [
+            ([item | {"revision": "a" * 40}], {"0.bundle": data}),
+            (
+                [item | {"url": "https://credential@github.com/test/tooling.git"}],
+                {"0.bundle": data},
+            ),
+            ([item], {"0.bundle": b"changed"}),
+            ([item], {"0.bundle": data, "../escape": b"foreign"}),
+            ([item], {"0.bundle": data, "unexpected": b"foreign"}),
+            ([item, item | {"bundle": "1.bundle"}], {"0.bundle": data, "1.bundle": data}),
+            ([], {}),
+            ([item], {}),
+        ]
+        for manifest, members in cases:
+            with zipfile.ZipFile(archive, "w") as packed:
+                packed.writestr("manifest.json", json.dumps(manifest))
+                for name, content in members.items():
+                    packed.writestr(name, content)
+            with (
+                self.subTest(manifest=manifest, members=list(members)),
+                self.assertRaises((ValueError, RuntimeError)),
+            ):
+                self.verify(sources=archive)
+            self.execution.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_offline_bundle_actual_commit_must_match_the_captured_pin(self):
+        archive, item, data = self.source_archive()
+        revision = "a" * 40
+        (self.source / "tools/tooling-sources.json").write_text(
+            json.dumps({"test/tooling": revision})
+        )
+        with zipfile.ZipFile(archive, "w") as packed:
+            packed.writestr("manifest.json", json.dumps([item | {"revision": revision}]))
+            packed.writestr("0.bundle", data)
+        with self.assertRaisesRegex(ValueError, "bundle revision differs"):
+            self.verify(sources=archive)
+        self.execution.assert_not_called()
+
+    def test_offline_archive_must_include_every_captured_tooling_pin(self):
+        archive, _, _ = self.source_archive()
+        (self.source / "tools/tooling-sources.json").write_text(
+            json.dumps({"test/tooling": self.commit, "test/second": self.commit})
+        )
+        with self.assertRaisesRegex(ValueError, "omits captured tooling pins"):
+            self.verify(sources=archive)
+        self.execution.assert_not_called()
+
+    def test_source_validation_uses_captured_pin_bytes_and_freezes_archive_before_execution(self):
+        archive, _, _ = self.source_archive()
+        original = archive.read_bytes()
+        validate = workspace.validate_archive
+
+        def validate_captured(*args, **kwargs):
+            (self.source / "tools/tooling-sources.json").write_text('{"test/tooling":"main"}')
+            return validate(*args, **kwargs)
+
+        execute = self.execution.side_effect
+
+        def execute_frozen(*args, **kwargs):
+            archive.write_bytes(b"cache changed after validation")
+            return execute(*args, **kwargs)
+
+        self.execution.side_effect = execute_frozen
+        with patch.object(workspace, "validate_archive", side_effect=validate_captured):
+            _, receipt = self.verify(sources=archive)
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertEqual(self.source_installs[0][1], original)
+
+    def test_source_install_failure_does_not_execute_sdk_and_still_cleans_up(self):
+        archive, _, _ = self.source_archive()
+        self.source_setup_failure = RuntimeError("source setup incomplete")
+        for profile in ("macos", "windows"):
+            with self.subTest(profile=profile):
+                _, receipt = self.verify(profile=profile, sources=archive)
+                self.assertEqual(receipt["exitCode"], 1)
+                self.assertEqual(receipt["state"], "finished")
+                self.assertEqual(receipt["error"], "source setup incomplete")
+                self.assertEqual(self.events[-1], "cleanup")
+        self.assertEqual(self.argv, [])
+        self.assertEqual(len(self.source_installs), 2)
+        self.assertTrue(all(not path.exists() for path in self.payloads))
+
+    def test_offline_archive_compressed_and_expanded_limits_precede_vm_operations(self):
+        archive, item, data = self.source_archive()
+        with zipfile.ZipFile(archive, "a") as packed:
+            packed.comment = b"x" * 40000
+        with self.assertRaisesRegex(ValueError, "Source archive exceeds size limit"):
+            self.verify(sources=archive, maximum_bytes=32768)
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
+            packed.writestr("manifest.json", json.dumps([item]))
+            packed.writestr("0.bundle", b"x" * 40000)
+        with self.assertRaisesRegex(ValueError, "Expanded source archive exceeds size limit"):
+            self.verify(sources=archive, maximum_bytes=32768)
+        self.execution.assert_not_called()
+
+    def test_dirty_snapshot_contains_actual_tracked_and_unignored_bytes_without_changing_index(
+        self,
+    ):
+        (self.source / "tracked.txt").write_bytes(b"staged bytes\n")
+        self.git("add", "tracked.txt")
+        (self.source / "tracked.txt").write_bytes(b"working bytes\n")
+        (self.source / "removed.txt").unlink()
+        (self.source / "new 日本語.txt").write_bytes(b"new source\n")
+        (self.source / "ignored").mkdir()
+        (self.source / "ignored/secret.key").write_bytes(b"must not export")
+        (self.source / ".env").write_bytes(b"ignored secret")
+        index = (self.source / ".git/index").read_bytes()
+        directory, receipt = self.verify()
+        source = receipt["workspace"]["source"]
+        self.assertEqual(source["commit"], self.commit)
+        self.assertTrue(source["dirty"])
+        self.assertEqual(source["indexSha256"], hashlib.sha256(index).hexdigest())
+        self.assertEqual(source["missing"], ["removed.txt"])
+        self.assertEqual(source["untracked"], ["new 日本語.txt"])
+        self.assertEqual((self.source / ".git/index").read_bytes(), index)
+        self.assertEqual((self.source / "tracked.txt").read_bytes(), b"working bytes\n")
+        with tarfile.open(fileobj=io.BytesIO(self.uploads[0])) as archive:
+            self.assertEqual(archive.extractfile("source/tracked.txt").read(), b"working bytes\n")
+            self.assertEqual(archive.extractfile("source/new 日本語.txt").read(), b"new source\n")
+            self.assertFalse(
+                any(
+                    ".git/" in name or "/ignored/" in name or name.endswith("/.env")
+                    for name in archive.getnames()
+                )
+            )
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertEqual(
+            json.loads((directory / "workspace.json").read_text()), receipt["workspace"]
+        )
+        self.assertEqual(json.loads((directory / "lease.json").read_text()), receipt)
+        self.assertEqual((directory / "artifacts/result.txt").read_bytes(), b"fixture")
+        self.assertEqual(len(self.tart_transfers), 1)
+        self.assertTrue(self.tart_transfers[0].closed)
+        self.assertEqual(source["archive"]["sha256"], hashlib.sha256(self.uploads[0]).hexdigest())
+        self.assertEqual(source["archive"]["bytes"], len(self.uploads[0]))
+
+    def test_tart_snapshot_metadata_is_zip_compatible_without_changing_host_files(self):
+        nested = self.source / "nested"
+        nested.mkdir()
+        (nested / "data.bin").write_bytes(b"\x00\xffcaptured bytes\n")
+        (nested / "alias").symlink_to("../tracked.txt")
+        (self.source / "tracked.txt").chmod(0o640)
+        (self.source / "script.py").chmod(0o750)
+        (nested / "data.bin").chmod(0o600)
+        names = [
+            ".gitignore",
+            "tracked.txt",
+            "script.py",
+            "removed.txt",
+            "nested",
+            "nested/data.bin",
+            "nested/alias",
+        ]
+        for offset, name in enumerate(names):
+            stamp = 1_700_000_000_000_000_000 + offset * 1_000_000_000
+            os.utime(self.source / name, ns=(stamp, stamp), follow_symlinks=False)
+
+        def host_metadata():
+            result = {}
+            for name in names:
+                path = self.source / name
+                info = path.lstat()
+                # Reading source may update atime; capture must not change these fields.
+                result[name] = (
+                    stat.S_IMODE(info.st_mode),
+                    info.st_uid,
+                    info.st_gid,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    os.readlink(path) if path.is_symlink() else None,
+                )
+            return result
+
+        before = host_metadata()
+        index = (self.source / ".git/index").read_bytes()
+        self.verify()
+        self.assertEqual(host_metadata(), before)
+        self.assertEqual((self.source / ".git/index").read_bytes(), index)
+        with tarfile.open(fileobj=io.BytesIO(self.uploads[0])) as archive:
+            for member in archive.getmembers():
+                with self.subTest(member=member.name):
+                    self.assertEqual(member.mtime, 946684800)
+                    self.assertEqual((member.uid, member.gid), (0, 0))
+                    self.assertEqual((member.uname, member.gname), ("", ""))
+            for name, mode in (
+                ("tracked.txt", 0o644),
+                ("script.py", 0o755),
+                ("nested/data.bin", 0o644),
+            ):
+                member = archive.getmember("source/" + name)
+                self.assertTrue(member.isfile())
+                self.assertEqual(member.mode, mode)
+                self.assertEqual(
+                    archive.extractfile(member).read(), (self.source / name).read_bytes()
+                )
+            alias = archive.getmember("source/nested/alias")
+            self.assertTrue(alias.issym())
+            self.assertEqual(alias.linkname, "../tracked.txt")
+            self.assertTrue(archive.getmember("source/nested").isdir())
+            extracted = self.root / "extracted"
+            archive.extractall(extracted, filter="data")
+        self.assertEqual(os.readlink(extracted / "source/nested/alias"), "../tracked.txt")
+        repacked = self.root / "repacked.zip"
+        with zipfile.ZipFile(repacked, "x") as archive:
+            for name in ("tracked.txt", "script.py", "nested/data.bin"):
+                archive.write(extracted / "source" / name, name)
+        with zipfile.ZipFile(repacked) as archive:
+            for name in archive.namelist():
+                self.assertEqual(archive.read(name), (self.source / name).read_bytes())
+        self.assertEqual(host_metadata(), before)
+
+    def test_source_selection_preserves_tag_like_names_and_the_linked_worktree_index(self):
+        renamed = self.root / "repository\nwith newline"
+        self.source.rename(renamed)
+        self.source = renamed
+        linked = self.root / "linked workspace"
+        self.git("worktree", "add", "-q", "--detach", str(linked))
+        self.source = linked
+        (linked / "ignored").mkdir()
+        (linked / "ignored/tracked.txt").write_text("tracked despite ignore")
+        self.git("add", "--force", "ignored/tracked.txt")
+        (linked / "ignored/untracked.txt").write_text("excluded")
+        untracked = "H 100644 " + self.commit + " 0 staged.txt"
+        (linked / untracked).write_text("untracked despite name")
+        index = Path(os.fsdecode(self.git("rev-parse", "--git-path", "index").rstrip(b"\n")))
+        _, receipt = self.verify()
+        source = receipt["workspace"]["source"]
+        self.assertEqual(source["commit"], self.commit)
+        self.assertEqual(source["indexSha256"], hashlib.sha256(index.read_bytes()).hexdigest())
+        self.assertEqual(source["untracked"], [untracked])
+        self.assertIn("ignored/tracked.txt", source["indexEntries"])
+        self.assertNotIn("ignored/untracked.txt", source["files"])
+        self.assertEqual(source["archive"]["sha256"], hashlib.sha256(self.uploads[0]).hexdigest())
+        with tarfile.open(fileobj=io.BytesIO(self.uploads[0])) as archive:
+            self.assertEqual(
+                archive.extractfile("source/" + untracked).read(), b"untracked despite name"
+            )
+
+    def test_index_symlink_is_rejected_before_execution(self):
+        index = self.source / ".git/index"
+        external = self.root / "external-index"
+        index.rename(external)
+        index.symlink_to(external)
+        with self.assertRaises(OSError):
+            self.verify()
+        self.execution.assert_not_called()
+
+    def test_clean_snapshot_and_every_retry_execute_again_with_new_content_identity(self):
+        first, receipt = self.verify()
+        self.assertFalse(receipt["workspace"]["source"]["dirty"])
+        second, same = self.verify()
+        self.assertNotEqual(first, second)
+        self.assertEqual(
+            receipt["workspace"]["source"]["fingerprint"],
+            same["workspace"]["source"]["fingerprint"],
+        )
+        self.assertEqual(self.uploads[0], self.uploads[1])
+        self.assertEqual(
+            receipt["workspace"]["source"]["archive"]["sha256"],
+            same["workspace"]["source"]["archive"]["sha256"],
+        )
+        (self.source / "tracked.txt").write_bytes(b"fix\n")
+        (self.source / "token.rs").write_text("// A source filename, not a credential file.\n")
+        third, fixed = self.verify()
+        self.assertNotEqual(second, third)
+        self.assertNotEqual(
+            same["workspace"]["source"]["contentSha256"],
+            fixed["workspace"]["source"]["contentSha256"],
+        )
+        self.assertIn("token.rs", fixed["workspace"]["source"]["files"])
+        with tarfile.open(fileobj=io.BytesIO(self.uploads[2])) as archive:
+            selection = json.loads(archive.extractfile("source/.navi-ci-source-files.json").read())
+        self.assertIn("token.rs", selection["files"])
+        self.assertNotEqual(
+            same["workspace"]["source"]["sourceFiles"]["sha256"],
+            fixed["workspace"]["source"]["sourceFiles"]["sha256"],
+        )
+        self.assertEqual(len(self.argv), 3)
+        self.assertEqual(self.events.count("cleanup"), 3)
+
+    def test_guest_failure_collects_diagnostics_and_fix_retry_never_reuses_success(self):
+        self.failure = subprocess.CalledProcessError(17, ["guest-fixture"])
+        directory, receipt = self.verify()
+        self.assertEqual(receipt["exitCode"], 1)
+        self.assertTrue((directory / "artifacts/result.txt").exists())
+        self.failure = None
+        (self.source / "tracked.txt").write_text("fixed source")
+        _, retried = self.verify()
+        self.assertEqual(retried["exitCode"], 0)
+        self.assertEqual(len(self.argv), 2)
+        self.assertEqual(self.events.count("cleanup"), 2)
+
+    def test_staged_changes_are_recorded_even_when_working_bytes_match_the_commit(self):
+        original = (self.source / "tracked.txt").read_bytes()
+        (self.source / "tracked.txt").write_text("index-only change")
+        self.git("add", "tracked.txt")
+        (self.source / "tracked.txt").write_bytes(original)
+        _, receipt = self.verify()
+        source = receipt["workspace"]["source"]
+        self.assertTrue(source["dirty"])
+        self.assertTrue(source["indexDirty"])
+        self.assertEqual(
+            source["files"]["tracked.txt"]["sha256"], hashlib.sha256(original).hexdigest()
+        )
+
+    def test_result_collision_never_overwrites_an_earlier_job_or_replays_it(self):
+        job_id = uuid.UUID("12345678-1234-1234-1234-123456789abc")
+        with patch.object(local.uuid, "uuid4", return_value=job_id):
+            directory, _ = self.verify()
+            receipt = (directory / "lease.json").read_bytes()
+            with self.assertRaises(FileExistsError):
+                self.verify()
+        self.assertEqual((directory / "lease.json").read_bytes(), receipt)
+        self.assertEqual(len(self.argv), 1)
+        self.assertEqual(self.events.count("construct"), 1)
+
+    def test_idle_daemon_allows_direct_job_but_execution_lease_blocks_before_vm_construction(self):
+        with Lease(self.config["host"]["state"], daemon=True):
+            _, receipt = self.verify()
+        self.assertEqual(receipt["exitCode"], 0)
+        with Lease(self.config["host"]["state"]), self.assertRaises(LeaseBusy):
+            self.verify()
+        self.assertEqual(self.events.count("construct"), 1)
+        self.assertEqual(len(self.argv), 1)
+
+    def test_guest_environment_keys_are_reserved_before_provider_construction(self):
+        for profile, key in (
+            ("macos", "VM_RUNNER_ARTIFACTS_DIR"),
+            ("macos", "VM_RUNNER_PREPARED_MANIFEST_SHA256"),
+            ("windows", "vm_runner_source_files"),
+            ("windows", "VM_RUNNER_DOTNET_X64_BIN"),
+        ):
+            with self.subTest(profile=profile, key=key):
+                self.config["profiles"][profile]["environment"] = {key: "user override"}
+                with self.assertRaisesRegex(ValueError, key + " is reserved for VM Runner"):
+                    self.verify(profile=profile)
+        self.assertNotIn("construct", self.events)
+
+    def test_tart_argv_is_data_with_guest_cwd_artifacts_and_copied_profile_overrides(self):
+        self.config["profiles"]["macos"].update(
+            tools_root="/provisioned",
+            path=["/explicit/bin"],
+            environment={
+                "VALUE": 'literal $(never) "quoted"',
+                "REMOVE": None,
+                "VM_RUNNER_OWNED_VM": "1",
+            },
+        )
+        before = copy.deepcopy(self.config)
+        command = [
+            "{tools_root}/python/bin/python3",
+            "{workspace}/script.py",
+            "",
+            'quoted "arg"',
+            "$(literal); &",
+            "{artifacts}",
+        ]
+        _, receipt = self.verify(command=command, timeout=19)
+        argv, options = self.argv[0]
+        guest = "/tmp/" + receipt["name"]
+        self.assertEqual(
+            argv[-6:],
+            [
+                "/provisioned/python/bin/python3",
+                guest + "/source/script.py",
+                "",
+                'quoted "arg"',
+                "$(literal); &",
+                guest + "/artifacts",
+            ],
+        )
+        shell_flag = argv.index("-c")
+        script = argv[shell_flag + 1]
+        self.assertEqual(len(self.tart_commands), 2)
+        self.assertEqual(argv[shell_flag + 5], guest + "/artifacts")
+        self.assertIn('/bin/mkdir -m 700 "$3" || exit;', script)
+        self.assertIn('cd "$workspace" || exit;', script)
+        self.assertIn('exec "$@"', script)
+        self.assertIn("VM_RUNNER_ARTIFACTS_DIR=" + guest + "/artifacts", argv)
+        self.assertIn("VM_RUNNER_OWNED_VM=1", argv)
+        unset = [value for index, value in enumerate(argv) if index and argv[index - 1] == "-u"]
+        self.assertIn("VM_RUNNER_SOURCE_MANIFEST", unset)
+        self.assertIn('VALUE=literal $(never) "quoted"', argv)
+        self.assertIn("-u", argv)
+        self.assertTrue(
+            any(
+                value.startswith(
+                    "PATH=/explicit/bin:/provisioned/python/bin:/provisioned/rust/bin:/provisioned/node/bin:/provisioned/dotnet:"
+                )
+                for value in argv
+            )
+        )
+        self.assertIn('[ -d "$HOME/.cargo/bin" ]', script)
+        self.assertIn("CARGO_HOME=/provisioned/cargo-home", argv)
+        self.assertIn('export DOTNET_ROOT="$tools/dotnet"', script)
+        self.assertIn('export DOTNET_BIN="$tools/dotnet/dotnet"', script)
+        self.assertEqual(options["timeout"], 19)
+        self.assertNotIn("stdin", options)
+        self.assertNotIn("commandInput", receipt["workspace"])
+        self.assertIsInstance(receipt["owner"]["identity"], str)
+        self.assertEqual(self.config, before)
+
+    def test_tart_guest_stdin_freezes_bytes_before_lease_and_preserves_literal_argv(self):
+        input_file = self.root / "guest check.txt"
+        data = b"stdin-only fixture\r\n\x00\xff{workspace}\n"
+        input_file.write_bytes(data)
+        command = ["/usr/bin/python3", "-", "", "$(literal); &", 'quoted "arg"', "{workspace}"]
+        snapshot = workspace.snapshot_workspace(self.source)
+        owner_identity = f"501 Tue Nov 8 20:30:00 2026 python --guest-stdin {input_file}"
+        owner_digest = {"sha256": hashlib.sha256(owner_identity.encode()).hexdigest()}
+
+        def replace_original(directory):
+            registry = Path(self.config["host"]["state"]) / "local-job.json"
+            self.assertEqual(json.loads(registry.read_bytes())["owner"]["identity"], owner_digest)
+            self.assertNotIn(os.fsencode(input_file), registry.read_bytes())
+            input_file.unlink()
+            input_file.write_bytes(b"changed after capture")
+
+        with patch.object(local, "process_identity", return_value=owner_identity):
+            directory, receipt = self.verify(
+                command=command,
+                guest_stdin=input_file,
+                expect_content_sha256=snapshot["contentSha256"],
+                on_job_ready=replace_original,
+            )
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertEqual(receipt["owner"], {"pid": os.getpid(), "identity": owner_digest})
+        self.assertEqual(self.command_inputs, [data])
+        self.assertEqual(
+            self.argv[0][0][-len(command) :], [*command[:-1], f"/tmp/{receipt['name']}/source"]
+        )
+        record = receipt["workspace"]
+        self.assertEqual(record["command"], command)
+        self.assertEqual(record["source"]["contentSha256"], snapshot["contentSha256"])
+        self.assertEqual(
+            record["commandInput"], {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        )
+        self.assertEqual(json.loads((directory / "workspace.json").read_bytes()), record)
+        for name in ("workspace.json", "lease.json"):
+            persisted = (directory / name).read_bytes()
+            self.assertNotIn(os.fsencode(input_file), persisted)
+            self.assertNotIn(b"stdin-only fixture", persisted)
+
+    def test_invalid_guest_stdin_is_rejected_before_capture_or_lease(self):
+        input_file = self.root / "stdin"
+        input_file.write_bytes(b"ab")
+        symlink = self.root / "symlink"
+        symlink.symlink_to(input_file)
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo)
+        for path in (self.root / "missing", self.root, symlink, fifo):
+            with (
+                self.subTest(path=path.name),
+                patch.object(workspace, "_verified_capture") as capture,
+                self.assertRaisesRegex(
+                    ValueError, "--guest-stdin requires a readable regular file"
+                ),
+            ):
+                self.verify(guest_stdin=path)
+            capture.assert_not_called()
+        for options, expected in (
+            ({"maximum_bytes": 1}, "--guest-stdin exceeds --maximum-bytes=1"),
+            ({"profile": "windows"}, "--guest-stdin requires Tart"),
+        ):
+            with (
+                self.subTest(options=options),
+                patch.object(workspace, "_verified_capture") as capture,
+                self.assertRaisesRegex(ValueError, expected),
+            ):
+                self.verify(guest_stdin=input_file, **options)
+            capture.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "Workspace content SHA-256 differs"):
+            self.verify(guest_stdin=input_file, expect_content_sha256="f" * 64)
+        self.execution.assert_not_called()
+        self.assertFalse(self.results.exists())
+
+    def test_tart_prepared_base_is_forwarded_and_explicit_cargo_home_is_preserved(self):
+        base = {
+            "name": "prepared-fixture",
+            "identity": {
+                "path": str(Path(self.config["host"]["tart_home"]) / "vms/prepared-fixture"),
+                "device": 41,
+                "inode": 42,
+                "ecid": "fixture-ecid",
+                "macAddress": "00:00:00:00:00:01",
+            },
+            "image": self.config["profiles"]["macos"]["image"],
+            "manifest_sha256": "c" * 64,
+        }
+        profile = self.config["profiles"]["macos"]
+        profile.update(tools_root="/Users/admin/vm-runner-tools", prepared_base=base)
+        for value in ("/explicit/cargo", None):
+            profile["environment"] = {"CARGO_HOME": value}
+            _, receipt = self.verify()
+            self.assertEqual(receipt["vmProfile"]["prepared_base"], base)
+            argv = self.argv[-1][0]
+            script = argv[argv.index("-c") + 1]
+            self.assertNotIn("export CARGO_HOME=", script)
+            if value is not None:
+                self.assertIn("CARGO_HOME=" + value, argv)
+
+    def test_windows_uses_zip_existing_session_guest_workspace_and_artifact_contract(self):
+        self.config["profiles"]["windows"]["environment"] = {
+            "CARGO_HOME": r"C:\Tools\cargo",
+            "VM_RUNNER_OWNED_VM": "1",
+        }
+        with (
+            patch.object(workspace, "_payload", wraps=workspace._payload) as build_payload,
+            patch(
+                "vm_runner.local_windows._source_snapshot",
+                side_effect=AssertionError("Workspace ZIP is already private"),
+            ),
+        ):
+
+            def check_archive_unlinked(_):
+                stream = build_payload.call_args.args[1]
+                self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
+
+            _, receipt = self.verify(
+                profile="windows",
+                command=[r"{tools_root}\python\python.exe", "script.py", "{workspace}", "{lease}"],
+                on_job_ready=check_archive_unlinked,
+            )
+        spec, options = self.argv[0]
+        self.assertEqual(spec["argv"][0], r"C:\Tools\python\python.exe")
+        self.assertEqual(spec["cwd"], "C:\\w\\" + receipt["name"])
+        self.assertEqual(spec["argv"][2], spec["cwd"])
+        self.assertEqual(spec["argv"][3], receipt["lease"])
+        env = spec["environment"]
+        self.assertEqual(
+            env["VM_RUNNER_ARTIFACTS_DIR"], "C:\\jobs\\" + receipt["name"] + "\\artifacts"
+        )
+        self.assertEqual(env["VM_RUNNER_OWNED_VM"], "1")
+        self.assertIsNone(env["VM_RUNNER_SOURCE_MANIFEST"])
+        self.assertIn(r"C:\Tools\git\cmd", spec["path"])
+        self.assertIn(r"C:\Tools\cargo\bin", spec["path"])
+        registered = receipt["workspace"]["source"]["archive"]
+        self.assertEqual(registered["format"], "zip")
+        self.assertEqual(
+            receipt["sourceArchive"],
+            {
+                "complete": True,
+                "bytes": registered["bytes"],
+                "sha256": registered["sha256"],
+            },
+        )
+        self.assertEqual(registered["bytes"], len(self.uploads[0]))
+        self.assertEqual(registered["sha256"], hashlib.sha256(self.uploads[0]).hexdigest())
+        with zipfile.ZipFile(io.BytesIO(self.uploads[0])) as archive:
+            self.assertEqual(archive.read("tracked.txt"), b"committed bytes\n")
+            self.assertFalse(any(name.startswith("source/") for name in archive.namelist()))
+
+    def framework(self):
+        root = self.source / "Artifacts/F.framework"
+        version = root / "Versions/A"
+        for name in ("F", "Headers/f.h", "Modules/module.modulemap", "Resources/notice.txt"):
+            path = version / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture " + name.encode())
+        links = {
+            "F": "Versions/Current/F",
+            "Headers": "Versions/Current/Headers",
+            "Modules": "Versions/Current/Modules",
+            "Resources": "Versions/Current/Resources",
+            "Versions/Current": "A",
+        }
+        for name, target in links.items():
+            (root / name).symlink_to(target)
+        self.git("add", "Artifacts")
+        self.git("commit", "-qm", "tracked versioned framework")
+        return root, links
+
+    def test_tart_preserves_tracked_framework_link_topology_and_link_hashes(self):
+        root, links = self.framework()
+        _, receipt = self.verify()
+        source = receipt["workspace"]["source"]
+        self.assertFalse(source["dirty"])
+        self.assertEqual(source["archive"]["omittedLinks"], [])
+        with tarfile.open(fileobj=io.BytesIO(self.uploads[0])) as archive:
+            for name, target in links.items():
+                relative = "Artifacts/F.framework/" + name
+                member = archive.getmember("source/" + relative)
+                self.assertTrue(member.issym())
+                self.assertEqual(member.linkname, target)
+                record = source["files"][relative]
+                self.assertEqual(record["mode"], "120000")
+                self.assertEqual(
+                    record["sha256"], hashlib.sha256(("symlink:" + target).encode()).hexdigest()
+                )
+            destination = self.root / "extracted"
+            destination.mkdir()
+            archive.extractall(destination, filter="data")
+        copied = destination / "source/Artifacts/F.framework"
+        for name, target in links.items():
+            self.assertEqual(os.readlink(copied / name), target)
+        self.assertEqual((copied / "Headers/f.h").read_bytes(), (root / "Headers/f.h").read_bytes())
+        self.assertEqual((copied / "F").read_bytes(), (root / "F").read_bytes())
+
+    def test_windows_omits_only_framework_links_and_records_exact_omissions(self):
+        _, links = self.framework()
+        _, receipt = self.verify(profile="windows")
+        expected = sorted("Artifacts/F.framework/" + name for name in links)
+        self.assertEqual(self.argv[0][0]["environment"]["CARGO_HOME"], r"C:\Tools\cargo-home")
+        self.assertEqual(receipt["workspace"]["source"]["archive"]["omittedLinks"], expected)
+        with zipfile.ZipFile(io.BytesIO(self.uploads[0])) as archive:
+            self.assertFalse(set(expected) & set(archive.namelist()))
+            self.assertEqual(archive.read("Artifacts/F.framework/Versions/A/F"), b"fixture F")
+            selection = json.loads(archive.read(".navi-ci-source-files.json"))
+        self.assertEqual(
+            selection["files"],
+            sorted(receipt["workspace"]["source"]["files"].keys() - set(expected)),
+        )
+        self.assertFalse(set(expected) & set(selection["files"]))
+
+    def test_relative_links_are_bounded_and_unsafe_chains_are_never_transferred(self):
+        folder = self.source / "folder"
+        folder.mkdir()
+        link = folder / "alias"
+        link.symlink_to("../tracked.txt")
+        _, receipt = self.verify()
+        self.assertEqual(
+            receipt["workspace"]["source"]["files"]["folder/alias"]["link"], "../tracked.txt"
+        )
+        link.unlink()
+        for target in (
+            "../../outside",
+            "../.env",
+            "../.git/config",
+            "missing",
+            "alias",
+            ".",
+            "directory/../tracked.txt",
+        ):
+            link.symlink_to(target)
+            self.execution.reset_mock()
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.verify()
+            self.execution.assert_not_called()
+            link.unlink()
+        link.symlink_to("other")
+        (folder / "other").symlink_to("alias")
+        with self.assertRaisesRegex(ValueError, "Cyclic"):
+            self.verify()
+        link.unlink()
+        (folder / "other").unlink()
+        link.symlink_to("../tracked.txt")
+        self.execution.reset_mock()
+        with self.assertRaisesRegex(ValueError, "outside macOS frameworks"):
+            self.verify(profile="windows")
+        self.execution.assert_not_called()
+        link.unlink()
+        for index in range(41):
+            (folder / ("chain" + str(index))).symlink_to(
+                "chain" + str(index + 1) if index < 40 else "../tracked.txt"
+            )
+        with self.assertRaisesRegex(ValueError, "chain exceeds"):
+            self.verify()
+        self.execution.assert_not_called()
+
+    def test_link_parent_and_link_target_edits_are_rejected(self):
+        files = {"alias": {"link": "real"}, "alias/child": {}, "real/child": {}}
+        with self.assertRaisesRegex(ValueError, "symlink parent"):
+            workspace._check_links(files)
+        link = self.source / "alias"
+        link.symlink_to("tracked.txt")
+        capture = workspace._capture
+
+        def mutate(root, destination, maximum, **options):
+            result = capture(root, destination, maximum, **options)
+            if destination is not None:
+                link.unlink()
+                link.symlink_to("removed.txt")
+            return result
+
+        with (
+            patch.object(workspace, "_capture", side_effect=mutate),
+            self.assertRaisesRegex(ValueError, "Source changed"),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
+
+    def test_snapshot_changes_are_rejected_before_execution_and_payload_is_ephemeral(self):
+        capture = workspace._capture
+        roots = []
+
+        def mutate(root, destination, maximum, **options):
+            result = capture(root, destination, maximum, **options)
+            if destination is not None:
+                roots.append(destination.parent)
+                path = root / "tracked.txt"
+                path.write_bytes(b"x" * path.stat().st_size)
+            return result
+
+        with (
+            patch.object(workspace, "_capture", side_effect=mutate),
+            self.assertRaisesRegex(ValueError, "Source changed"),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
+        self.assertTrue(all(not root.exists() for root in roots))
+
+    def test_untracked_file_added_between_source_scans_stops_execution(self):
+        capture = workspace._capture
+
+        def add_source(root, destination, maximum, **options):
+            result = capture(root, destination, maximum, **options)
+            if destination is not None:
+                (root / "added.txt").write_text("new source")
+            return result
+
+        with (
+            patch.object(workspace, "_capture", side_effect=add_source),
+            self.assertRaisesRegex(
+                ValueError, "changed while capturing|Source changed while snapshotting"
+            ),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
+
+    def test_regular_file_replaced_during_first_capture_never_reaches_execution(self):
+        replacement = self.root / "replacement.txt"
+        replacement.write_bytes(b"different inode")
+        stat = os.stat
+        capture = workspace._capture
+        staging = []
+        reads = 0
+
+        def capture_root(root, destination, maximum, **options):
+            if destination is not None:
+                staging.append(destination.parent)
+            return capture(root, destination, maximum, **options)
+
+        def replace_at_recheck(path, *args, **kwargs):
+            nonlocal reads
+            if path == "tracked.txt" and kwargs.get("dir_fd") is not None:
+                reads += 1
+                if reads == 2:
+                    replacement.replace(self.source / path)
+            return stat(path, *args, **kwargs)
+
+        with (
+            patch.object(workspace, "_capture", side_effect=capture_root),
+            patch.object(workspace.os, "stat", side_effect=replace_at_recheck),
+            self.assertRaisesRegex(ValueError, "Source changed while being captured"),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
+        self.assertEqual(len(staging), 1)
+        self.assertFalse(staging[0].exists())
+
+    def test_tracked_file_removed_during_capture_leaves_no_partial_archive_member(self):
+        nested = self.source / "nested"
+        nested.mkdir()
+        target = nested / "tracked.bin"
+        target.write_bytes(b"x" * (workspace.TRANSFER_BYTES + 1))
+        self.git("add", "nested/tracked.bin")
+        stat = os.stat
+        reads = 0
+
+        def remove_at_recheck(path, *args, **kwargs):
+            nonlocal reads
+            if path == "tracked.bin" and kwargs.get("dir_fd") is not None:
+                reads += 1
+                if reads == 2:
+                    target.unlink()
+            return stat(path, *args, **kwargs)
+
+        with patch.object(workspace.os, "stat", side_effect=remove_at_recheck):
+            _, receipt = self.verify()
+        self.assertEqual(receipt["workspace"]["source"]["missing"], ["nested/tracked.bin"])
+        with tarfile.open(fileobj=io.BytesIO(self.uploads[0])) as archive:
+            self.assertFalse(any(name.startswith("source/nested") for name in archive.getnames()))
+
+    def test_regular_file_publication_does_not_replace_a_staged_file_or_follow_a_parent_link(self):
+        staging = self.root / "staging"
+        destination = staging / "source"
+        destination.mkdir(parents=True)
+        staged = destination / "tracked.txt"
+        staged.write_text("already staged")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (destination / "nested").symlink_to(outside)
+        (self.source / "nested").mkdir()
+        (self.source / "nested/new.txt").write_text("source bytes")
+        descriptor = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, descriptor)
+        with self.assertRaises(FileExistsError):
+            workspace._read(descriptor, "tracked.txt", destination, 1024, "sha1")
+        with self.assertRaisesRegex(ValueError, "symlink parent"):
+            workspace._read(descriptor, "nested/new.txt", destination, 1024, "sha1")
+        self.assertEqual(staged.read_text(), "already staged")
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(list(staging.iterdir()), [destination])
+
+    def test_host_git_queries_never_invoke_project_filters_or_fsmonitor(self):
+        marker = self.root / "must-not-exist"
+        (self.source / ".gitattributes").write_text("*.txt filter=host-code\n")
+        self.git("add", ".gitattributes")
+        self.git("commit", "-qm", "attributes before registering filter")
+        self.git("config", "filter.host-code.clean", "touch " + str(marker) + "; cat")
+        hook = self.root / "fsmonitor"
+        hook.write_text("#!/bin/sh\ntouch '" + str(marker) + "'\n")
+        hook.chmod(0o755)
+        self.git("config", "core.fsmonitor", str(hook))
+        (self.source / "tracked.txt").write_text("dirty source")
+        self.verify()
+        self.assertFalse(marker.exists())
+
+    def test_links_special_files_secrets_and_ownership_collisions_never_reach_execution(self):
+        outside = self.root / "outside"
+        outside.write_text("private bytes")
+        for name in (
+            ".env.local",
+            "credentials.json",
+            "nested/secret.txt",
+            "id_ed25519",
+            "private.pem",
+            "private.p8",
+            "release.env",
+            "sparkle_private_key",
+            "Signing.local.xcconfig",
+            "lease.json",
+            ".source-upload.json",
+        ):
+            target = self.source / name
+            target.parent.mkdir(exist_ok=True)
+            target.write_text("must not export")
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.verify()
+            target.unlink()
+        for target in (outside, self.source / "tracked.txt"):
+            link = self.source / "link"
+            link.symlink_to(target)
+            with self.subTest(target=target), self.assertRaises((ValueError, OSError)):
+                self.verify()
+            link.unlink()
+        hardlink = self.source / "hardlink"
+        os.link(outside, hardlink)
+        with self.assertRaisesRegex(ValueError, "regular files"):
+            self.verify()
+        hardlink.unlink()
+        fifo = self.source / "tracked.txt"
+        fifo.unlink()
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(ValueError, "regular files"):
+            self.verify()
+        self.execution.assert_not_called()
+
+    def test_parent_symlink_and_tracked_ignored_secret_are_not_exported(self):
+        folder = self.source / "folder"
+        folder.mkdir()
+        (folder / "child.txt").write_text("tracked")
+        self.git("add", "folder")
+        (folder / "child.txt").unlink()
+        folder.rmdir()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "child.txt").write_text("private")
+        folder.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises((ValueError, OSError)):
+            self.verify()
+        folder.unlink()
+        (self.source / ".env").write_text("tracked ignored secret")
+        self.git("add", "-f", ".env")
+        with self.assertRaisesRegex(ValueError, "Secret"):
+            self.verify()
+        self.execution.assert_not_called()
+
+    def test_size_path_and_argument_validation_precedes_execution(self):
+        for options in (
+            {"maximum_bytes": 1},
+            {"expect_content_sha256": "a" * 63},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.verify(**options)
+        for command in ([], [""], ["fixture", "nul\0arg"], "host shell command"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                workspace.verify_workspace(self.config, "macos", self.source, command, self.results)
+        self.results = self.source / "output"
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            self.verify()
+        self.results = self.root / "retained-file"
+        self.results.write_text("retained")
+        with self.assertRaises(FileExistsError):
+            self.verify()
+        self.assertEqual(self.results.read_text(), "retained")
+        self.execution.assert_not_called()
+
+    def test_rejected_bounds_identify_the_flag_value_and_limit_before_capture(self):
+        requested_bytes = 138 * 1024 * 1024
+        for options, expected in (
+            (
+                {"maximum_bytes": requested_bytes},
+                f"--maximum-bytes={requested_bytes} is outside the supported range: "
+                "1..67108864 bytes (64 MiB maximum)",
+            ),
+            (
+                {"timeout": 86401},
+                "--timeout=86401 is outside the supported range: 1..86400 seconds",
+            ),
+            (
+                {"timeout": 0},
+                "--timeout=0 is outside the supported range: 1..86400 seconds",
+            ),
+        ):
+            with (
+                self.subTest(options=options),
+                patch.object(workspace, "_verified_capture") as capture,
+                self.assertRaises(ValueError) as error,
+            ):
+                self.verify(**options)
+            self.assertEqual(str(error.exception), expected)
+            capture.assert_not_called()
+        self.execution.assert_not_called()
+        self.assertFalse(self.results.exists())
+
+    def test_windows_invalid_archive_paths_are_rejected_before_transport(self):
+        for name in ("CON.txt", "trailing.", "colon:name"):
+            target = self.source / name
+            target.write_text("source")
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.verify(profile="windows")
+            target.unlink()
+        self.execution.assert_not_called()
+
+    def test_invalid_windows_command_and_missing_tools_placeholder_precede_execution(self):
+        for command in (
+            ["python.exe", "script.py"],
+            [r"C:\Tools\script.cmd"],
+            [r"\\host\share\tool.exe"],
+        ):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                self.verify(profile="windows", command=command)
+        with self.assertRaisesRegex(ValueError, "tools_root"):
+            self.verify(command=["{tools_root}/python3"])
+        self.execution.assert_not_called()
+
+    def test_guest_offline_rejects_windows_before_any_capture(self):
+        with (
+            patch.object(workspace, "_verified_capture") as capture,
+            self.assertRaisesRegex(ValueError, "--guest-offline requires Tart"),
+        ):
+            self.verify(profile="windows", guest_offline=True)
+        capture.assert_not_called()
+        self.execution.assert_not_called()
+
+    def test_cli_helper_leaves_config_loading_and_dispatch_to_parent(self):
+        parser = argparse.ArgumentParser()
+        workspace.add_parser(parser.add_subparsers(dest="command", required=True))
+        args = parser.parse_args(
+            [
+                "verify-workspace",
+                "macos",
+                "--workspace",
+                str(self.source),
+                "--results",
+                str(self.results),
+                "--timeout",
+                "23",
+                "--sources",
+                str(self.root / "sources.zip"),
+                "--expect-content-sha256",
+                "a" * 64,
+                "--guest-offline",
+                "--guest-stdin",
+                str(self.root / "stdin"),
+                "--",
+                "/usr/bin/python3",
+                "script.py",
+                "--caller-option",
+            ]
+        )
+        with patch.object(workspace, "verify_workspace", return_value=("result", {})) as verify:
+            self.assertEqual(workspace.run_from_args(self.config, args), ("result", {}))
+        self.assertEqual(
+            verify.call_args.args,
+            (
+                self.config,
+                "macos",
+                self.source,
+                ["/usr/bin/python3", "script.py", "--caller-option"],
+                self.results,
+            ),
+        )
+        self.assertEqual(verify.call_args.kwargs["timeout"], 23)
+        self.assertEqual(verify.call_args.kwargs["sources"], self.root / "sources.zip")
+        self.assertEqual(verify.call_args.kwargs["expect_content_sha256"], "a" * 64)
+        self.assertIs(verify.call_args.kwargs["guest_offline"], True)
+        self.assertEqual(verify.call_args.kwargs["guest_stdin"], self.root / "stdin")
+        self.assertIsNone(verify.call_args.kwargs["on_job_ready"])
+
+    def test_cli_help_displays_source_size_and_command_timeout_limits(self):
+        parser = argparse.ArgumentParser()
+        workspace.add_parser(parser.add_subparsers(dest="command", required=True))
+        output = io.StringIO()
+        with patch("sys.stdout", output), self.assertRaises(SystemExit) as exit:
+            parser.parse_args(["verify-workspace", "--help"])
+        self.assertEqual(exit.exception.code, 0)
+        help_text = " ".join(output.getvalue().split())
+        self.assertIn("Guest command timeout (1..86400 seconds)", help_text)
+        self.assertIn(
+            "Size limit for source, offline archive, and guest stdin (1..67108864 bytes (64 MiB maximum))",
+            help_text,
+        )
+        self.assertIn("--guest-stdin FILE", help_text)
+
+    def test_announce_job_directory_flushes_after_saving_receipt_and_before_vm_create(self):
+        parser = argparse.ArgumentParser()
+        workspace.add_parser(parser.add_subparsers(dest="command", required=True))
+        args = parser.parse_args(
+            [
+                "verify-workspace",
+                "macos",
+                "--workspace",
+                str(self.source),
+                "--results",
+                str(self.results),
+                "--announce-job-directory",
+                "--",
+                "/usr/bin/python3",
+                "script.py",
+            ]
+        )
+        test = self
+
+        class Terminal(io.StringIO):
+            broken = False
+
+            def flush(self):
+                test.assertEqual(test.events, ["construct"])
+                location = Path(self.getvalue().removeprefix("Job directory: ").strip())
+                receipt = json.loads((location / "lease.json").read_text())
+                test.assertEqual(receipt["state"], "preparing")
+                test.assertEqual(receipt["workspace"]["source"]["commit"], test.commit)
+                test.assertTrue((location / "vm.log").is_file())
+                if self.broken:
+                    raise BrokenPipeError("Progress reader closed")
+
+        for broken in (False, True):
+            self.events.clear()
+            terminal = Terminal()
+            terminal.broken = broken
+            with (
+                self.subTest(broken=broken),
+                patch("sys.stderr", terminal),
+                patch("sys.stdout", io.StringIO()) as stdout,
+            ):
+                directory, receipt = workspace.run_from_args(self.config, args)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(terminal.getvalue(), f"Job directory: {directory}\n")
+                self.assertEqual(receipt["exitCode"], 0)
+                self.assertIn("create", self.events)
+
+
+if __name__ == "__main__":
+    unittest.main()

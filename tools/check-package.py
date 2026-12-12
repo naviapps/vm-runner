@@ -1,0 +1,187 @@
+"""Build and accept the installed CLI away from its source checkout."""
+
+import argparse
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LICENSE = ROOT / "LICENSE"
+
+
+def check_distribution(run, work, runtime_files):
+    distributions = work / "dist"
+    build = ("uv", "build", "--python", sys.executable, "--no-python-downloads")
+    # uv builds the wheel from the sdist when neither artifact flag is set.
+    run(*build, "--out-dir", distributions, ROOT, cwd=work)
+    source = next(distributions.glob("*.tar.gz"))
+    with tarfile.open(source) as archive:
+        directory = source.name.removesuffix(".tar.gz")
+        member = f"{directory}/LICENSE"
+        with archive.extractfile(member) as license_file:
+            assert license_file.read() == LICENSE.read_bytes()
+        prefix = f"{directory}/vm_runner/"
+        assert {
+            name.removeprefix(prefix) for name in archive.getnames() if name.startswith(prefix)
+        } == runtime_files, "Unexpected runtime inventory in the source distribution"
+        archive.extractall(work, filter="data")
+
+    # Build from a tree with local files next to the shipped recipes and examples.
+    local_files = {
+        ".github/local-fixture.toml",
+        "acceptance/local-fixture.json",
+        "docs/local-fixture.md",
+        "examples/minimal/source/local-fixture.json",
+        "provisioning/macos-26/local-fixture.toml",
+        "tools/controller-release-tree/local-fixture.toml",
+    }
+    source_tree = work / directory
+    for path in local_files:
+        (source_tree / path).touch(exist_ok=False)
+    fixture_dist = work / "fixture-dist"
+    run(*build, "--sdist", "--offline", "--out-dir", fixture_dist, source_tree, cwd=work)
+    with tarfile.open(next(fixture_dist.glob("*.tar.gz"))) as archive:
+        packaged = {name.removeprefix(directory + "/") for name in archive.getnames()}
+        assert packaged.isdisjoint(local_files), "Source distribution included local files"
+    return next(distributions.glob("*.whl"))
+
+
+def check_installation(run, work, environment, package, interpreter, runtime_files):
+    work.mkdir()
+    installation = work / "environment"
+    run(
+        interpreter, "-I", "-B", "-m", "venv", "--without-pip", "--symlinks", installation, cwd=work
+    )
+    python = installation / "bin/python"
+    command = installation / "bin/vm-runner"
+    run("uv", "pip", "install", "--python", python, "--offline", "--no-deps", package, cwd=work)
+    first_use = work / "first-use"
+    first_use.mkdir()
+    first_use_environment = environment | {
+        "PATH": str(work / "missing-host-tools"),
+        "HOME": str(first_use),
+    }
+    example = run(
+        command,
+        "config-example",
+        cwd=first_use,
+        capture=True,
+        run_environment=first_use_environment,
+    )
+    assert example == (ROOT / "vm_runner/config.example.toml").read_bytes()
+    assert not list(first_use.iterdir()), "Printing the example wrote host state"
+    probe = r"""
+import importlib.metadata, json, sys
+from pathlib import Path
+import vm_runner
+
+root = Path(vm_runner.__file__).parent
+for resource in ("windows_runner_guest.py", "windows_local_guest.py"):
+    assert (root / resource).is_file(), resource
+distribution = importlib.metadata.distribution("vm-runner")
+assert not distribution.requires, distribution.requires
+assert distribution.metadata["License-Expression"] == "MIT"
+assert distribution.metadata.get_all("License-File") == ["LICENSE"]
+license_file, = (path for path in distribution.files if path.match("*.dist-info/licenses/LICENSE"))
+assert distribution.locate_file(license_file).read_bytes() == Path(sys.argv[1]).read_bytes()
+print(json.dumps(str(root)))
+"""
+    package_root = Path(
+        json.loads(run(python, "-I", "-B", "-c", probe, LICENSE, cwd=work, capture=True))
+    )
+    assert package_root.resolve().is_relative_to(installation.resolve())
+    config = work / "local.toml"
+    config.write_text(
+        "[host]\n"
+        f"state = {json.dumps(str(work / 'state'))}\n"
+        f"tart_home = {json.dumps(str(work / 'tart'))}\n"
+        'tart = "/usr/bin/false"\n'
+        'launch_agent_label = "com.example.vm-runner"\n'
+        "[repositories]\n[runner]\n[profiles]\n",
+        encoding="utf-8",
+    )
+    checked = run(
+        command,
+        "--config",
+        config,
+        "preflight",
+        "--config-only",
+        cwd=first_use,
+        capture=True,
+        run_environment=first_use_environment,
+    )
+    assert json.loads(checked) == {"repositories": [], "profiles": []}
+    assert not (work / "state").exists(), "Config-only preflight wrote host state"
+    agent = plistlib.loads(run(command, "--config", config, "launch-agent", cwd=work, capture=True))
+    assert agent["Label"] == "com.example.vm-runner"
+    assert agent["ProgramArguments"][0] == str(python)
+    assert agent["ProgramArguments"][1:4] == ["-B", "-m", "vm_runner"]
+    assert Path(agent["WorkingDirectory"]).resolve().is_relative_to(installation.resolve())
+    for cache in package_root.rglob("__pycache__"):
+        shutil.rmtree(cache)
+    before = {
+        path.relative_to(package_root): path.read_bytes()
+        for path in package_root.rglob("*")
+        if path.is_file()
+    }
+    assert {path.as_posix() for path in before} == runtime_files, (
+        "Unexpected installed runtime inventory"
+    )
+    run(*agent["ProgramArguments"], "--help", cwd=agent["WorkingDirectory"], capture=True)
+    after = {
+        path.relative_to(package_root): path.read_bytes()
+        for path in package_root.rglob("*")
+        if path.is_file()
+    }
+    assert after == before, "Generated service invocation changed its installed package"
+    assert not list(package_root.rglob("__pycache__")), "Generated service wrote bytecode"
+    version = run(python, "-I", "-B", "--version", cwd=work, capture=True).decode().strip()
+    print(
+        f"{version}: installed CLI, config, helpers and bytecode-free service interpreter passed."
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--also-python", type=Path, help="Install the same wheel on another Python")
+    args = parser.parse_args()
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("PYTHONPATH", "PYTHONHOME", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")
+    }
+
+    def run(*command, cwd, capture=False, run_environment=None):
+        return subprocess.run(
+            [str(value) for value in command],
+            cwd=cwd,
+            env=environment if run_environment is None else run_environment,
+            stdout=subprocess.PIPE if capture else None,
+            check=True,
+        ).stdout
+
+    runtime_files = {
+        "config.example.toml",
+        *(path.name for path in (ROOT / "vm_runner").glob("*.py")),
+    }
+    interpreters = [sys.executable]
+    if args.also_python is not None:
+        interpreters.append(args.also_python.resolve(strict=True))
+
+    with tempfile.TemporaryDirectory(prefix="vm-runner-package-") as directory:
+        work = Path(directory)
+        package = check_distribution(run, work, runtime_files)
+        for index, interpreter in enumerate(interpreters):
+            check_installation(
+                run, work / f"check-{index}", environment, package, interpreter, runtime_files
+            )
+
+
+if __name__ == "__main__":
+    main()

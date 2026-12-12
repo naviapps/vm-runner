@@ -1,0 +1,105 @@
+# Published runtime archives for reconstructing a neutral environment.
+[macos-26.python]
+runtime = "python"
+version = "3.15.1"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261021/cpython-3.15.1%2B20261021-aarch64-apple-darwin-install_only_stripped.tar.gz"
+sha256 = "1a4eb4d5aa82400de6eeb94e6fc6d870f5fabc97eb1d801f7eeba8072117b11c"
+
+[macos-26.node]
+runtime = "node"
+version = "24.22.1"
+url = "https://nodejs.org/dist/v24.22.1/node-v24.22.1-darwin-arm64.tar.gz"
+sha256 = "89c682593d76cd44233fa53b1563264e7de9cbb189cad169135c5b4fadfbc0a7"
+
+[macos-26.dotnet]
+runtime = "dotnet"
+version = "10.0.403"
+url = "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.403/dotnet-sdk-10.0.403-osx-arm64.tar.gz"
+sha512 = "5893c66b48ea3674c7da18501059d606e96f3672fabe4d5e41762e692c7c83df3ee0b2b9dc5a0786191da2dc413d7335158101c14c935ab217f31ac2529770f3"
+
+# The package contains the exact launcher attested by the SDK and website checks.
+[macos-26.mise]
+runtime = "mise"
+version = "2026.10.24"
+bottle_tag = "arm64_tahoe"
+url = "https://ghcr.io/v2/homebrew/core/mise/blobs/sha256:f307b2afde4aeb2521a70fd8229a75fb9a13da12fe8dbce2eb48edf2f8d9c3ee"
+sha256 = "f307b2afde4aeb2521a70fd8229a75fb9a13da12fe8dbce2eb48edf2f8d9c3ee"
+executable_sha256 = "fc886cf18eb741f5fd0088eb96fb8c66c612fc653468bbc65581beebd6682a01"
+
+[macos-26.rustc]
+runtime = "rust"
+version = "1.99.1"
+url = "https://static.rust-lang.org/dist/2026-10-15/rustc-1.99.1-aarch64-apple-darwin.tar.xz"
+sha256 = "23948a0a9c162fd2952defb3fb0462c44e8fcfd1a4ab8a274a1e1bdb2cf810a3"
+
+[macos-26.cargo]
+runtime = "rust"
+version = "1.99.1"
+url = "https://static.rust-lang.org/dist/2026-10-15/cargo-1.99.1-aarch64-apple-darwin.tar.xz"
+sha256 = "685e563d94db1f003ffa5f5831439eec02569b9950b69867953c8213269c1eaf"
+
+[macos-26.rust-std]
+runtime = "rust"
+version = "1.99.1"
+url = "https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-aarch64-apple-darwin.tar.xz"
+sha256 = "fe79d6ab5a0321de26463999d8c112b8ad3eafbcbcf822d66a2300b45dde1031"
+
+[macos-26.clippy]
+runtime = "rust"
+version = "1.99.1"
+url = "https://static.rust-lang.org/dist/2026-10-15/clippy-1.99.1-aarch64-apple-darwin.tar.xz"
+sha256 = "c463f31831196702fc544900a0dc4c1837905327507fbec751fe46e59ca098bf"
+
+[macos-26.rustfmt]
+runtime = "rust"
+version = "1.99.1"
+url = "https://static.rust-lang.org/dist/2026-10-15/rustfmt-1.99.1-aarch64-apple-darwin.tar.xz"
+sha256 = "8b80dda570f140ee9ced8799294e812bba847a025f185bae4cba85a2ba235570"
+
+[windows-11.python]
+runtime = "python"
+version = "3.15.2"
+url = "https://www.python.org/ftp/python/3.15.2/python-3.15.2-arm64.exe"
+sha256 = "a3957667a6305f0fa4c5ce6c73def927ddcad36190b9e27eb4a04e1a9a153c93"
+
+[windows-11.git]
+runtime = "git"
+version = "v2.56.1.windows.1"
+url = "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/PortableGit-2.56.1-arm64.7z.exe"
+sha256 = "0dca0d9f760924a7e6752235d7dd6eb1a9b508ee714b6ed15d89252e5a58c5c9"
+
+[windows-11.dotnet]
+runtime = "dotnet"
+version = "10.0.404"
+url = "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10.0.404-win-arm64.zip"
+sha512 = "55c041098c709c898d416eaea9a56ab1d17ee884167b2093a5b3d68935a283d15ea796a880b9cf281baccdab56eae1537fae91627f480a68dec081734f535cf5"
+
+[windows-11.dotnet-x64]
+runtime = "dotnet"
+version = "10.0.404"
+url = "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10.0.404-win-x64.zip"
+sha512 = "330ddd2665b43cd2e428216a0d8ea1ac7bb19b5434fdc530e62010dc3b52823a620bf95489d628e1ed6f5122401793ee4887cca4a019122361a1231497f632ee"
+
+[windows-11.rustc]
+runtime = "rust"
+version = "1.100.0"
+url = "https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-pc-windows-msvc.tar.xz"
+sha256 = "c002385afb94f49cbf0be6fc0da0cc563b509c675ef79cb429601beba418a5dd"
+
+[windows-11.cargo]
+runtime = "rust"
+version = "1.100.0"
+url = "https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-pc-windows-msvc.tar.xz"
+sha256 = "6aed8eb1e9dc4fb1bd6e294a6ccb9d9fb74ca0e73fb9b9f2d8fc4f497be7abd5"
+
+[windows-11.rust-std-arm64]
+runtime = "rust"
+version = "1.100.0"
+url = "https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-pc-windows-msvc.tar.xz"
+sha256 = "685fe68603036a9726d42ddc287ea8d15a42b50e538018efdd1b4a39dd427fd6"
+
+[windows-11.rust-std-x64]
+runtime = "rust"
+version = "1.100.0"
+url = "https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-pc-windows-msvc.tar.xz"
+sha256 = "24ad2f28791e08a573b9c7df5efa3ace884eecd1fa7e7f5b62c65f4b49bb4532"

@@ -1,0 +1,22 @@
+# The Visual Studio release, compiler and SDK measured on the accepted guest.
+# See https://learn.microsoft.com/en-us/visualstudio/releases/2026/release-history.
+[windows]
+build = "26300"
+visualStudio = "18.11.2"
+msvc = "14.51.36231"
+sdk = "10.0.26100.0"
+rustHost = "aarch64-pc-windows-msvc"
+rustupVersion = "1.29.3"
+
+[assets.build-tools]
+url = "https://download.visualstudio.microsoft.com/download/pr/9a3f23c2-cc94-49a0-88c0-f9f19f2ac9df/c217be69e6547c77c62d870394cd649a7a85ab86fcaa526a6ff629d1ec043e77/vs_BuildTools.exe"
+sha256 = "c217be69e6547c77c62d870394cd649a7a85ab86fcaa526a6ff629d1ec043e77"
+
+[assets.rustup]
+url = "https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-pc-windows-msvc/rustup-init.exe"
+sha256 = "407e0d72f81d26a01f9d032b8317908cbb2917ba22765474b682b41390792ad9"
+
+# The official release manifest also pins optional Rust components and targets.
+[assets.rust-manifest]
+url = "https://static.rust-lang.org/dist/channel-rust-1.100.0.toml"
+sha256 = "3051e859570f64a8c5acb9d09e87425db52c7d97287c67e8f6d57d7d34ef9258"

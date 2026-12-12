@@ -1,0 +1,6 @@
+# Apple CDN publishes the SHA-256 in the restore object's response headers.
+[macos]
+version = "27.2.1"
+build = "26B131"
+ipsw_url = "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw"
+ipsw_sha256 = "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f"

@@ -1,0 +1,53 @@
+{
+  "cargoHome": "/Users/admin/navi-ci-tools/cargo-home",
+  "content": "Public tool binaries only; no repositories, registrations or credentials.",
+  "playwright": {
+    "@playwright/test": {
+      "integrity": "sha512-IaYGml/nSOiZWROfPtuIL7neuu9qDOZ3TNvNljUIrhDMxiGTgPjzj/g9p9RxpS2tSepPDRY+UwAaEeiKtUvIAg==",
+      "version": "1.64.1"
+    },
+    "playwright": {
+      "integrity": "sha512-HCrVhHr5QQuwYoswEUGTb7gGp522yflbv/ST8nF4sFWGuLjQCt17Q/EubpGGSNKYn1tsTCPZxqHhHCfVURu7UA==",
+      "version": "1.64.1"
+    },
+    "playwright-core": {
+      "integrity": "sha512-BC4s8y6SEVA6Q1rSxZTto8hI1KUI3xXlHGZgvGqP4IqPdI/a6FX9H29IDNz7vKo9l21b6LfYosScPL6M3xxyDQ==",
+      "version": "1.64.1"
+    }
+  },
+  "playwrightBrowserMetadataSha256": "2cfd419f71ac6475d81e1301fa86c34cf2a2a6bae2a0da4b5a2b18310216b6bf",
+  "publicRegistryArchiveSha256": "f37ad405e26b0464028c224e23b21403f95b8560e66847ac4e86c52cb072ff2d",
+  "publicRegistryCrates": 182,
+  "publicSwiftPins": {
+    "grdb.swift": "b83108d10f42680d78f23fe4d4d80fc88dab3212",
+    "keyboardshortcuts": "772133d9dbe800fdac0473226822994c5c162c58",
+    "sentry-cocoa": "2f64c77f77514acd01780d1aac86ae75b7fccd04",
+    "sparkle": "ab7d71291238df6e0492143b120c9b696a35f603",
+    "swift-collections": "844289ac455816e193f1dbbe014f3c4dbe429410",
+    "swift-custom-dump": "4fb9e7cbb4b8f5a7354005db39447f570d6b3e19",
+    "swift-issue-reporting": "b23bb4493c439d3e05152bc167014235ba3d47fc",
+    "swift-snapshot-testing": "1488390b0735e726564b948bf08b384398bdab5c",
+    "swift-subprocess": "dbe21bd7dfd4ffef8c32588918542a8abfa1b54c",
+    "swift-syntax": "050f1a346fbbac0ca2cfb15a95274f7bd1cf0ccf",
+    "swift-system": "869129b7bf4ecc57b97d0193ad29690ca2134750"
+  },
+  "runnerArchiveSha256": "25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388",
+  "runtimeVersions": {
+    "dotnet": "10.0.403",
+    "node": "24.22.1",
+    "python": "3.15.1",
+    "rust": "1.99.1"
+  },
+  "rustCargoArchiveSha256": "4a7bb707403e481062ed21f54ac9836565a81ebaa659dd58097f97e2a4b31896",
+  "schema": 1,
+  "toolArchiveSha256": "6d6c554ed6f9030bc24ad242b3e09dcd2f0c58dc345910b5b49718eb6f4cccbd",
+  "vendorImage": "ghcr.io/cirruslabs/macos-tahoe-xcode@sha256:f8315a2f627daf64ab2c4e11d29a4d267953902a16151ee28fcdd7185927c317",
+  "inheritedPublicTools": {
+    "previousManifestSHA256": "5081e9650c8dbbaaf8089c3005be567b5c0f395a9ef5c07a2640dcde4eae821e",
+    "archiveSHA256": "6805454ea6f40ccfea2e70a29e7ebd499da2d069f5b3fbc2e3ee2f3c8773b2df"
+  },
+  "stockXcode": {
+    "version": "Xcode 27.2\nBuild version 27B52",
+    "developerDirectory": "/Applications/Xcode_27.2.app/Contents/Developer"
+  }
+}
