@@ -13,7 +13,7 @@ from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-from tests._parallels_fixtures import guest_inspection, parallels_config, sealed_policy
+from tests._parallels_fixtures import guest_inspection, sealed_policy
 from vm_runner import (
     local,
     local_windows,
@@ -109,16 +109,21 @@ class WindowsIdentityValidationTests(unittest.TestCase):
         local_windows.validate(host, dict(custom, dedicated=True))
 
     def test_config_load_adopts_the_exact_custom_name_without_relaxing_identity(self):
+        example = (
+            Path(__file__).resolve().parents[1] / "vm_runner/config.example.toml"
+        ).read_text()
+        custom = example.replace(
+            'vm_name = "vm-runner-windows-11-arm64"',
+            'vm_name = "Windows 11"\ndedicated = true',
+        ).replace(
+            'home = "~/Parallels/vm-runner-windows-11-arm64.pvm"', 'home = "/tmp/Windows 11.pvm"'
+        )
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            custom = parallels_config(root).replace(
-                'vm_name = "vm-runner-windows"', 'vm_name = "Windows 11"\ndedicated = true'
-            )
-            path = root / "ci.toml"
+            path = Path(directory) / "ci.toml"
             path.write_text(custom)
             windows = load(path)["profiles"]["windows-11"]
         self.assertEqual(windows["vm_name"], "Windows 11")
-        self.assertEqual(windows["home"], str(root / "Windows.pvm"))
+        self.assertEqual(windows["home"], "/tmp/Windows 11.pvm")
         for changes in (
             {"vm_id": "1" * 36},
             {"baseline": "{" + "1" * 36 + "}"},

@@ -14,7 +14,6 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .job_identity import local_job_lease
-from .providers import VM_PROVIDERS, WINDOWS_HOST_PATHS, WINDOWS_PROVIDERS
 
 MAX_RECEIPT_BYTES = 1024 * 1024
 LOCAL_RECEIPT_IDENTITY_FIELDS = ("schema", "name", "lease", "backend", "host", "owner")
@@ -65,11 +64,7 @@ def require_finished_actions(directory):
 
 
 def local_host_settings(host, provider):
-    keys = (
-        ("state", WINDOWS_HOST_PATHS[provider])
-        if provider in WINDOWS_PROVIDERS
-        else ("state", "tart_home", "tart")
-    )
+    keys = ("state", "prlctl") if provider == "parallels" else ("state", "tart_home", "tart")
     settings = {key: host[key] for key in keys}
     for key, value in settings.items():
         if not Path(value).is_absolute():
@@ -163,7 +158,7 @@ def read_registered_local_receipt(host, pointer, *, maximum_bytes=MAX_RECEIPT_BY
         type(pointer["schema"]) is not int
         or pointer["schema"] != 1
         or pointer["state"] != "registered"
-        or backend not in VM_PROVIDERS
+        or backend not in ("tart", "parallels")
         or not isinstance(lease, str)
         or local_job_lease(name) != lease
         or not path.is_absolute()

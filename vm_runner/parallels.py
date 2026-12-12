@@ -116,8 +116,6 @@ class WindowsRunner:
     reads of the one launch's nonce, source hash and Windows process identities.
     """
 
-    breakaway_from_job = True
-
     def __init__(self, vm, record, log):
         self.vm, self.record, self.log = vm, record, log
         self.returncode = None
@@ -464,15 +462,12 @@ class WindowsRunner:
             if stream is not None:
                 stream.close()
 
-    def request(self, action, *, deadline=None, setup="", user=True, **values):
+    def request(self, action, *, deadline=None, setup="", **values):
         if hashlib.sha256(self.source).hexdigest() != self.record["sourceSHA256"]:
             raise RuntimeError("Windows runner supervisor source changed before launch")
         script = python_stdin_script(self.vm.profile, self.source, isolated=True)
-        if action == "launch" and not self.breakaway_from_job:
-            values["breakawayFromJob"] = False
         payload = json.dumps(dict(self.record, action=action, **values)).encode()
         attempts = 1 if action == "launch" else 3
-        identity = {} if user else {"user": False}
         for attempt in range(attempts):
             timeout = 30 if action == "launch" else 10
             if deadline is not None:
@@ -486,7 +481,6 @@ class WindowsRunner:
                     capture_output=True,
                     timeout=timeout,
                     deadline=time.monotonic() + timeout,
-                    **identity,
                 )
                 if action == "launch":
                     return
@@ -646,10 +640,7 @@ def guest_probe_marker(stage):
 def record_guest_probe_failure(diagnostics, error):
     # Ignore arbitrary output and the last unterminated line, including when
     # slicing or a timed-out transport truncated a marker.
-    stderr = getattr(error, "stderr", None) or b""
-    if isinstance(stderr, str):
-        stderr = stderr.encode("utf-8", errors="replace")
-    stderr = stderr[:GUEST_PROBE_DIAGNOSTIC_LIMIT]
+    stderr = (getattr(error, "stderr", None) or b"")[:GUEST_PROBE_DIAGNOSTIC_LIMIT]
     stage = "unobserved"
     for line in reversed(stderr.split(b"\n")[:-1]):
         if observed := GUEST_PROBE_STAGES.get(line.removesuffix(b"\r")):
@@ -753,9 +744,8 @@ def script_frame(script):
     return base64.b64encode(script.encode()) + b"\n"
 
 
-class WindowsMachine:
+class Parallels:
     runner_platform = "windows"
-    runner_class = None
 
     @property
     def work_folder(self):
@@ -767,6 +757,149 @@ class WindowsMachine:
         self.name = receipt["name"]
         self.process = None
         self.env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
+        self.vm_id = profile["vm_id"]
+
+    def run(self, *arguments, **kwargs):
+        return subprocess.run(
+            [self.host["prlctl"], *arguments],
+            env=self.env,
+            check=True,
+            timeout=kwargs.pop("timeout", 120),
+            **kwargs,
+        )
+
+    def details(self, *, timeout=120):
+        values = json.loads(
+            self.run("list", "-i", "-j", self.vm_id, capture_output=True, timeout=timeout).stdout
+        )
+        if len(values) != 1 or values[0]["ID"] != self.vm_id:
+            raise RuntimeError("Parallels VM identity changed")
+        return values[0]
+
+    def identity(self, *, timeout=None):
+        details = self.details() if timeout is None else self.details(timeout=timeout)
+        return self._identity_from_details(details)
+
+    def _identity_from_details(self, details):
+        home = Path(details["Home"]).resolve()
+        if (
+            details["Name"] != self.profile["vm_name"]
+            or home != Path(self.profile["home"]).resolve()
+        ):
+            raise RuntimeError("Designated CI machine name or home changed")
+        stat = home.stat()
+        return {
+            "id": self.vm_id,
+            "path": str(home),
+            "device": stat.st_dev,
+            "inode": stat.st_ino,
+            "name": details["Name"],
+            "baseline": self.profile["baseline"],
+        }
+
+    def verify(self, *, timeout=None):
+        details = self.details() if timeout is None else self.details(timeout=timeout)
+        if self._identity_from_details(details) != self.receipt.get("vmIdentity"):
+            raise RuntimeError("Windows CI machine ownership changed")
+        return details
+
+    def create(self):
+        evidence = require_windows_build_evidence(self.profile)
+        details = self.details()
+        self._require_stopped(details)
+        self.validate_policy(details)
+        identity = self._identity_from_details(details)
+        if evidence is not None and identity != evidence[0]:
+            raise WindowsBuildEvidenceError("Windows build evidence belongs to a different VM")
+        self._baseline_snapshot()
+        details = self.details()
+        if self._identity_from_details(details) != identity:
+            raise RuntimeError("Windows CI machine ownership changed")
+        self._require_stopped(details)
+        self.receipt["vmIdentity"] = identity
+        if evidence is not None:
+            self.receipt["windowsBuildEvidence"] = evidence[1]
+        self.save()
+        self.validate_policy(self._restore_baseline())
+
+    @staticmethod
+    def _require_stopped(details):
+        if details["State"] != "stopped":
+            raise RuntimeError("Windows CI VM must already be stopped; refusing a running machine")
+
+    def _baseline_snapshot(self):
+        raw = self.run("snapshot-list", self.vm_id, "-j", capture_output=True).stdout
+        snapshots = json.loads(raw) if raw.strip() else {}
+        snapshot = snapshots.get(self.profile["baseline"])
+        if snapshot is None or snapshot["state"] != "poweroff":
+            raise RuntimeError("Windows baseline must be an existing powered-off snapshot")
+        return snapshot
+
+    def _restore_baseline(self):
+        self._require_stopped(self.verify())
+        self.run(
+            "snapshot-switch",
+            self.vm_id,
+            "-i",
+            self.profile["baseline"],
+            "--skip-resume",
+            stdout=self.log,
+            stderr=self.log,
+        )
+        details = self.verify()
+        if details["State"] != "stopped":
+            raise RuntimeError("Windows baseline did not return to stopped state")
+        return details
+
+    @staticmethod
+    def validate_policy(details):
+        if (
+            details["Host Shared Folders"]["enabled"]
+            or details["Guest Shared Folders"]["enabled"]
+            or details["Shared Profile"]["enabled"]
+            or details["SmartMount"]["enabled"]
+            or details["Miscellaneous Sharing"]["Shared clipboard mode"] != "off"
+            or details["Miscellaneous Sharing"]["Shared cloud"] != "off"
+            or details["Shared Applications"]["Host-to-guest apps sharing"] != "off"
+            or details["Shared Applications"]["Guest-to-host apps sharing"] != "off"
+            or any(
+                details["USB and Bluetooth"][key] != "off"
+                for key in (
+                    "Automatic sharing cameras",
+                    "Automatic sharing bluetooth",
+                    "Automatic sharing smart cards",
+                    "Automatic sharing gamepads",
+                )
+            )
+            or details["Advanced"]["Share host location"] != "off"
+            or details["Advanced"]["Public SSH keys synchronization"] != "off"
+            or details["Hardware"].get("sound0", {}).get("enabled", False)
+        ):
+            raise RuntimeError("CI guest sharing policy changed")
+        if details["Security"]["TPM enabled"] != "yes" or details["EFI Secure boot"] != "on":
+            raise RuntimeError("Windows CI TPM/Secure Boot policy changed")
+
+    def powershell(self, script, *, user=True, deadline=None, **kwargs):
+        timeout = kwargs.pop("timeout", 120)
+        if deadline is None:
+            self.verify()
+        else:
+            remaining = min(timeout, deadline - time.monotonic())
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("Parallels guest control", timeout)
+            self.verify(timeout=remaining)
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired("Parallels guest control", timeout)
+        payload = kwargs.pop("input", b"")
+        return subprocess.run(
+            invocation(self.host["prlctl"], self.vm_id, user),
+            env=self.env,
+            check=True,
+            input=script_frame(script) + payload,
+            timeout=timeout,
+            **kwargs,
+        )
 
     def _idempotent_powershell(
         self,
@@ -785,7 +918,7 @@ class WindowsMachine:
         for attempt in range(3):
             now = time.monotonic() if deadline is not None else None
             if deadline is not None and now >= deadline:
-                raise TimeoutError(f"Windows {operation} exceeded its deadline")
+                raise TimeoutError(f"Parallels {operation} exceeded its deadline")
             attempt_deadline = min(deadline, now + timeout) if retry_timeouts else deadline
             try:
                 return self.powershell(
@@ -797,7 +930,7 @@ class WindowsMachine:
                 if diagnostics is not None:
                     record_guest_probe_failure(diagnostics, error)
                 if attempt == 2:
-                    raise TimeoutError(f"Windows {operation} transport timed out") from None
+                    raise TimeoutError(f"Parallels {operation} transport timed out") from None
             except subprocess.CalledProcessError as error:
                 if diagnostics is not None:
                     record_guest_probe_failure(diagnostics, error)
@@ -808,12 +941,29 @@ class WindowsMachine:
                     raise
                 if attempt == 2:
                     detail = "" if diagnostics is not None else "; see vm.log"
-                    raise RuntimeError(f"Windows {operation} transport failed{detail}") from None
+                    raise RuntimeError(f"Parallels {operation} transport failed{detail}") from None
             time.sleep(3 if deadline is None else min(3, max(0, deadline - time.monotonic())))
 
-    def wait_for_windows_desktop(self, *, deadline=None):
-        if deadline is None:
-            deadline = time.monotonic() + self.profile.get("boot_timeout", DEFAULT_BOOT_TIMEOUT)
+    def start(self):
+        self._require_stopped(self.verify())
+        self.run("start", self.vm_id, stdout=self.log, stderr=self.log)
+        lines = subprocess.check_output(
+            ["/bin/ps", "-axo", "pid=,command="], text=True
+        ).splitlines()
+        matches = [
+            int(line.split()[0])
+            for line in lines
+            if "/prl_vm_app " in line and "--uuid {" + self.vm_id + "}" in line
+        ]
+        if len(matches) != 1:
+            raise RuntimeError("Started Parallels VM process could not be uniquely identified")
+        pid = matches[0]
+        identity = process_identity(pid, require_observation=True)
+        if identity is None:
+            raise RuntimeError("Started Parallels VM process exited before ownership was recorded")
+        self.receipt["vmProcess"] = {"pid": pid, "identity": identity}
+        self.save()
+        deadline = time.monotonic() + self.profile.get("boot_timeout", DEFAULT_BOOT_TIMEOUT)
         script = (
             guest_probe_marker("desktop")
             + DESKTOP_CHECK
@@ -852,15 +1002,13 @@ class WindowsMachine:
             + ";$wc=0;if(Test-Path -LiteralPath $w){$wc=@(Get-ChildItem -LiteralPath $w -Force).Count};"
             + guest_probe_marker("os-cim")
             + "$os=Get-CimInstance Win32_OperatingSystem;"
-            "$cpu=Get-CimInstance Win32_Processor | Select-Object -First 1;"
-            "$arch=@{0='X86';9='X64';12='Arm64'}[[int]$cpu.Architecture];"
             + guest_probe_marker("license-cim")
             + "$lic=Get-CimInstance SoftwareLicensingProduct -Filter "
             "\"ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f'\" | "
             "Where-Object {$_.Name -like 'Windows*' -and $_.PartialProductKey -and $_.LicenseStatus -eq 1};"
             + guest_probe_marker("result")
             + "[pscustomobject]@{osVersion=$os.Version;build=$os.BuildNumber;"
-            "architecture=$arch;"
+            "architecture=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString();"
             "session=(Get-Process -Id $PID).SessionId;user=[Environment]::UserName;activated=($null -ne $lic);desktop=$d.ToString();"
             "toolsPythonPresent=(Test-Path -LiteralPath " + quote(python) + " -PathType Leaf);"
             "workspaceEntries=$wc;workEntries=@(Get-ChildItem -LiteralPath "
@@ -906,6 +1054,14 @@ class WindowsMachine:
             raise RuntimeError("Windows baseline lacks the configured transport Python")
         return value
 
+    def is_running(self):
+        process = self.receipt.get("vmProcess", {})
+        return (
+            bool(process.get("identity"))
+            and process_identity(process["pid"]) == process["identity"]
+            and self.details()["State"] == "running"
+        )
+
     def _verify_provisioning_receipt(self, expected_sha256):
         path = PureWindowsPath(self.profile["tools_root"]) / RECEIPT_NAME
         script = (
@@ -929,6 +1085,75 @@ class WindowsMachine:
         return verify_provisioning(
             base64.b64decode(output, validate=True), expected_sha256, self.profile
         )
+
+    def publish_baseline(self, name, description, *, provisioning_sha256=None):
+        """Seal an owned, stopped environment; callers explicitly adopt the UUID.
+
+        Provisioning never promotes a baseline after arbitrary project execution.
+        The caller retains the existing baseline until separate acceptance passes.
+        """
+        if (
+            not isinstance(name, str)
+            or not 1 <= len(name) <= 128
+            or "\0" in name
+            or not isinstance(description, str)
+            or len(description) > 1024
+            or "\0" in description
+        ):
+            raise ValueError("Explicit bounded baseline name and description are required")
+        if provisioning_sha256 is not None and not is_sha256(provisioning_sha256):
+            raise ValueError("Windows provisioning receipt requires a full lowercase SHA-256")
+        self.validate_policy(self.verify())
+        if not self.is_running():
+            raise RuntimeError(
+                "Baseline publication requires an owned running guest for final inspection"
+            )
+        self.receipt["preparedGuest"] = self.info()
+        provisioning = (
+            None
+            if provisioning_sha256 is None
+            else self._verify_provisioning_receipt(provisioning_sha256)
+        )
+        self.run("stop", self.vm_id, stdout=self.log, stderr=self.log)
+        details = self.verify()
+        if details["State"] != "stopped":
+            raise RuntimeError("A new Windows baseline must be powered off")
+        self.validate_policy(details)
+        before = json.loads(self.run("snapshot-list", self.vm_id, "-j", capture_output=True).stdout)
+        if any(item["name"] == name for item in before.values()):
+            raise FileExistsError("Baseline name already exists; leave it untouched")
+        self.receipt["baselinePublicationAttempted"] = name
+        self.save()
+        self.run(
+            "snapshot",
+            self.vm_id,
+            "--name",
+            name,
+            "--description",
+            description,
+            timeout=600,
+            stdout=self.log,
+            stderr=self.log,
+        )
+        after = json.loads(self.run("snapshot-list", self.vm_id, "-j", capture_output=True).stdout)
+        added = set(after) - set(before)
+        if len(added) != 1:
+            raise RuntimeError("Unknown snapshot outcome; inspect the recorded publication attempt")
+        baseline = added.pop()
+        if (
+            not re.fullmatch(r"\{[a-f0-9-]{36}\}", baseline)
+            or after[baseline]["name"] != name
+            or after[baseline]["state"] != "poweroff"
+        ):
+            raise RuntimeError("Published baseline identity or stopped state differs")
+        self.validate_policy(self.details())
+        self.receipt["publishedBaseline"] = baseline
+        if provisioning is None:
+            self.receipt.pop("windowsProvisioning", None)
+        else:
+            self.receipt["windowsProvisioning"] = provisioning
+        self.save()
+        return baseline
 
     def install_runner(self, path, digest, log):
         content = Path(path).read_bytes()
@@ -1051,8 +1276,7 @@ class WindowsMachine:
         }
         self.receipt["guestRunner"] = record
         self.save()  # Persist the attempt before any launch effect, including unknown outcomes.
-        make_runner = self.runner_class or WindowsRunner
-        process = self.process = make_runner(self, record, log)
+        process = self.process = WindowsRunner(self, record, log)
         process.start_monitor()
         paths = ";".join(
             str(tools / suffix) for suffix in ("python", "git/cmd", "cargo/bin", "dotnet")
@@ -1065,6 +1289,7 @@ class WindowsMachine:
             RUNNER_PATH_CHECK + "$d=" + quote(directory) + ";"
             "if(-not(Test-RunnerPath $d $true) -or -not(Test-RunnerPath ($d+'\\run.cmd') $false)){throw 'Runner directory changed'};"
             "$env:GIT_CONFIG_GLOBAL=" + quote(job / "gitconfig") + ";"
+            "[void](Test-RunnerPath $env:GIT_CONFIG_GLOBAL $false);"
             "$env:GIT_CONFIG_NOSYSTEM='1';$env:GIT_TERMINAL_PROMPT='0';$env:CARGO_NET_GIT_FETCH_WITH_CLI='true';"
             "$env:PATH=" + quote(paths + ";") + "+$env:PATH;"
             "$env:RUSTUP_HOME=" + quote(tools / "rustup") + ";"
@@ -1314,252 +1539,6 @@ class WindowsMachine:
         finally:
             if isinstance(self.process, WindowsRunner):
                 self.process.close_monitor()
-
-
-class Parallels(WindowsMachine):
-    def __init__(self, host, profile, receipt, save, log):
-        super().__init__(host, profile, receipt, save, log)
-        self.vm_id = profile["vm_id"]
-
-    def run(self, *arguments, **kwargs):
-        return subprocess.run(
-            [self.host["prlctl"], *arguments],
-            env=self.env,
-            check=True,
-            timeout=kwargs.pop("timeout", 120),
-            **kwargs,
-        )
-
-    def details(self, *, timeout=120):
-        values = json.loads(
-            self.run("list", "-i", "-j", self.vm_id, capture_output=True, timeout=timeout).stdout
-        )
-        if len(values) != 1 or values[0]["ID"] != self.vm_id:
-            raise RuntimeError("Parallels VM identity changed")
-        return values[0]
-
-    def identity(self, *, timeout=None):
-        details = self.details() if timeout is None else self.details(timeout=timeout)
-        return self._identity_from_details(details)
-
-    def _identity_from_details(self, details):
-        home = Path(details["Home"]).resolve()
-        if (
-            details["Name"] != self.profile["vm_name"]
-            or home != Path(self.profile["home"]).resolve()
-        ):
-            raise RuntimeError("Designated CI machine name or home changed")
-        stat = home.stat()
-        return {
-            "id": self.vm_id,
-            "path": str(home),
-            "device": stat.st_dev,
-            "inode": stat.st_ino,
-            "name": details["Name"],
-            "baseline": self.profile["baseline"],
-        }
-
-    def verify(self, *, timeout=None):
-        details = self.details() if timeout is None else self.details(timeout=timeout)
-        if self._identity_from_details(details) != self.receipt.get("vmIdentity"):
-            raise RuntimeError("Windows CI machine ownership changed")
-        return details
-
-    def create(self):
-        evidence = require_windows_build_evidence(self.profile)
-        details = self.details()
-        self._require_stopped(details)
-        self.validate_policy(details)
-        identity = self._identity_from_details(details)
-        if evidence is not None and identity != evidence[0]:
-            raise WindowsBuildEvidenceError("Windows build evidence belongs to a different VM")
-        self._baseline_snapshot()
-        details = self.details()
-        if self._identity_from_details(details) != identity:
-            raise RuntimeError("Windows CI machine ownership changed")
-        self._require_stopped(details)
-        self.receipt["vmIdentity"] = identity
-        if evidence is not None:
-            self.receipt["windowsBuildEvidence"] = evidence[1]
-        self.save()
-        self.validate_policy(self._restore_baseline())
-
-    @staticmethod
-    def _require_stopped(details):
-        if details["State"] != "stopped":
-            raise RuntimeError("Windows CI VM must already be stopped; refusing a running machine")
-
-    def _baseline_snapshot(self):
-        raw = self.run("snapshot-list", self.vm_id, "-j", capture_output=True).stdout
-        snapshots = json.loads(raw) if raw.strip() else {}
-        snapshot = snapshots.get(self.profile["baseline"])
-        if snapshot is None or snapshot["state"] != "poweroff":
-            raise RuntimeError("Windows baseline must be an existing powered-off snapshot")
-        return snapshot
-
-    def _restore_baseline(self):
-        self._require_stopped(self.verify())
-        self.run(
-            "snapshot-switch",
-            self.vm_id,
-            "-i",
-            self.profile["baseline"],
-            "--skip-resume",
-            stdout=self.log,
-            stderr=self.log,
-        )
-        details = self.verify()
-        if details["State"] != "stopped":
-            raise RuntimeError("Windows baseline did not return to stopped state")
-        return details
-
-    @staticmethod
-    def validate_policy(details):
-        if (
-            details["Host Shared Folders"]["enabled"]
-            or details["Guest Shared Folders"]["enabled"]
-            or details["Shared Profile"]["enabled"]
-            or details["SmartMount"]["enabled"]
-            or details["Miscellaneous Sharing"]["Shared clipboard mode"] != "off"
-            or details["Miscellaneous Sharing"]["Shared cloud"] != "off"
-            or details["Shared Applications"]["Host-to-guest apps sharing"] != "off"
-            or details["Shared Applications"]["Guest-to-host apps sharing"] != "off"
-            or any(
-                details["USB and Bluetooth"][key] != "off"
-                for key in (
-                    "Automatic sharing cameras",
-                    "Automatic sharing bluetooth",
-                    "Automatic sharing smart cards",
-                    "Automatic sharing gamepads",
-                )
-            )
-            or details["Advanced"]["Share host location"] != "off"
-            or details["Advanced"]["Public SSH keys synchronization"] != "off"
-            or details["Hardware"].get("sound0", {}).get("enabled", False)
-        ):
-            raise RuntimeError("CI guest sharing policy changed")
-        if details["Security"]["TPM enabled"] != "yes" or details["EFI Secure boot"] != "on":
-            raise RuntimeError("Windows CI TPM/Secure Boot policy changed")
-
-    def powershell(self, script, *, user=True, deadline=None, **kwargs):
-        timeout = kwargs.pop("timeout", 120)
-        if deadline is None:
-            self.verify()
-        else:
-            remaining = min(timeout, deadline - time.monotonic())
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired("Parallels guest control", timeout)
-            self.verify(timeout=remaining)
-            timeout = min(timeout, deadline - time.monotonic())
-            if timeout <= 0:
-                raise subprocess.TimeoutExpired("Parallels guest control", timeout)
-        payload = kwargs.pop("input", b"")
-        return subprocess.run(
-            invocation(self.host["prlctl"], self.vm_id, user),
-            env=self.env,
-            check=True,
-            input=script_frame(script) + payload,
-            timeout=timeout,
-            **kwargs,
-        )
-
-    def start(self):
-        self._require_stopped(self.verify())
-        self.run("start", self.vm_id, stdout=self.log, stderr=self.log)
-        lines = subprocess.check_output(
-            ["/bin/ps", "-axo", "pid=,command="], text=True
-        ).splitlines()
-        matches = [
-            int(line.split()[0])
-            for line in lines
-            if "/prl_vm_app " in line and "--uuid {" + self.vm_id + "}" in line
-        ]
-        if len(matches) != 1:
-            raise RuntimeError("Started Parallels VM process could not be uniquely identified")
-        pid = matches[0]
-        identity = process_identity(pid, require_observation=True)
-        if identity is None:
-            raise RuntimeError("Started Parallels VM process exited before ownership was recorded")
-        self.receipt["vmProcess"] = {"pid": pid, "identity": identity}
-        self.save()
-        self.wait_for_windows_desktop()
-
-    def is_running(self):
-        process = self.receipt.get("vmProcess", {})
-        return (
-            bool(process.get("identity"))
-            and process_identity(process["pid"]) == process["identity"]
-            and self.details()["State"] == "running"
-        )
-
-    def publish_baseline(self, name, description, *, provisioning_sha256=None):
-        """Seal an owned, stopped environment; callers explicitly adopt the UUID.
-
-        Provisioning never promotes a baseline after arbitrary project execution.
-        The caller retains the existing baseline until separate acceptance passes.
-        """
-        if (
-            not isinstance(name, str)
-            or not 1 <= len(name) <= 128
-            or "\0" in name
-            or not isinstance(description, str)
-            or len(description) > 1024
-            or "\0" in description
-        ):
-            raise ValueError("Explicit bounded baseline name and description are required")
-        if provisioning_sha256 is not None and not is_sha256(provisioning_sha256):
-            raise ValueError("Windows provisioning receipt requires a full lowercase SHA-256")
-        self.validate_policy(self.verify())
-        if not self.is_running():
-            raise RuntimeError(
-                "Baseline publication requires an owned running guest for final inspection"
-            )
-        self.receipt["preparedGuest"] = self.info()
-        provisioning = (
-            None
-            if provisioning_sha256 is None
-            else self._verify_provisioning_receipt(provisioning_sha256)
-        )
-        self.run("stop", self.vm_id, stdout=self.log, stderr=self.log)
-        details = self.verify()
-        if details["State"] != "stopped":
-            raise RuntimeError("A new Windows baseline must be powered off")
-        self.validate_policy(details)
-        before = json.loads(self.run("snapshot-list", self.vm_id, "-j", capture_output=True).stdout)
-        if any(item["name"] == name for item in before.values()):
-            raise FileExistsError("Baseline name already exists; leave it untouched")
-        self.receipt["baselinePublicationAttempted"] = name
-        self.save()
-        self.run(
-            "snapshot",
-            self.vm_id,
-            "--name",
-            name,
-            "--description",
-            description,
-            timeout=600,
-            stdout=self.log,
-            stderr=self.log,
-        )
-        after = json.loads(self.run("snapshot-list", self.vm_id, "-j", capture_output=True).stdout)
-        added = set(after) - set(before)
-        if len(added) != 1:
-            raise RuntimeError("Unknown snapshot outcome; inspect the recorded publication attempt")
-        baseline = added.pop()
-        if (
-            not re.fullmatch(r"\{[a-f0-9-]{36}\}", baseline)
-            or after[baseline]["name"] != name
-            or after[baseline]["state"] != "poweroff"
-        ):
-            raise RuntimeError("Published baseline identity or stopped state differs")
-        self.validate_policy(self.details())
-        self.receipt["publishedBaseline"] = baseline
-        if provisioning is None:
-            self.receipt.pop("windowsProvisioning", None)
-        else:
-            self.receipt["windowsProvisioning"] = provisioning
-        self.save()
-        return baseline
 
     def _observe_stopped(self, process):
         if not process.get("identity"):

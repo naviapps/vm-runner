@@ -1,25 +1,5 @@
 """Example responses from the Parallels host and Windows guest."""
 
-import json
-
-
-def parallels_config(root, *, extra_host=""):
-    return f"""[host]
-state = {json.dumps(str(root / "state"))}
-prlctl = "/tools/prlctl"
-{extra_host}
-[profiles.windows-11]
-provider = "parallels"
-vm_id = "11111111-1111-1111-1111-111111111111"
-vm_name = "vm-runner-windows"
-home = {json.dumps(str(root / "Windows.pvm"))}
-baseline = "{{22222222-2222-2222-2222-222222222222}}"
-os_build = 26300
-tools_root = 'C:\\tools'
-work_root = 'C:\\work'
-workspace_root = 'C:\\w'
-"""
-
 
 def sealed_policy():
     return {

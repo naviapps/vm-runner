@@ -8,39 +8,25 @@ or [Actions controller](OPERATIONS.md) transport receipts.
 Windows runner setup checks the configured archive hash before transfer and writes
 a completion marker after verified extraction. The installation command returns
 the result of checking the marker, archive hash and runner entry point. If
-guest control loses a response, the controller makes the same checks on that exact
+Parallels loses a response, the controller makes the same checks on that exact
 job candidate. It reuses a completed installation or retries only an absent job
 directory, with bounded attempts. A partial or changed
-installation or a guest policy failure requires worker cleanup. Runner launch
+installation or a guest policy failure requires baseline recovery. Runner launch
 and native effects are never retried by this mechanism.
 
-Windows runner lifetime is tracked inside the guest. One exclusive private `.runner-control` directory holds a
+Windows runner lifetime is tracked inside the guest, independently of the short
+Parallels launch RPC. One exclusive private `.runner-control` directory holds a
 checksummed supervisor, nonce, process creation times, state and stdout/stderr.
 JIT input reaches the detached supervisor through an anonymous pipe and enters
 only the runner child's environment. A lost launch acknowledgement permits up to
 three submissions of the identical nonce/source/input within a shared 30-second
 budget, followed by up to 60 seconds of ownership/state inspection. An existing
 exclusive claim performs no writes or runner startup, including a partial or
-foreign claim. A partial claim stays unknown and requires worker cleanup;
+foreign claim. A partial claim stays unknown and requires baseline restoration;
 it is never replaced. The receipt's `guestRunnerLaunchRequests` distinguishes
 transport submissions from the single native startup. The receipt's
-`guestRunner` and `guestRunnerState` identify guest processes within the worker.
-
-### UTM guest control
-
-UTM uses the QEMU guest agent for noninteractive commands and file transfer.
-After an unlocked console is available, VM Runner stages a checksummed Python
-bridge in the job clone and starts it via a hidden interactive task under the
-logged-in Windows account. The job runs in that console session. The bridge
-uses separate command directories, verifies each input's byte count and
-SHA-256 before opening a request, and checks collected output against its
-recorded size and digest. Runner monitoring reads the guest ownership files
-from session 0, so the status command does not open a window in the console.
-The bridge, task and runner are discarded with the clone.
-
-### Existing Parallels monitoring
-
-Before launch, one current-user Python channel starts read-only, source- and
+`guestRunner` and `guestRunnerState` identify guest processes; they are not host
+PIDs. Before launch, one current-user Python channel starts read-only, source- and
 nonce-checked state streaming. Host polling reuses its validated heartbeats instead
 of repeatedly opening guest consoles that can steal foreground from native tests.
 Startup, freshness, frame size and lifetime are bounded. Before the first ready
@@ -83,7 +69,7 @@ The [local Windows API](LOCAL-VERIFICATION.md#local-windows-arm64-acceptance)
 submits `execute` once and waits for its result over the same transport. Exit
 255 or a transport timeout can leave the guest command's outcome unknown. The
 receipt records the invocation failure. A collection callback can retain
-available output before the runner cleans up the worker.
+available output before the runner restores the stopped baseline.
 
 When a long-running command needs to survive a lost launch response, the caller
 can supervise it inside one `execute_job` operation. Give the guest launcher an
@@ -93,8 +79,8 @@ actual exit status under the job's artifact directory. After a lost response,
 inspect the original claim and result read-only within the same lease and
 deadline. Require the matching completion record and the project's own
 acceptance evidence. An incomplete record at the deadline leaves the outcome
-unknown. Fail the operation so the runner can collect diagnostics and clean up
-the worker.
+unknown. Fail the operation so the runner can collect diagnostics and restore
+the baseline.
 
 ## Source transfer
 
@@ -145,6 +131,6 @@ Console handle and visibility are recorded diagnostics, not pass/fail conditions
 or evidence that a window-management failure is fixed. This fixture exercises a
 fake runner and does not validate the complete Actions Worker pipeline.
 Call `exercise(vm, new_results_directory)` only inside an owned host lease and
-running CI VM lifecycle. The caller owns cleanup in `finally`. This
+running CI VM lifecycle; the caller must stop/restore the VM in `finally`. This
 fixture makes no GitHub requests or runner registrations. Actual listener and
 native desktop acceptance remain separate checks.

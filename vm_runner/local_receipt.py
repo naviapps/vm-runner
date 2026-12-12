@@ -12,7 +12,6 @@ from pathlib import Path, PureWindowsPath
 from .artifacts import MAXIMUM_BYTES
 from .job_identity import local_job_lease
 from .local_artifacts import verify_artifact_archive
-from .providers import WINDOWS_PROVIDERS
 from .windows_provisioning import (
     BUILD_TARGETS,
     DOTNET_SDK_VERSION,
@@ -86,7 +85,7 @@ def _source(record):
 
 
 def _windows_source_archive(record):
-    if record.get("backend") not in WINDOWS_PROVIDERS or "sourceArchive" not in record:
+    if record.get("backend") != "parallels" or "sourceArchive" not in record:
         return None
     source = record["sourceArchive"]
     if (
@@ -104,23 +103,12 @@ def _windows_baseline(record):
     if "windowsProvisioning" not in record:
         return None
     provisioning = record["windowsProvisioning"]
-    backend = record.get("backend")
-    if backend == "utm":
-        vm_id = record["baseIdentity"]["id"]
-        baseline = record["cleanBaseline"]
-        valid_baseline = (
-            is_sha256(baseline)
-            and record["vmProfile"]["baseline"] == baseline
-            and record["vmProfile"]["vm_id"] == vm_id
-            and record["discardedWindowsClone"] == record["vmIdentity"]["id"] != vm_id
-        )
-    else:
-        vm_id = record["vmIdentity"]["id"]
-        baseline = record["publishedBaseline"]
-        valid_baseline = backend == "parallels" and "{" + str(uuid.UUID(baseline)) + "}" == baseline
+    vm_id = record["vmIdentity"]["id"]
+    baseline = record["publishedBaseline"]
     if (
-        str(uuid.UUID(vm_id)) != vm_id
-        or not valid_baseline
+        record.get("backend") != "parallels"
+        or str(uuid.UUID(vm_id)) != vm_id
+        or "{" + str(uuid.UUID(baseline)) + "}" != baseline
         or not isinstance(provisioning, dict)
         or not is_sha256(provisioning.get("receiptSHA256"))
         or not is_sha256(provisioning.get("bundleSHA256"))
@@ -326,10 +314,7 @@ def require_windows_build_evidence(profile):
         target = evidence["target"]
         verified = _require_windows_build(summary, profile["vm_id"], profile["baseline"], target)
         prior_profile = record["vmProfile"]
-        provider = profile.get("provider", "parallels")
-        if record.get("backend") != provider:
-            raise ValueError("Published build evidence belongs to a different VM provider")
-        identity = record["baseIdentity" if provider == "utm" else "vmIdentity"]
+        identity = record["vmIdentity"]
         if (
             identity["name"] != profile["vm_name"]
             or type(prior_profile["os_build"]) is not int
@@ -464,7 +449,7 @@ def main(argv=None):
                 f"Expected commit {args.expect_commit}, found {recorded or 'no source commit'}"
             )
     if args.expect_source_sha256 is not None:
-        if record.get("backend") in WINDOWS_PROVIDERS:
+        if record.get("backend") == "parallels":
             field = "sourceArchive.sha256"
             archive = summary.get("sourceArchive")
             if archive and not archive["complete"]:

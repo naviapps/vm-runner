@@ -606,17 +606,6 @@ class GuestRunnerTests(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn(b"ephemeral-jit", path.read_bytes())
 
-    def test_launch_keeps_the_utm_supervisor_in_its_scheduler_job(self):
-        with (
-            patch.object(guest.subprocess, "DETACHED_PROCESS", 8, create=True),
-            patch.object(guest.subprocess, "Popen") as launch,
-        ):
-            guest.launch(
-                dict(self.spec, source=self.source, secret="fixture-jit", breakawayFromJob=False)
-            )
-        self.assertEqual(launch.call_args.kwargs["creationflags"], 8)
-        self.assertTrue((self.directory / "gitconfig").is_file())
-
     def test_supervisor_records_child_exit_and_restores_power_without_logging_secret(self):
         control = self.prepare()
         child = Mock(pid=22)

@@ -6,7 +6,6 @@ import tomllib
 from pathlib import Path
 
 from .local_windows import validate as validate_windows
-from .providers import WINDOWS_HOST_PATHS, WINDOWS_PROVIDERS
 from .vm import (
     DEFAULT_BOOT_TIMEOUT,
     DEFAULT_JOB_TIMEOUT,
@@ -20,14 +19,7 @@ DEFAULT_RUN_LABEL_PREFIX = "vm-runner-run"
 DEFAULT_LAUNCH_AGENT_LABEL = "com.naviapps.vm-runner"
 DEFAULT_POLL_SECONDS = 30
 
-HOST_PATHS = {
-    "state": None,
-    "tart_home": "TART_HOME",
-    "tart": None,
-    "prlctl": None,
-    "utmctl": None,
-    "gh": None,
-}
+HOST_PATHS = {"state": None, "tart_home": "TART_HOME", "tart": None, "prlctl": None, "gh": None}
 HOST_LABELS = {
     "runner_label": DEFAULT_RUNNER_LABEL,
     "run_label_prefix": DEFAULT_RUN_LABEL_PREFIX,
@@ -36,20 +28,18 @@ HOST_LABELS = {
 SOURCE_KINDS = ("cargo_sources", "swift_sources", "tooling_sources")
 REPOSITORY_IDENTITY_FIELDS = {"id", "default_branch", "visibility", "events"}
 PROFILE_FIELDS = {"provider", "enabled", "environment", "path", "boot_timeout", "job_timeout"}
-WINDOWS_PROFILE_FIELDS = {
-    "home",
-    "vm_id",
-    "vm_name",
-    "dedicated",
-    "baseline",
-    "os_build",
-    "build_evidence",
-    *GUEST_ROOT_FIELDS,
-}
 PROVIDER_FIELDS = {
     "tart": {"image", "prepared_base", "os_major", "cpu", "memory", "tools_root", "clone_timeout"},
-    "parallels": WINDOWS_PROFILE_FIELDS,
-    "utm": WINDOWS_PROFILE_FIELDS | {"clone_timeout", "provisioning_sha256"},
+    "parallels": {
+        "home",
+        "vm_id",
+        "vm_name",
+        "dedicated",
+        "baseline",
+        "os_build",
+        "build_evidence",
+        *GUEST_ROOT_FIELDS,
+    },
 }
 
 
@@ -142,10 +132,10 @@ def load(path, *, path_environment=None):
         provider = _table(profile, f"profiles.{name}").get("provider")
         if provider == "tart":
             required_paths.update(("tart_home", "tart"))
-        elif provider in WINDOWS_PROVIDERS:
-            required_paths.add(WINDOWS_HOST_PATHS[provider])
+        elif provider == "parallels":
+            required_paths.add("prlctl")
         else:
-            raise ValueError(f"profiles.{name}.provider must be tart, utm or parallels")
+            raise ValueError(f"profiles.{name}.provider must be tart or parallels")
     for name, variable in HOST_PATHS.items():
         if name not in host:
             if name in required_paths:
@@ -275,7 +265,7 @@ def load(path, *, path_environment=None):
                 field + ".prepared_base",
                 fields={"name", "image", "identity", "manifest_sha256"},
             )
-        if provider in WINDOWS_PROVIDERS:
+        if provider == "parallels":
             profile["home"] = _host_path(
                 profile.get("home"),
                 field + ".home",
@@ -304,7 +294,7 @@ def load(path, *, path_environment=None):
             _seconds(profile.get(key, default), f"{field}.{key}", 1, 86400)
     for _, identity in enabled_repositories(config):
         for name in identity["profiles"]:
-            platform = "windows" if profiles[name]["provider"] in WINDOWS_PROVIDERS else "macos"
+            platform = "windows" if profiles[name]["provider"] == "parallels" else "macos"
             if platform not in runner:
                 raise ValueError(
                     f"Enabled Actions profiles require a pinned {platform} runner archive"
@@ -327,7 +317,7 @@ def match_profile(config, repository, run, job):
         allowed = {
             "self-hosted",
             "ARM64",
-            "Windows" if profile["provider"] in WINDOWS_PROVIDERS else "macOS",
+            "Windows" if profile["provider"] == "parallels" else "macOS",
             host.get("runner_label", DEFAULT_RUNNER_LABEL),
             name,
             run_label(

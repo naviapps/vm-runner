@@ -17,7 +17,6 @@ from .config import DEFAULT_POLL_SECONDS, match_profile
 from .github import GitHub, GitHubError, GitHubPaginationChanged, queued_job_reason
 from .local_receipt import WindowsBuildEvidenceError, require_windows_build_evidence
 from .parallels import Parallels, WindowsRunner
-from .providers import WINDOWS_HOST_PATHS, WINDOWS_PROVIDERS
 from .sources import prepared as prepare_sources
 from .state import (
     ExecutionInterrupted,
@@ -69,10 +68,6 @@ def archive(config, platform):
 
 
 def virtual_machine(host, profile, receipt, save, log):
-    if profile["provider"] == "utm":
-        from .windows_utm import UTMWindows
-
-        return UTMWindows(host, profile, receipt, save, log)
     provider = Parallels if profile["provider"] == "parallels" else Tart
     return provider(host, profile, receipt, save, log)
 
@@ -91,7 +86,7 @@ def new_receipt(config, profile, *, repository=None, run=None, job=None):
         "owner": {"pid": os.getpid(), "identity": process_identity(os.getpid())},
         "host": {
             key: config["host"][key]
-            for key in ("tart", "tart_home", "tart_volume_uuid", *WINDOWS_HOST_PATHS.values())
+            for key in ("tart", "tart_home", "tart_volume_uuid", "prlctl")
             if key in config["host"]
         },
         "vmProfile": config["profiles"][profile],
@@ -235,7 +230,7 @@ def _recover_terminal_windows_job(config, github, expected, vm, directory):
     receipt, save = vm.receipt, vm.save
     head = receipt.get("headSHA")
     if (
-        vm.profile["provider"] not in WINDOWS_PROVIDERS
+        vm.profile["provider"] != "parallels"
         or receipt["state"] != "running"
         or not receipt["owner"].get("identity")
         or not receipt.get("registrationAttempted")
@@ -291,13 +286,12 @@ def _recover_terminal_windows_job(config, github, expected, vm, directory):
     )
     save()
     destination = directory / "artifacts.zip"
-    provider_path = WINDOWS_HOST_PATHS[vm.profile["provider"]]
     if (
         not expected.get("collect_artifacts", False)
         or receipt["profile"] not in expected["profiles"]
         or receipt["workflow"] not in expected["workflows"]
         or vm.profile != config["profiles"].get(receipt["profile"])
-        or vm.host.get(provider_path) != config["host"].get(provider_path)
+        or vm.host.get("prlctl") != config["host"].get("prlctl")
         or "artifacts" in receipt
         or os.path.lexists(destination)
     ):

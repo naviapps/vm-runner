@@ -279,12 +279,12 @@ profiles = ["macos-26"]
 state = {json.dumps(str(root / "state"))}
 tart_home = {json.dumps(str(root / "vms"))}
 tart = {json.dumps(str(root / "missing-tart"))}
-utmctl = {json.dumps(str(root / "missing-utmctl"))}
+prlctl = {json.dumps(str(root / "missing-prlctl"))}
 
 {profiles}""",
                 encoding="utf-8",
             )
-            for profile, setting in (("macos-26", "tart"), ("windows-11", "utmctl")):
+            for profile, setting in (("macos-26", "tart"), ("windows-11", "prlctl")):
                 with self.subTest(profile=profile):
                     result = _run_cli("--config", str(config), "probe", profile, isolated_home=root)
                     self.assertEqual(result.returncode, 1, result.stderr)
@@ -302,8 +302,8 @@ utmctl = {json.dumps(str(root / "missing-utmctl"))}
                 'provider = "tart"',
                 'provider = "tart"\nenvironment = {EXAMPLE_PORT = "9080"}\npath = ["/example/bin"]',
             ).replace(
-                'provider = "utm"',
-                "provider = \"utm\"\npath = ['C:\\Example\\bin']",
+                'provider = "parallels"',
+                "provider = \"parallels\"\npath = ['C:\\Example\\bin']",
             )
             for table in ('[repositories."example/desktop-app"]', "[profiles.macos-26]"):
                 example = example.replace(table + "\nenabled = false", table + "\nenabled = true")
@@ -349,8 +349,8 @@ utmctl = {json.dumps(str(root / "missing-utmctl"))}
             ),
             (
                 "os_build = 26300",
-                "os_build = 26300\nclone_timeout = 0",
-                "profiles.windows-11: UTM clone_timeout",
+                "os_build = 26300\nclone_timeout = 300",
+                "profiles.windows-11: unknown settings 'clone_timeout'",
             ),
             (
                 "cpu = 6",
@@ -383,7 +383,7 @@ utmctl = {json.dumps(str(root / "missing-utmctl"))}
             ("[runner.macos]\nurl = ", "[runner.macos]\nignored = ", "runner.macos"),
             ("cpu = 6", "cpu = 6.25", "profiles.macos-26"),
             ("memory = 16384\n", "", "profiles.macos-26"),
-            (f'baseline = "{"0" * 64}"\n', "", "profiles.windows-11: UTM baseline"),
+            ('baseline = "{00000000-0000-0000-0000-000000000000}"\n', "", "profiles.windows-11"),
             ("os_build = 26300\n", "", "profiles.windows-11: Windows os_build"),
             ("os_build = 26300", 'os_build = "26300"', "profiles.windows-11: Windows os_build"),
             (
@@ -402,8 +402,8 @@ utmctl = {json.dumps(str(root / "missing-utmctl"))}
                 "profiles.windows-11: Windows tools, work and workspace roots must not overlap",
             ),
             (
-                'provider = "utm"',
-                'provider = "utm"\nenvironment = { Example = "1", EXAMPLE = "2" }',
+                'provider = "parallels"',
+                'provider = "parallels"\nenvironment = { Example = "1", EXAMPLE = "2" }',
                 "profiles.windows-11: Windows environment names must be unique",
             ),
             (

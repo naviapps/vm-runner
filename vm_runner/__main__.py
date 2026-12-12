@@ -9,7 +9,6 @@ from pathlib import Path
 from .config import DEFAULT_LAUNCH_AGENT_LABEL, enabled_repositories, load
 from .controller import probe, recover, serve
 from .github import GitHub
-from .providers import WINDOWS_HOST_PATHS
 from .state import ExecutionInterrupted, Lease, LeaseBusy, interruptible
 from .vm import TartExecutableError, require_native_tart
 from .workspace import WorkspacePathError, add_parser, run_from_args
@@ -132,14 +131,12 @@ def _main():
         return
     if args.command == "probe":
         host = config["host"]
-        provider = config["profiles"][profile]["provider"]
-        if provider == "tart":
+        if config["profiles"][profile]["provider"] == "tart":
             require_native_tart(host["tart"])
         else:
-            key = WINDOWS_HOST_PATHS[provider]
-            executable = Path(host[key])
-            if not executable.is_file() or not os.access(executable, os.X_OK):
-                raise SystemExit(f"vm-runner: host.{key} must be an executable file: {executable}")
+            prlctl = Path(host["prlctl"])
+            if not prlctl.is_file() or not os.access(prlctl, os.X_OK):
+                raise SystemExit(f"vm-runner: host.prlctl must be an executable file: {prlctl}")
     with Lease(config["host"]["state"]), interruptible():
         recover(config, GitHub(config["host"].get("gh", "gh")))
         if args.command == "probe":

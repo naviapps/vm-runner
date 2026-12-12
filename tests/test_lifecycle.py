@@ -12,7 +12,6 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tests._parallels_fixtures import parallels_config
 from vm_runner.__main__ import launch_agent
 from vm_runner.config import load, match_profile, run_label
 from vm_runner.controller import (
@@ -33,8 +32,6 @@ from vm_runner.parallels import Parallels, WindowsRunner
 from vm_runner.sources import prepared
 from vm_runner.state import ExecutionInterrupted, Lease, LeaseBusy, interruptible, phase, write_json
 from vm_runner.vm import StorageUnavailable, TartExecutableError
-
-UTM_BASE = "Library/Containers/com.utmapp.UTM/Data/Documents/vm-runner-windows-11-arm64.utm"
 
 
 class LifecycleTests(unittest.TestCase):
@@ -158,11 +155,10 @@ class LifecycleTests(unittest.TestCase):
             config["host"]["state"], str(home / "Library/Application Support/vm-runner/state")
         )
         self.assertEqual(config["host"]["tart_home"], str(home / ".tart"))
-        windows = config["profiles"]["windows-11"]
-        self.assertEqual(windows["provider"], "utm")
-        self.assertEqual(windows["home"], str(home / UTM_BASE))
-        self.assertIn("utmctl", config["host"])
-        self.assertNotIn("prlctl", config["host"])
+        self.assertEqual(
+            config["profiles"]["windows-11"]["home"],
+            str(home / "Parallels/vm-runner-windows-11-arm64.pvm"),
+        )
         self.assertFalse(
             any(repository["enabled"] for repository in config["repositories"].values())
         )
@@ -176,13 +172,13 @@ class LifecycleTests(unittest.TestCase):
             example.read_text()
             .replace('tart_home = "~/.tart"', 'tart_home = "${TART_HOME}"')
             .replace(
-                f'home = "~/{UTM_BASE}"',
+                'home = "~/Parallels/vm-runner-windows-11-arm64.pvm"',
                 'home = "${VM_RUNNER_WINDOWS_VM_HOME}"',
             )
         )
         paths = {
             "TART_HOME": str(self.root / "External Disk/Tart"),
-            "VM_RUNNER_WINDOWS_VM_HOME": str(self.root / "External Disk/UTM/Windows 11.utm"),
+            "VM_RUNNER_WINDOWS_VM_HOME": str(self.root / "External Disk/Parallels/Windows 11.pvm"),
         }
         with patch.dict(os.environ, paths | {"GH_TOKEN": "management-secret"}):
             captured = {}
@@ -395,7 +391,7 @@ macAddress = "00:00:00:00:00:01"
     def test_locked_shared_volume_defers_windows_as_well(self):
         self.config["host"]["tart_home"] = "/Volumes/Fixture/Tart"
         self.config["host"]["tart_volume_uuid"] = "00000000-0000-0000-0000-000000000001"
-        self.config["profiles"]["windows-11"]["home"] = "/Volumes/Fixture/UTM/Windows 11.utm"
+        self.config["profiles"]["windows-11"]["home"] = "/Volumes/Fixture/Parallels/Windows 11.pvm"
         github = Mock()
         github.queued.return_value = [("example/desktop-app", {}, {})]
         with (
@@ -412,8 +408,8 @@ macAddress = "00:00:00:00:00:01"
         github.request.assert_not_called()
 
     def test_windows_external_storage_needs_no_tart_configuration(self):
-        self.config["host"] = {"state": str(self.root / "state"), "utmctl": "/tools/utmctl"}
-        home = "/Volumes/Fixture/UTM/Windows 11.utm"
+        self.config["host"] = {"state": str(self.root / "state"), "prlctl": "/bin/prlctl"}
+        home = "/Volumes/Fixture/Parallels/Windows 11.pvm"
         self.config["profiles"]["windows-11"]["home"] = home
         with (
             patch("vm_runner.controller.require_external_storage") as storage,
@@ -681,12 +677,7 @@ macAddress = "00:00:00:00:00:01"
                 self.assertEqual(calls, list(stages))
 
     def parallels_cleanup_fixture(self):
-        config_path = self.root / "legacy-parallels.toml"
-        config_path.write_text(parallels_config(self.root))
-        config = load(config_path)
-        profile = config["profiles"]["windows-11"]
-        self.config["profiles"]["windows-11"] = profile
-        self.config["host"]["prlctl"] = config["host"]["prlctl"]
+        profile = self.config["profiles"]["windows-11"]
         home = self.root / profile["vm_name"]
         home.mkdir()
         profile["home"] = str(home)
@@ -896,7 +887,7 @@ macAddress = "00:00:00:00:00:01"
         self.enterContext(patch("vm_runner.controller.process_identity", return_value=None))
         return path, github, vm, run, job
 
-    def test_recovery_collects_an_exact_terminal_windows_job_before_cleanup(self):
+    def test_recovery_collects_an_exact_terminal_windows_job_before_restoring(self):
         path, github, vm, _, job = self.windows_recovery_fixture()
         archive = path.with_name("artifacts.zip")
         vm.recover_artifacts.return_value = {"path": str(archive), "bytes": 42}
@@ -944,7 +935,7 @@ macAddress = "00:00:00:00:00:01"
         self.assertEqual(vm.cleanup.call_count, 6)
         self.assertTrue(all(len(call.args) == 1 for call in github.request.call_args_list))
 
-    def test_recovery_preserves_conclusion_and_cleans_up_after_artifact_failure(self):
+    def test_recovery_preserves_conclusion_and_restores_after_artifact_failure(self):
         path, github, vm, _, _ = self.windows_recovery_fixture()
         vm.recover_artifacts.side_effect = RuntimeError("private transport context")
         recover(self.config, github)
