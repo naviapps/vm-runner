@@ -121,14 +121,13 @@ class WindowsSessionTests(unittest.TestCase):
         self.session = WindowsSession(self.root, self.receipt, Mock(), self.vm, io.BytesIO())
 
     def test_guest_program_is_frozen_once_per_session(self):
-        source = Mock()
-        source.read_bytes.return_value = b"local helper"
+        source = Mock(return_value=b"local helper")
         actions = ["initialize", "source-owned", "initialized", "source-owned"]
-        with patch.object(local_windows, "GUEST_SOURCE", source):
+        with patch.object(local_windows, "local_guest_source", source):
             for action in actions:
                 self.session._python(action, {}, timeout=10)
-                source.read_bytes.return_value = b"changed local helper"
-        source.read_bytes.assert_called_once_with()
+                source.return_value = b"changed local helper"
+        source.assert_called_once_with()
         calls = self.vm.powershell.call_args_list
         self.assertEqual(len({call.args[0] for call in calls}), 1)
         self.assertIn(base64.b64encode(b"local helper").decode(), calls[0].args[0])
@@ -696,7 +695,7 @@ class WorkspaceAclTests(unittest.TestCase):
         )
         scripts = [script for action, script, options in self.calls if action == "acl"]
         self.assertEqual(scripts[0], scripts[1])
-        verifier = base64.b64encode(local_windows.GUEST_SOURCE.read_bytes()).decode()
+        verifier = base64.b64encode(local_windows.local_guest_source()).decode()
         self.assertTrue(
             all(
                 verifier in script

@@ -19,6 +19,7 @@ from .guest_environment import (
     windows_tool_path,
 )
 from .parallels import (
+    WINDOWS_GUEST_FILES,
     private_directory_acl,
     python_stdin_script,
     validate_machine,
@@ -35,6 +36,10 @@ REQUIRED_GUEST_PATHS = ("python", "work_root", "workspace_root")
 OPTIONAL_GUEST_PATHS = ("git", "runner_cache", "tools_root")
 GUEST_SOURCE = Path(__file__).with_name("windows_local_guest.py")
 SOURCE_UPLOAD_TIMEOUT = 300
+
+
+def local_guest_source():
+    return WINDOWS_GUEST_FILES.read_bytes() + b"\n" + GUEST_SOURCE.read_bytes()
 
 
 def _upload_remaining(deadline):
@@ -137,7 +142,7 @@ class WindowsSession:
         # All retries in this lease must use the same guest helper program.
         if self._python_script is None:
             self._python_script = python_stdin_script(
-                self.vm.profile, GUEST_SOURCE.read_bytes(), isolated=False
+                self.vm.profile, local_guest_source(), isolated=False
             )
         return self._transport(
             self._python_script,

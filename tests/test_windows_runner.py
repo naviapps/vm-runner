@@ -14,8 +14,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tests._git_fixtures import export_pack, git_line
+from vm_runner import windows_guest_files
 from vm_runner import windows_local_guest as local_guest
 from vm_runner import windows_runner_guest as guest
+from vm_runner.local_windows import local_guest_source
 from vm_runner.parallels import Parallels, WindowsRunner, runner_source
 
 
@@ -375,18 +377,33 @@ class SourceOwnershipTests(unittest.TestCase):
 
     def test_exact_both_directory_leases_are_verified_read_only_by_guest_protocol(self):
         before = self.snapshot()
-        with (
-            patch.object(local_guest.sys, "argv", ["guest"]),
-            patch.object(
-                local_guest.sys,
-                "stdin",
-                io.StringIO(json.dumps(self.spec | {"action": "source-owned"})),
-            ),
-            patch.object(local_guest.sys, "stdout", io.StringIO()) as output,
-        ):
-            self.assertEqual(local_guest.main(), 0)
-        self.assertEqual(output.getvalue(), "")
+        command = self.spec | {"action": "source-owned"}
+        for program in (local_guest_source, runner_source):
+            with self.subTest(program=program.__name__):
+                arguments = [sys.executable, "-I", "-B", "-c", program().decode("utf-8")]
+                for spec, expected in ((command, 0), (command | {"lease": "foreign"}, 1)):
+                    result = subprocess.run(
+                        arguments,
+                        input=json.dumps(spec).encode("utf-8"),
+                        capture_output=True,
+                        cwd=self.root,
+                        timeout=10,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual(result.stdout, b"")
         self.assertEqual(self.snapshot(), before)
+
+    def test_record_growth_does_not_bypass_the_metadata_size_check(self):
+        marker = Path(self.spec["workspace"]) / "lease.json"
+        record = marker.read_bytes()
+        initial = marker.stat()
+        marker.write_bytes(record + b" " * windows_guest_files.MAXIMUM_RECORD_BYTES)
+        with (
+            patch.object(windows_guest_files, "plain_metadata", return_value=initial),
+            self.assertRaisesRegex(ValueError, "record exceeds limit"),
+        ):
+            windows_guest_files.read_json(marker)
 
     def test_guest_protocol_keeps_failed_ownership_evidence_private(self):
         marker = Path(self.spec["workspace"]) / "lease.json"
@@ -461,7 +478,7 @@ class SourceOwnershipTests(unittest.TestCase):
             with (
                 self.subTest(path=target, changed=changed),
                 patch.object(Path, "lstat", lstat),
-                self.assertRaisesRegex(ValueError, "Unsafe source transfer"),
+                self.assertRaisesRegex(ValueError, "Unsafe Windows guest"),
             ):
                 local_guest.source_owned(self.spec)
         self.assertEqual(self.snapshot(), before)

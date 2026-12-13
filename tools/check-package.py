@@ -78,7 +78,10 @@ from pathlib import Path
 import vm_runner
 
 root = Path(vm_runner.__file__).parent
-for resource in ("git_pack.py", "tart_sources_guest.py", "windows_runner_guest.py", "windows_local_guest.py"):
+for resource in (
+    "git_pack.py", "tart_sources_guest.py", "windows_guest_files.py",
+    "windows_runner_guest.py", "windows_local_guest.py",
+):
     assert (root / resource).is_file(), resource
 distribution = importlib.metadata.distribution("vm-runner")
 assert not distribution.requires, distribution.requires

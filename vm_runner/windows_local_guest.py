@@ -12,22 +12,24 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
+if __package__:
+    from .windows_guest_files import (
+        LEASE_RECORD,
+        ordinary,
+        plain_metadata,
+        read_json,
+        require_leases,
+        source_owned,
+    )
+
 MAXIMUM_BYTES = 64 * 1024 * 1024
 SOURCE_CHUNK_BYTES = 8 * 1024 * 1024
 SOURCE_UPLOAD_RECORD = ".source-upload.json"
 SOURCE_UPLOAD_PENDING = SOURCE_UPLOAD_RECORD + ".pending"
-SOURCE_RECORDS = {"lease.json", SOURCE_UPLOAD_RECORD, SOURCE_UPLOAD_PENDING}
+SOURCE_RECORDS = {LEASE_RECORD, SOURCE_UPLOAD_RECORD, SOURCE_UPLOAD_PENDING}
 EXTRACTION_CLAIM = ".source-extract.json"
 EXTRACT_NOT_STARTED = 75
 EXTRACT_INCOMPLETE = 76
-
-
-def _ordinary(metadata, *, directory=False):
-    if getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        return False
-    if directory:
-        return stat.S_ISDIR(metadata.st_mode)
-    return stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
 
 
 def source_members(archive, limit=MAXIMUM_BYTES, *, reserve_ownership=False):
@@ -91,7 +93,7 @@ def initialize(spec):
                 if ancestor != root:
                     raise
                 continue
-            if not _ordinary(metadata, directory=True):
+            if not ordinary(metadata, directory=True):
                 raise ValueError("Local job root must not traverse links or reparse points")
     for root in (work.parent, source.parent):
         root.mkdir(mode=0o700, exist_ok=True)
@@ -99,7 +101,7 @@ def initialize(spec):
     source.mkdir(mode=0o700)
     marker = json.dumps({"lease": spec["lease"]}).encode()
     for root in (work, source):
-        with (root / "lease.json").open("xb") as stream:
+        with (root / LEASE_RECORD).open("xb") as stream:
             stream.write(marker)
     (work / "artifacts").mkdir(mode=0o700)
     (work / "chunks").mkdir(mode=0o700)
@@ -121,25 +123,25 @@ def confirm_initialized(spec):
         # partial trees and foreign leases still fail the checks below.
         return 75
 
-    _require_leases(spec["lease"], work, source, message="Initialization lease changed")
-    if {p.name for p in source.iterdir()} != {"lease.json"} or {p.name for p in work.iterdir()} != {
-        "lease.json",
+    require_leases(spec["lease"], work, source, message="Initialization lease changed")
+    if {p.name for p in source.iterdir()} != {LEASE_RECORD} or {p.name for p in work.iterdir()} != {
+        LEASE_RECORD,
         "artifacts",
         "chunks",
         "payload.zip",
     }:
         raise ValueError("Initialization is incomplete or contains unexpected data")
     for name in ("artifacts", "chunks"):
-        _plain_source(work / name, directory=True)
+        plain_metadata(work / name, directory=True)
         if any((work / name).iterdir()):
             raise ValueError("Initialization is no longer empty")
-    if _plain_source(work / "payload.zip").st_size != 0:
+    if plain_metadata(work / "payload.zip").st_size != 0:
         raise ValueError("Initialization archive is no longer empty")
 
 
 def store_chunk(spec):
     work = Path(spec["work"])
-    _require_leases(spec["lease"], work, message="Source transfer lease changed")
+    require_leases(spec["lease"], work, message="Source transfer lease changed")
     offset = spec["offset"]
     data = base64.b64decode(spec["data"], validate=True)
     if (
@@ -152,7 +154,7 @@ def store_chunk(spec):
     ):
         raise ValueError("Invalid source chunk identity or bounds")
     directory = work / "chunks"
-    if not _ordinary(directory.lstat(), directory=True):
+    if not ordinary(directory.lstat(), directory=True):
         raise ValueError("Source chunk directory changed")
     complete = directory / str(offset)
     archive = work / "payload.zip"
@@ -162,7 +164,7 @@ def store_chunk(spec):
         if not _present(complete):
             return False
         try:
-            if _source_record(complete) == len(data):
+            if read_json(complete) == len(data):
                 with _open_payload(archive, "rb") as payload:
                     payload.seek(offset)
                     if payload.read(len(data)) == data:
@@ -204,16 +206,6 @@ def store_chunk(spec):
     return 0
 
 
-def _plain_source(path, directory=False):
-    for parent in reversed(path.parents):
-        if not _ordinary(parent.lstat(), directory=True):
-            raise ValueError("Unsafe source transfer parent")
-    metadata = path.lstat()
-    if not _ordinary(metadata, directory=directory):
-        raise ValueError("Unsafe source transfer path")
-    return metadata
-
-
 def _present(path):
     try:
         path.lstat()
@@ -222,35 +214,13 @@ def _present(path):
     return True
 
 
-def _source_record(path):
-    if _plain_source(path).st_size > 16384:
-        raise ValueError("Source transfer record exceeds limit")
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _require_leases(lease, *directories, message):
-    expected = {"lease": lease}
-    for directory in directories:
-        if _source_record(directory / "lease.json") != expected:
-            raise ValueError(message)
-
-
-def source_owned(spec):
-    _require_leases(
-        spec["lease"],
-        Path(spec["work"]),
-        Path(spec["workspace"]),
-        message="Source directory ownership changed",
-    )
-
-
 def _upload_record(spec):
     return {key: spec[key] for key in ("lease", "bytes", "sha256")}
 
 
 @contextmanager
 def _open_payload(path, mode):
-    before = _plain_source(path)
+    before = plain_metadata(path)
     with path.open(mode) as stream:
         if not os.path.samestat(before, os.fstat(stream.fileno())):
             raise ValueError("Source archive changed while opening")
@@ -273,23 +243,23 @@ def source_extraction_state(spec):
     source, destination = Path(spec["archive"]), Path(spec["workspace"])
     if not spec.get("chunks") or source.name != "payload.zip":
         raise ValueError("Recovery requires the leased chunked source upload")
-    _require_leases(
+    require_leases(
         spec["lease"], source.parent, destination, message="Source extraction lease changed"
     )
-    _plain_source(source)
+    plain_metadata(source)
     claim = source.parent / EXTRACTION_CLAIM
     completed = destination / SOURCE_UPLOAD_RECORD
     if _present(completed):
         expected = _upload_record(spec)
-        if _source_record(claim) != expected or _source_record(completed) != expected:
+        if read_json(claim) != expected or read_json(completed) != expected:
             raise ValueError("Source extraction completion identity changed")
         with _verified_archive(source, spec):
             pass
         return 0
     if _present(claim):
-        _plain_source(claim)
+        plain_metadata(claim)
         return EXTRACT_INCOMPLETE
-    if {entry.name for entry in destination.iterdir()} != {"lease.json"}:
+    if {entry.name for entry in destination.iterdir()} != {LEASE_RECORD}:
         raise ValueError("Source extraction already changed the leased paths")
     return EXTRACT_NOT_STARTED
 
@@ -311,13 +281,13 @@ def extract(spec):
         claim.flush()
         os.fsync(claim.fileno())
     directory = source.parent / "chunks"
-    _plain_source(directory, directory=True)
+    plain_metadata(directory, directory=True)
     ranges = {
         str(offset): min(SOURCE_CHUNK_BYTES, spec["bytes"] - offset)
         for offset in range(0, spec["bytes"], SOURCE_CHUNK_BYTES)
     }
     if {path.name for path in directory.iterdir()} - ranges.keys() or any(
-        _source_record(directory / name) != size for name, size in ranges.items()
+        read_json(directory / name) != size for name, size in ranges.items()
     ):
         raise ValueError("Source assembly chunk changed")
     with _verified_archive(source, spec) as stream, zipfile.ZipFile(stream) as archive:

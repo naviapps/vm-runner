@@ -5,7 +5,6 @@ import ctypes
 import hashlib
 import json
 import os
-import stat
 import subprocess
 import sys
 import time
@@ -14,6 +13,7 @@ from pathlib import Path
 
 if __package__:
     from .git_pack import restore_git_pack, source_artifact
+    from .windows_guest_files import plain_metadata, read_json, require_leases, source_owned
 
 LOG_LIMIT = 64 * 1024 * 1024
 LOG_CHUNK = 1024 * 1024
@@ -28,27 +28,8 @@ _GIT_CONFIGURATION = "[core]\nlongpaths = true\nautocrlf = false\n"
 
 
 def plain(path, directory=False):
-    for parent in reversed(path.parents):
-        metadata = parent.lstat()
-        if (
-            not stat.S_ISDIR(metadata.st_mode)
-            or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        ):
-            raise ValueError("Unsafe runner parent")
-    metadata = path.lstat()
-    if getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or (
-        not stat.S_ISDIR(metadata.st_mode)
-        if directory
-        else not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
-    ):
-        raise ValueError("Unsafe runner control path")
+    plain_metadata(path, directory=directory)
     return path
-
-
-def read_json(path):
-    if plain(path).stat().st_size > 16384:
-        raise ValueError("Runner record exceeds limit")
-    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def write_state(control, value):
@@ -117,17 +98,6 @@ def owned(spec):
     if hashlib.sha256(helper.read_bytes()).hexdigest() != spec["sourceSHA256"]:
         raise ValueError("Runner supervisor source changed")
     return directory, control
-
-
-def _verify_source_lease(path, lease, message):
-    if read_json(path / "lease.json") != {"lease": lease}:
-        raise ValueError(message)
-
-
-def source_owned(spec):
-    """Inspect both initialized upload directories without changing their state."""
-    for key in ("work", "workspace"):
-        _verify_source_lease(Path(spec[key]), spec["lease"], "Source directory ownership changed")
 
 
 def launch(spec):
@@ -318,12 +288,12 @@ def prepare_sources(spec):
 
     def transferred(path):
         message = "Source upload ownership or digest changed"
-        _verify_source_lease(path, spec["lease"], message)
+        require_leases(spec["lease"], path, message=message)
         if read_json(path / ".source-upload.json") != upload:
             raise ValueError(message)
 
     if complete is None:
-        _verify_source_lease(Path(spec["work"]), spec["lease"], "Source transfer lease changed")
+        require_leases(spec["lease"], Path(spec["work"]), message="Source transfer lease changed")
         workspace = Path(spec["workspace"])
         transferred(workspace)
         if source.exists() or source.is_symlink():

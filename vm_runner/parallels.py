@@ -27,6 +27,7 @@ from .windows_runner_guest import (
 
 RUNNER_SOURCE = Path(__file__).with_name("windows_runner_guest.py")
 GIT_PACK_SOURCE = Path(__file__).with_name("git_pack.py")
+WINDOWS_GUEST_FILES = Path(__file__).with_name("windows_guest_files.py")
 ARTIFACT_RECOVERY_SECONDS = 180
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
@@ -34,7 +35,9 @@ STOP_PROBE_SECONDS = 15
 
 def runner_source():
     # The isolated guest executes this program without a package installation.
-    return GIT_PACK_SOURCE.read_bytes() + b"\n" + RUNNER_SOURCE.read_bytes()
+    return b"\n".join(
+        path.read_bytes() for path in (GIT_PACK_SOURCE, WINDOWS_GUEST_FILES, RUNNER_SOURCE)
+    )
 
 
 def validate_machine(profile):
