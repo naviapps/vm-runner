@@ -29,9 +29,6 @@ class TartSourceTests(unittest.TestCase):
         source.write_text("Pinned revision")
         cls.git(env, "-C", repository, "commit", "-qam", "second")
         revision = cls.git(env, "-C", repository, "rev-parse", "HEAD")
-        bundle = root / "fixture.bundle"
-        cls.git(env, "-C", repository, "bundle", "create", bundle, "HEAD")
-        cls.bundle = bundle
         packs = []
         for depth, name in ((["--depth=1"], "shallow"), ([], "full")):
             mirror = root / (name + ".git")
@@ -51,10 +48,10 @@ class TartSourceTests(unittest.TestCase):
             (pack,) = (mirror / "objects/pack").glob("*.pack")
             packs.append(pack.read_bytes())
         cls.shallow_pack, cls.full_pack = packs
-        checksum = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        checksum = hashlib.sha256(cls.shallow_pack).hexdigest()
         cls.source_fixture = [
             {
-                "bundle": f"{index}.bundle",
+                "pack": f"{index}.pack",
                 "repository": f"test/source-{index}",
                 "revision": revision,
                 "sha256": checksum,
@@ -66,7 +63,7 @@ class TartSourceTests(unittest.TestCase):
         with zipfile.ZipFile(cls.archive, "w") as archive:
             archive.writestr("manifest.json", json.dumps(cls.source_fixture))
             for source in cls.source_fixture:
-                archive.write(bundle, source["bundle"])
+                archive.writestr(source["pack"], cls.shallow_pack)
         cls.archive_digest = hashlib.sha256(cls.archive.read_bytes()).hexdigest()
 
     def setUp(self):
@@ -116,13 +113,12 @@ class TartSourceTests(unittest.TestCase):
 
     def use_pack(self, pack):
         source = self.sources[0]
-        del source["bundle"]
-        source.update(pack="0.pack", sha256=hashlib.sha256(pack).hexdigest())
-        self.archive = self.guest.parent / "mixed.zip"
+        source["sha256"] = hashlib.sha256(pack).hexdigest()
+        self.archive = self.guest.parent / "changed.zip"
         with zipfile.ZipFile(self.archive, "w") as archive:
             archive.writestr("manifest.json", json.dumps(self.sources))
             archive.writestr(source["pack"], pack)
-            archive.write(self.bundle, self.sources[1]["bundle"])
+            archive.writestr(self.sources[1]["pack"], self.shallow_pack)
         self.digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
 
     def test_one_guest_setup_installs_mirrors_and_offline_rewrites(self):
@@ -140,43 +136,6 @@ class TartSourceTests(unittest.TestCase):
                 self.git(self.env, "ls-remote", source["url"], "HEAD"),
                 source["revision"] + "\tHEAD",
             )
-
-    def test_archive_hash_failure_precedes_extraction(self):
-        self.digest = "0" * 64
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.install()
-        self.assertFalse((self.guest / "sources").exists())
-        self.assertIn(b"Source archive checksum mismatch", Path(self.log.name).read_bytes())
-
-    def test_bundle_hash_failure_precedes_clone(self):
-        self.sources[1]["sha256"] = "0" * 64
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.install()
-        self.assertTrue((self.guest / "sources/0.git").is_dir())
-        self.assertFalse((self.guest / "sources/1.git").exists())
-        self.assertFalse((self.guest / "gitconfig").exists())
-        self.assertIn(
-            b"Source bundle checksum mismatch: 1.bundle", Path(self.log.name).read_bytes()
-        )
-
-    def test_reachable_but_unpinned_head_is_not_configured(self):
-        self.sources[0]["revision"] = self.first
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.install()
-        self.assertFalse((self.guest / "gitconfig").exists())
-        self.assertFalse((self.guest / "sources/1.git").exists())
-        self.assertIn(b"Source mirror revision differs: 0.bundle", Path(self.log.name).read_bytes())
-
-    def test_shallow_pack_and_legacy_bundle_share_the_offline_rewrite(self):
-        self.use_pack(self.shallow_pack)
-        self.install()
-        self.assertEqual(self.vm.execute.call_count, 1)
-        self.env["GIT_CONFIG_GLOBAL"] = str(self.guest / "gitconfig")
-        for source in self.sources:
-            self.assertEqual(
-                self.git(self.env, "ls-remote", source["url"], "HEAD"),
-                source["revision"] + "\tHEAD",
-            )
         mirror = self.guest / "sources/0.git"
         self.assertEqual(self.git(self.env, "-C", mirror, "rev-list", "--count", "HEAD"), "1")
         self.assertEqual(
@@ -185,6 +144,29 @@ class TartSourceTests(unittest.TestCase):
         self.assertEqual(
             self.git(self.env, "-C", mirror, "symbolic-ref", "HEAD"), "refs/heads/ci-source"
         )
+
+    def test_archive_hash_failure_precedes_extraction(self):
+        self.digest = "0" * 64
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install()
+        self.assertFalse((self.guest / "sources").exists())
+        self.assertIn(b"Source archive checksum mismatch", Path(self.log.name).read_bytes())
+
+    def test_pack_hash_failure_precedes_restoring_its_mirror(self):
+        self.sources[1]["sha256"] = "0" * 64
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install()
+        self.assertTrue((self.guest / "sources/0.git").is_dir())
+        self.assertFalse((self.guest / "sources/1.git").exists())
+        self.assertFalse((self.guest / "gitconfig").exists())
+        self.assertIn(b"Source pack checksum mismatch: 1.pack", Path(self.log.name).read_bytes())
+
+    def test_pack_for_a_different_revision_is_not_configured(self):
+        self.sources[0]["revision"] = self.first
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install()
+        self.assertFalse((self.guest / "gitconfig").exists())
+        self.assertFalse((self.guest / "sources/1.git").exists())
 
     def test_pack_with_history_is_not_configured(self):
         self.use_pack(self.full_pack)

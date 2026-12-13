@@ -135,8 +135,9 @@ inject credentials. For offline Git dependencies, pass `--sources` and
 and numbered Git packs as controller source preparation. Before any VM operation,
 the host freezes the ZIP, checks its bounded contents and source hashes, and imports
 each source into a temporary bare Git repository to verify its pinned commit.
-Packs contain the pinned commit and its tree. Archives made with Git bundles
-remain readable.
+Packs contain the pinned commit and its tree. Regenerate an older bundle archive
+from its original pin file and local repositories with
+[`prepare_local_sources`](#prepare-private-source-inputs).
 Pins come from the declared JSON file in the captured workspace, including dirty
 edits. The archive must contain exactly the declared repositories at their pinned
 commits. Both the workspace payload and dependency ZIP must fit

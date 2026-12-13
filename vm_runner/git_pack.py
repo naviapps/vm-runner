@@ -29,14 +29,12 @@ def valid_source_url(value):
 
 
 def source_artifact(item, index):
-    """Return the canonical archive member for a pack or legacy bundle."""
-    if not isinstance(item, dict):
-        raise ValueError("Source manifest identity changed")
-    kind = "pack" if "pack" in item else "bundle"
-    filename = f"{index}.{kind}"
+    """Return the canonical archive member for a pinned pack."""
+    filename = f"{index}.pack"
     if (
-        set(item) != {"repository", "revision", "url", "sha256", kind}
-        or item[kind] != filename
+        not isinstance(item, dict)
+        or set(item) != {"repository", "revision", "url", "sha256", "pack"}
+        or item["pack"] != filename
         or not isinstance(item["repository"], str)
         or not item["repository"]
         or not isinstance(item["revision"], str)

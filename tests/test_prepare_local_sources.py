@@ -166,40 +166,6 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
-    def test_offline_source_fetch_checks_legacy_bundle_prerequisites(self):
-        revision = self.git(self.source, "rev-parse", "HEAD").strip()
-        self.pin.write_text(json.dumps({self.tooling_url: revision}), encoding="utf-8")
-        verified = self.root / "verified.zip"
-        partial = self.root / "partial.bundle"
-        self.git(self.source, "bundle", "create", partial, self.revision + "..HEAD")
-        self.write_source_archive(partial.read_bytes(), revision=revision, kind="bundle")
-        with self.assertRaisesRegex(ValueError, "Offline source bundle verification failed"):
-            validate_archive(
-                self.output, self.workspace, verified, source_manifest=self.source_manifest
-            )
-        self.assertFalse(verified.exists())
-        self.assertFalse(list(self.root.glob(".source-intake-*")))
-        complete = self.root / "complete.bundle"
-        self.git(self.source, "bundle", "create", complete, "HEAD")
-        record = self.write_source_archive(complete.read_bytes(), revision=revision, kind="bundle")
-        result = validate_archive(
-            self.output, self.workspace, verified, source_manifest=self.source_manifest
-        )
-        self.assertEqual(result["manifest"], [record])
-
-    def write_source_archive(self, payload, *, revision, kind):
-        record = {
-            "repository": self.tooling_url,
-            "revision": revision,
-            "url": self.tooling_url,
-            kind: f"0.{kind}",
-            "sha256": hashlib.sha256(payload).hexdigest(),
-        }
-        with zipfile.ZipFile(self.output, "w") as archive:
-            archive.writestr("manifest.json", json.dumps([record]))
-            archive.writestr(record[kind], payload)
-        return record
-
     def test_pack_refuses_missing_and_unrelated_objects_and_trailing_bytes(self):
         tree = self.git(self.source, "rev-parse", self.revision + "^{tree}").strip()
         blob = self.git(self.source, "rev-parse", self.revision + ":payload.txt").strip()
@@ -228,7 +194,16 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             pack_objects(*snapshot) + b"trailing bytes",
         ):
             with self.subTest(payload_size=len(payload)):
-                self.write_source_archive(payload, revision=self.revision, kind="pack")
+                record = {
+                    "repository": self.tooling_url,
+                    "revision": self.revision,
+                    "url": self.tooling_url,
+                    "pack": "0.pack",
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                }
+                with zipfile.ZipFile(self.output, "w") as archive:
+                    archive.writestr("manifest.json", json.dumps([record]))
+                    archive.writestr(record["pack"], payload)
                 with self.assertRaises(ValueError):
                     validate_archive(
                         self.output, self.workspace, verified, source_manifest=self.source_manifest
@@ -240,7 +215,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         def add_member(expected, repositories, pending, *, maximum_bytes):
             _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
             with zipfile.ZipFile(pending, "a") as packed:
-                packed.writestr("unlisted.bundle", b"unlisted content")
+                packed.writestr("unlisted.pack", b"unlisted content")
 
         with (
             patch("vm_runner.prepare_local_sources._pack", side_effect=add_member),

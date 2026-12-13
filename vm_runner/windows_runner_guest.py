@@ -380,15 +380,11 @@ def prepare_sources(spec):
         with payload.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
                 raise ValueError("Source archive checksum changed")
-            if complete is None and payload.suffix == ".pack":
+            if complete is None:
                 stream.seek(0)
                 restore_git_pack(git, stream, mirror, revision)
-        if complete is None and payload.suffix == ".bundle":
-            git("clone", "--bare", "--", payload, mirror)
         plain(mirror, True)
-        if payload.suffix == ".pack" and plain(mirror / "shallow").read_bytes() != (
-            revision + "\n"
-        ).encode("ascii"):
+        if plain(mirror / "shallow").read_bytes() != (revision + "\n").encode("ascii"):
             raise ValueError("Source mirror shallow boundary differs")
         if git("-C", mirror, "rev-parse", "--verify", "HEAD^{commit}") != revision:
             raise ValueError("Source mirror revision differs")

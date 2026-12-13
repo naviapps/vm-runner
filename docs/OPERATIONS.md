@@ -429,7 +429,7 @@ job-private bare repository. It rewrites each enrolled GitHub URL to that
 repository for Git checkout. Credentials and
 controller configuration stay on the host. `VM_RUNNER_SOURCE_MANIFEST` points to
 `sources/manifest.json` with the captured `revision`, `pack` filename and `sha256`
-for each entry. Earlier archives use `bundle` in place of `pack`.
+for each entry.
 
 When migrating an enrollment, consolidate its build and runtime pins into the
 project manifest and replace the host's previous dependency tables with

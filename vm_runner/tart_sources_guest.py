@@ -61,12 +61,9 @@ def main():
         revision = source["revision"]
         with payload.open("rb") as stream:
             if sha256(stream) != source["sha256"]:
-                raise ValueError(f"Source {payload.suffix[1:]} checksum mismatch: {payload.name}")
-            if payload.suffix == ".pack":
-                stream.seek(0)
-                restore_git_pack(git, stream, mirror, revision)
-        if payload.suffix == ".bundle":
-            git("clone", "--bare", "--", payload, mirror)
+                raise ValueError(f"Source pack checksum mismatch: {payload.name}")
+            stream.seek(0)
+            restore_git_pack(git, stream, mirror, revision)
         if git("-C", mirror, "rev-parse", "--verify", "HEAD^{commit}") != revision:
             raise ValueError(f"Source mirror revision differs: {payload.name}")
         git("config", "--file", pending_config, f"url.{mirror.as_uri()}.insteadOf", source["url"])

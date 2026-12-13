@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from tests._git_fixtures import export_pack
 from tests._git_fixtures import git as fixture_git
 from vm_runner import local, workspace, workspace_snapshot
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, LeaseBusy
@@ -36,9 +37,9 @@ class WorkspaceTests(unittest.TestCase):
         fixture_git(source, "add", ".")
         fixture_git(source, "commit", "-qm", "fixture")
         cls.commit = fixture_git(source, "rev-parse", "HEAD").decode().strip()
-        bundle = root / "tooling.bundle"
-        fixture_git(source, "bundle", "create", str(bundle), "HEAD")
-        cls.source_bundle = bundle.read_bytes()
+        pack = root / "tooling.pack"
+        export_pack(source, pack, cls.commit)
+        cls.source_pack = pack.read_bytes()
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -212,12 +213,12 @@ class WorkspaceTests(unittest.TestCase):
         )
 
     def source_archive(self):
-        data = self.source_bundle
+        data = self.source_pack
         item = {
             "repository": "https://forge.example.test/team/tooling.git",
             "revision": self.commit,
             "url": "https://forge.example.test/team/tooling.git",
-            "bundle": "0.bundle",
+            "pack": "0.pack",
             "sha256": hashlib.sha256(data).hexdigest(),
         }
         (self.source / "source-pins.json").write_text(
@@ -226,7 +227,7 @@ class WorkspaceTests(unittest.TestCase):
         archive = self.root / "sources.zip"
         with zipfile.ZipFile(archive, "w") as packed:
             packed.writestr("manifest.json", json.dumps([item]))
-            packed.writestr("0.bundle", data)
+            packed.writestr(item["pack"], data)
         return archive, item, data
 
     def test_source_provenance_is_available_without_copying_git_metadata(self):
@@ -651,15 +652,15 @@ class WorkspaceTests(unittest.TestCase):
     def test_offline_source_rejections_precede_vm_construction(self):
         archive, item, data = self.source_archive()
         cases = [
-            ([item | {"revision": "a" * 40}], {"0.bundle": data}),
+            ([item | {"revision": "a" * 40}], {"0.pack": data}),
             (
                 [item | {"url": "https://credential@github.com/test/tooling.git"}],
-                {"0.bundle": data},
+                {"0.pack": data},
             ),
-            ([item], {"0.bundle": b"changed"}),
-            ([item], {"0.bundle": data, "../escape": b"foreign"}),
-            ([item], {"0.bundle": data, "unexpected": b"foreign"}),
-            ([item, item | {"bundle": "1.bundle"}], {"0.bundle": data, "1.bundle": data}),
+            ([item], {"0.pack": b"changed"}),
+            ([item], {"0.pack": data, "../escape": b"foreign"}),
+            ([item], {"0.pack": data, "unexpected": b"foreign"}),
+            ([item, item | {"pack": "1.pack"}], {"0.pack": data, "1.pack": data}),
             ([], {}),
             ([item], {}),
         ]
@@ -676,7 +677,21 @@ class WorkspaceTests(unittest.TestCase):
             self.execution.assert_not_called()
         self.assertEqual(self.events, [])
 
-    def test_offline_bundle_actual_commit_must_match_the_captured_pin(self):
+    def test_legacy_bundle_is_refused_before_vm_construction(self):
+        archive, item, _ = self.source_archive()
+        bundle = self.root / "0.bundle"
+        self.git("bundle", "create", bundle, "HEAD")
+        data = bundle.read_bytes()
+        record = {key: value for key, value in item.items() if key != "pack"}
+        record.update(bundle=bundle.name, sha256=hashlib.sha256(data).hexdigest())
+        with zipfile.ZipFile(archive, "w") as packed:
+            packed.writestr("manifest.json", json.dumps([record]))
+            packed.writestr(bundle.name, data)
+        with self.assertRaisesRegex(ValueError, "Source manifest identity changed"):
+            self.verify(sources=archive, source_manifest="source-pins.json")
+        self.execution.assert_not_called()
+
+    def test_offline_pack_actual_commit_must_match_the_captured_pin(self):
         archive, item, data = self.source_archive()
         revision = "a" * 40
         (self.source / "source-pins.json").write_text(
@@ -684,8 +699,8 @@ class WorkspaceTests(unittest.TestCase):
         )
         with zipfile.ZipFile(archive, "w") as packed:
             packed.writestr("manifest.json", json.dumps([item | {"revision": revision}]))
-            packed.writestr("0.bundle", data)
-        with self.assertRaisesRegex(ValueError, "bundle revision differs"):
+            packed.writestr(item["pack"], data)
+        with self.assertRaisesRegex(ValueError, "Offline source pack verification failed"):
             self.verify(sources=archive, source_manifest="source-pins.json")
         self.execution.assert_not_called()
 
@@ -750,7 +765,7 @@ class WorkspaceTests(unittest.TestCase):
             self.verify(sources=archive, source_manifest="source-pins.json", maximum_bytes=32768)
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
             packed.writestr("manifest.json", json.dumps([item]))
-            packed.writestr("0.bundle", b"x" * 40000)
+            packed.writestr(item["pack"], b"x" * 40000)
         with self.assertRaisesRegex(ValueError, "Expanded source archive exceeds size limit"):
             self.verify(sources=archive, source_manifest="source-pins.json", maximum_bytes=32768)
         self.execution.assert_not_called()

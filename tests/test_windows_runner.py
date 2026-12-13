@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tests._git_fixtures import git_line
+from tests._git_fixtures import export_pack, git_line
 from vm_runner import windows_local_guest as local_guest
 from vm_runner import windows_runner_guest as guest
 from vm_runner.parallels import Parallels, WindowsRunner, runner_source
@@ -488,24 +488,36 @@ class SourceSetupTests(unittest.TestCase):
         (self.root / "workspace/.source-upload.json").write_text(
             json.dumps({key: self.spec[key] for key in ("lease", "bytes", "sha256")})
         )
-        self.bundle = self.root / "workspace/0.bundle"
-        self.bundle.write_bytes(b"immutable bundle fixture")
+        self.pack = self.root / "workspace/0.pack"
+        self.pack.write_bytes(b"immutable pack fixture")
         self.item = {
             "repository": "example/private",
-            "bundle": "0.bundle",
+            "pack": "0.pack",
             "revision": "c" * 40,
-            "sha256": hashlib.sha256(self.bundle.read_bytes()).hexdigest(),
+            "sha256": hashlib.sha256(self.pack.read_bytes()).hexdigest(),
             "url": "https://github.com/example/private.git",
         }
         (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
-        self.clones = 0
+        self.restores = 0
+        self.mirror_revision = self.item["revision"]
 
         def git(command, **options):
-            if "clone" in command:
-                self.clones += 1
-                Path(command[-1]).mkdir()
-                return Mock(returncode=0, stdout=b"")
-            return Mock(returncode=0, stdout=self.item["revision"].encode())
+            location = command.index("-C")
+            mirror, operation = Path(command[location + 1]), command[location + 2]
+            stdout = b""
+            if operation == "index-pack":
+                self.restores += 1
+                digest = "a" * 40
+                objects = mirror / "objects/pack"
+                objects.mkdir(parents=True)
+                self.assertEqual(options["stdin"].tell(), 0)
+                (objects / f"pack-{digest}.pack").write_bytes(options["stdin"].read())
+                stdout = f"pack\t{digest}".encode()
+            if operation == "cat-file":
+                stdout = b"commit"
+            if operation == "rev-parse":
+                stdout = self.mirror_revision.encode()
+            return Mock(returncode=0, stdout=stdout)
 
         self.real_run = guest.subprocess.run
         self.native = patch.object(guest.subprocess, "run", side_effect=git).start()
@@ -538,12 +550,12 @@ class SourceSetupTests(unittest.TestCase):
             ],
         )
         self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
-        self.assertEqual(self.clones, 1)
+        self.assertEqual(self.restores, 1)
 
-    def test_repeat_setup_verifies_completed_upload_and_never_reclones(self):
+    def test_repeat_setup_verifies_the_completed_upload_without_restoring_again(self):
         self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
         self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
-        self.assertEqual(self.clones, 1)
+        self.assertEqual(self.restores, 1)
         self.assertFalse((self.root / "workspace").exists())
         self.assertTrue((self.root / "runner/sources/manifest.json").exists())
         (self.root / "runner/gitconfig").write_text("changed")
@@ -566,10 +578,10 @@ class SourceSetupTests(unittest.TestCase):
             for message in ("first", "pinned"):
                 run("commit", "--allow-empty", "--no-gpg-sign", "-m", message)
             revision = run("rev-parse", "HEAD")
-            # A valid local archive can advertise only HEAD.
-            run("bundle", "create", str(self.bundle), "HEAD")
+            self.pack.unlink()
+            export_pack(origin, self.pack, revision, executable=git)
             self.item.update(
-                revision=revision, sha256=hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+                revision=revision, sha256=hashlib.sha256(self.pack.read_bytes()).hexdigest()
             )
             (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
             self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
@@ -583,7 +595,9 @@ class SourceSetupTests(unittest.TestCase):
                     self.root / "runner/.source-setup/complete.json",
                 )
             }
-            run("update-ref", "--no-deref", "HEAD", run("rev-parse", "HEAD~1"), repository=mirror)
+            tree = run("rev-parse", "HEAD^{tree}", repository=mirror)
+            other = run("commit-tree", tree, "-m", "Unpinned replacement", repository=mirror)
+            run("update-ref", "--no-deref", "HEAD", other, repository=mirror)
             self.assertEqual(run("rev-parse", revision + "^{commit}", repository=mirror), revision)
             with self.assertRaisesRegex(ValueError, "Source mirror revision differs"):
                 guest.prepare_sources(self.spec)
@@ -592,9 +606,7 @@ class SourceSetupTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "Source mirror revision differs"),
             ):
                 guest.prepare_sources(self.spec)
-            self.assertEqual(
-                run("rev-parse", "HEAD", repository=mirror), run("rev-parse", "HEAD~1")
-            )
+            self.assertEqual(run("rev-parse", "HEAD", repository=mirror), other)
             self.assertEqual({path: path.read_bytes() for path in recorded}, recorded)
 
     def write_pack_fixture(self, *, contents="checkout", suffix=b""):
@@ -632,11 +644,8 @@ class SourceSetupTests(unittest.TestCase):
             timeout=30,
         )
         data += suffix
-        pack = self.bundle.with_suffix(".pack")
-        self.bundle.unlink()
-        pack.write_bytes(data)
-        self.item.pop("bundle")
-        self.item.update(pack=pack.name, revision=revision, sha256=hashlib.sha256(data).hexdigest())
+        self.pack.write_bytes(data)
+        self.item.update(revision=revision, sha256=hashlib.sha256(data).hexdigest())
         (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
         return executable
 
@@ -696,19 +705,20 @@ class SourceSetupTests(unittest.TestCase):
             self.assertFalse((self.root / "runner/gitconfig").exists())
 
     def test_manifest_rejects_items_with_both_archive_formats(self):
-        self.item["pack"] = "0.pack"
+        self.item["bundle"] = "0.bundle"
         (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
         with self.assertRaisesRegex(ValueError, "Source manifest identity changed"):
             guest.prepare_sources(self.spec)
         self.native.assert_not_called()
 
-    def test_git_rewrites_same_path_on_two_hosts_to_their_own_pinned_bundles(self):
+    def test_git_rewrites_same_path_on_two_hosts_to_their_own_pinned_packs(self):
         git = shutil.which("git")
         if git is None:
             self.skipTest("The source mirror fixture requires Git")
         self.spec["git"] = git
         urls = ("https://git.example.org/team/a.b", "https://localhost:8443/team/a.b")
         entries = []
+        self.pack.unlink()
         with patch.object(guest.subprocess, "run", self.real_run):
             for index, url in enumerate(urls):
                 origin = self.root / f"origin-{index}"
@@ -717,15 +727,16 @@ class SourceSetupTests(unittest.TestCase):
                 git_line(
                     origin, "commit", "--allow-empty", "--no-gpg-sign", "-m", url, executable=git
                 )
-                bundle = self.bundle.with_name(f"{index}.bundle")
-                git_line(origin, "bundle", "create", str(bundle), "HEAD", executable=git)
+                pack = self.pack.with_name(f"{index}.pack")
+                revision = git_line(origin, "rev-parse", "HEAD", executable=git)
+                export_pack(origin, pack, revision, executable=git)
                 entries.append(
                     {
                         "repository": url,
                         "url": url,
-                        "bundle": bundle.name,
-                        "revision": git_line(origin, "rev-parse", "HEAD", executable=git),
-                        "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
+                        "pack": pack.name,
+                        "revision": revision,
+                        "sha256": hashlib.sha256(pack.read_bytes()).hexdigest(),
                     }
                 )
             (self.root / "workspace/manifest.json").write_text(json.dumps(entries))
@@ -754,8 +765,8 @@ class SourceSetupTests(unittest.TestCase):
             guest.prepare_sources(self.spec)
         self.native.assert_not_called()
 
-    def test_bundle_corruption_retains_partial_claim_without_retrying_clone(self):
-        self.bundle.write_bytes(b"changed")
+    def test_pack_corruption_retains_partial_claim_without_retrying_restore(self):
+        self.pack.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "checksum changed"):
             guest.prepare_sources(self.spec)
         self.assertEqual(guest.prepare_sources(self.spec), {"pending": True})
@@ -768,12 +779,7 @@ class SourceSetupTests(unittest.TestCase):
         self.native.assert_not_called()
 
     def test_mirror_revision_mismatch_cannot_publish_git_configuration(self):
-        def git(command, **options):
-            if "clone" in command:
-                Path(command[-1]).mkdir()
-            return Mock(returncode=0, stdout=b"d" * 40)
-
-        self.native.side_effect = git
+        self.mirror_revision = "d" * 40
         with self.assertRaisesRegex(ValueError, "revision differs"):
             guest.prepare_sources(self.spec)
         self.assertFalse((self.root / "runner/gitconfig").exists())

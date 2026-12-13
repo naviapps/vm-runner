@@ -582,7 +582,7 @@ class ParallelsTests(unittest.TestCase):
                     [
                         {
                             "repository": "example/private",
-                            "bundle": "0.bundle",
+                            "pack": "0.pack",
                             "revision": self.source_revision,
                             "url": "https://github.com/example/private.git",
                             "sha256": hashlib.sha256(data).hexdigest(),
@@ -590,20 +590,26 @@ class ParallelsTests(unittest.TestCase):
                     ]
                 ),
             )
-            packed.writestr("0.bundle", data)
-        self.source_calls, self.clone_calls = [], []
+            packed.writestr("0.pack", data)
+        self.source_calls, self.restored_mirrors = [], []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
 
         def git(command, **options):
             self.assertNotIn("GH_TOKEN", options["env"])
-            if "clone" in command:
-                Path(command[-1]).mkdir()
-                self.clone_calls.append(command)
-                return Mock(returncode=0, stdout=b"")
+            self.assertIn("rev-parse", command)
             return Mock(returncode=0, stdout=self.source_revision.encode())
 
-        self.git = git
+        def restore(_git, stream, mirror, revision):
+            # Random bytes exercise the chunk boundary independently of Git pack format.
+            self.assertEqual(stream.tell(), 0)
+            self.assertEqual(
+                hashlib.file_digest(stream, "sha256").digest(), hashlib.sha256(data).digest()
+            )
+            self.assertEqual(revision, self.source_revision)
+            mirror.mkdir()
+            (mirror / "shallow").write_text(revision + "\n")
+            self.restored_mirrors.append(mirror)
 
         def transport(script, **options):
             if "input" not in options:  # Private ACL setup, no command payload.
@@ -635,7 +641,10 @@ class ParallelsTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(255, ["dropped-source-setup"])
             if self.setup_pending:
                 return Mock(stdout=b'{"pending":true}')
-            with patch("vm_runner.windows_runner_guest.subprocess.run", side_effect=git):
+            with (
+                patch.object(windows_runner_guest.subprocess, "run", side_effect=git),
+                patch.object(windows_runner_guest, "restore_git_pack", side_effect=restore),
+            ):
                 result = windows_runner_guest.prepare_sources(value)
             if self.drop_setup:
                 self.drop_setup = False
@@ -660,7 +669,7 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(transfer["setupTransportRetries"], 1)
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(len(self.clone_calls), 1)
+        self.assertEqual(len(self.restored_mirrors), 1)
         actions = [call[0] for call in self.source_calls]
         self.assertEqual(actions.count("initialize"), 1)
         self.assertEqual(actions.count("extract"), 1)
@@ -707,7 +716,7 @@ class ParallelsTests(unittest.TestCase):
         offsets = [call[1]["offset"] for call in self.source_calls if call[0] == "chunk"]
         self.assertEqual(len(offsets), len(set(offsets)))
         self.assertTrue(self.receipt["sourceTransfer"]["setupComplete"])
-        self.assertEqual(len(self.clone_calls), 1)
+        self.assertEqual(len(self.restored_mirrors), 1)
 
     def test_source_digest_failure_has_no_guest_effects_or_transfer_receipt(self):
         archive, _ = self.source_archive()
@@ -773,7 +782,7 @@ class ParallelsTests(unittest.TestCase):
             transfer["sourceArchive"], {"bytes": len(accepted), "sha256": digest, "complete": True}
         )
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(len(self.clone_calls), 1)
+        self.assertEqual(len(self.restored_mirrors), 1)
 
     def test_dropped_source_setup_before_guest_body_recovers_with_one_clone(self):
         archive, digest = self.source_archive()
@@ -782,7 +791,7 @@ class ParallelsTests(unittest.TestCase):
             self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertTrue(self.receipt["sourceTransfer"]["setupComplete"])
         self.assertEqual(self.receipt["sourceTransfer"]["setupTransportRetries"], 1)
-        self.assertEqual(len(self.clone_calls), 1)
+        self.assertEqual(len(self.restored_mirrors), 1)
 
     def test_source_setup_transport_failures_are_bounded_and_keep_receipt_incomplete(self):
         archive, digest = self.source_archive()
@@ -802,7 +811,7 @@ class ParallelsTests(unittest.TestCase):
         self.assertEqual(len(attempts), 3)
         self.assertTrue(all(payload == attempts[0] for payload in attempts))
         self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
-        self.assertEqual(len(self.clone_calls), 0)
+        self.assertEqual(len(self.restored_mirrors), 0)
 
     def test_source_setup_owner_error_never_retries_or_claims_completion(self):
         archive, digest = self.source_archive()
@@ -820,7 +829,7 @@ class ParallelsTests(unittest.TestCase):
             self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertNotIn("private response", str(error.exception))
         self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
-        self.assertEqual(len(self.clone_calls), 0)
+        self.assertEqual(len(self.restored_mirrors), 0)
 
     def test_source_setup_pending_is_bounded_without_product_execution(self):
         archive, digest = self.source_archive()
@@ -837,7 +846,7 @@ class ParallelsTests(unittest.TestCase):
                 self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertEqual(clock[0], 120)
         self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
-        self.assertEqual(len(self.clone_calls), 0)
+        self.assertEqual(len(self.restored_mirrors), 0)
 
     def test_runner_installation_checks_source_before_guest_effects(self):
         archive, digest = self.runner_archive()

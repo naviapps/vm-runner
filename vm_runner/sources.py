@@ -300,17 +300,14 @@ def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
             raise ValueError("Source archive omits captured pins")
         if {member.filename for member in members} != {"manifest.json", *payloads}:
             raise ValueError("Source archive members differ from its manifest")
+        git = _offline_git(
+            "-c",
+            "protocol.allow=never",
+            path=os.environ.get("PATH"),
+            timeout=30,
+            error="Offline source pack verification failed",
+        )
         for item, name in zip(manifest, payloads):
-            kind = Path(name).suffix[1:]
-            git = _offline_git(
-                "-c",
-                "protocol.allow=never",
-                "-c",
-                "protocol.file.allow=always",
-                path=os.environ.get("PATH"),
-                timeout=30,
-                error=f"Offline source {kind} verification failed",
-            )
             # Release each source's scratch before importing the next one.
             with tempfile.TemporaryDirectory(
                 prefix="source-check-", dir=archive.parent
@@ -323,18 +320,10 @@ def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
                         stream,
                         output,
                         maximum_bytes=member.file_size,
-                        overflow_message=f"Source {kind} exceeds its declared size",
+                        overflow_message="Source pack exceeds its declared size",
                     )
                 if size != member.file_size or digest != item["sha256"]:
-                    raise ValueError(f"Source {kind} checksum changed")
-                bare = staging / "verify.git"
-                if kind == "pack":
-                    with payload.open("rb") as stream:
-                        restore_git_pack(git, stream, bare, item["revision"])
-                else:
-                    # Git checks legacy bundle prerequisites against the empty repository.
-                    git("init", "--bare", "--template=", "--object-format=sha1", bare)
-                    git("-C", bare, "fetch", "--no-tags", "--", payload, "HEAD")
-                    if git("-C", bare, "rev-parse", "FETCH_HEAD^{commit}") != item["revision"]:
-                        raise ValueError("Source bundle revision differs from captured pin")
+                    raise ValueError("Source pack checksum changed")
+                with payload.open("rb") as stream:
+                    restore_git_pack(git, stream, staging / "verify.git", item["revision"])
     return manifest
