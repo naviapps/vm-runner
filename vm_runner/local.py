@@ -19,6 +19,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from .archive_paths import TarPathTree as TarPathTree
 from .artifacts import copy_with_digest, staged_output, synced_artifact_output
 from .local_artifacts import tart_artifact_members
 from .parallels import Parallels

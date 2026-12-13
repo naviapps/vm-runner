@@ -35,6 +35,17 @@ def archive_bytes(entries=None):
     return output.getvalue()
 
 
+class TarPathTreeTests(unittest.TestCase):
+    def test_accepts_distinct_roots_and_explicit_directories_after_their_children(self):
+        paths = local.TarPathTree(label="Source archive")
+        self.assertEqual(paths.add("app/Folder/file", directory=False), ("app", "Folder", "file"))
+        self.assertEqual(paths.add("app/Folder", directory=True), ("app", "Folder"))
+        self.assertEqual(paths.add("app", directory=True), ("app",))
+        self.assertEqual(paths.add("tools/file", directory=False), ("tools", "file"))
+        with self.assertRaisesRegex(ValueError, "unsafe or duplicate member"):
+            paths.add("app/Folder", directory=True)
+
+
 class LocalTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

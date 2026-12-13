@@ -7,11 +7,10 @@ import stat
 import struct
 import sys
 import tarfile
-import unicodedata
 import zipfile
 import zlib
-from pathlib import PurePosixPath
 
+from .archive_paths import TarPathTree, _require_unambiguous_member_name, posix_parts
 from .artifacts import MAXIMUM_BYTES
 from .windows_local_guest import source_members
 
@@ -53,35 +52,12 @@ class _DigestReader:
         return self.digest.hexdigest()
 
 
-def _parts(name):
-    path = PurePosixPath(name)
-    if (
-        path.is_absolute()
-        or not path.parts
-        or ".." in path.parts
-        or "\\" in name
-        or "\0" in name
-        or path.as_posix() != name
-    ):
-        raise ValueError("Artifact members require exact relative POSIX paths")
-    return path.parts
-
-
-def _require_unambiguous_member_name(parts, aliases, *, label):
-    """Record a member and its directory prefixes under the same spelling policy."""
-    for part in parts:
-        folded = unicodedata.normalize("NFD", unicodedata.normalize("NFD", part).casefold())
-        spelling, aliases = aliases.setdefault(folded, (part, {}))
-        if spelling != part:
-            raise ValueError(f"{label} has ambiguous member names")
-
-
 def tart_artifact_members(archive, *, root=None):
     """Validate Tart TAR structure during both collection and retained verification."""
     label = "Retained Tart archive" if root is None else "Guest artifact archive"
-    paths, aliases = {}, {}
+    paths = TarPathTree(label=label)
     for member in archive:
-        parts = _parts(member.name)
+        parts = posix_parts(member.name)
         directory = member.isdir()
         if not (directory or member.isfile() and not member.issparse()):
             raise ValueError(
@@ -89,19 +65,11 @@ def tart_artifact_members(archive, *, root=None):
             )
         if root is None:
             root = parts[0]
-        # None marks an implied directory whose explicit entry may arrive later.
-        if parts[0] != root or paths.get(parts) is not None:
+        if parts[0] != root:
             raise ValueError(f"{label} has an unsafe or duplicate member")
         if not directory and len(parts) == 1:
             raise ValueError(f"{label} root must be a directory")
-        _require_unambiguous_member_name(parts, aliases, label=label)
-        if not directory and parts in paths:
-            raise ValueError(f"{label} has a file as a parent")
-        for length in range(1, len(parts)):
-            prefix = parts[:length]
-            if paths.setdefault(prefix, None) is False:
-                raise ValueError(f"{label} has a file as a parent")
-        paths[parts] = directory
+        paths._add_parts(parts, directory)
         yield member, parts
 
 
@@ -136,7 +104,7 @@ def _zip_member_digests(descriptor, requested):
                 if member.filename != member.orig_filename:
                     raise ValueError("Windows artifact members require exact relative POSIX paths")
                 name = member.filename.removesuffix("/") if member.is_dir() else member.filename
-                parts = _parts(name)
+                parts = posix_parts(name)
                 _require_unambiguous_member_name(parts, aliases, label="Retained Windows archive")
                 if parts in requested:
                     if member.is_dir():
@@ -206,7 +174,7 @@ def verify_artifact_archive(directory, record, *, members=()):
     ):
         raise ValueError("Invalid retained artifact archive metadata")
     members = tuple(members)
-    requested = [_parts(name) for name in members]
+    requested = [posix_parts(name) for name in members]
     if requested:
         if os.open not in os.supports_dir_fd or not (
             hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
