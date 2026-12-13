@@ -59,8 +59,7 @@ python3 -m vm_runner --config local.toml verify-workspace macos-26 \
 The runner copies a regular file's exact bytes before acquiring the VM lease and
 applies `--maximum-bytes` to this input separately. `workspace.commandInput` in
 `lease.json` and `commandInput` in `workspace.json` record only the byte count
-and SHA-256. The source fingerprint and source expectations still cover only
-captured workspace files; `--expect-receipt` does not reuse previous stdin.
+and SHA-256. Source checks cover the workspace. Supply the stdin file for each run.
 For these runs, local recovery records a digest of the owner process identity
 instead of its command line. Use this version of the runner to recover an
 interrupted `--guest-stdin` run.
@@ -77,38 +76,39 @@ the dirty and index state and each captured file's hash. The guest receives the
 observed Git `HEAD` as `VM_RUNNER_SOURCE_COMMIT`. Producer reports can use that
 commit and `VM_RUNNER_SOURCE_FINGERPRINT` together without copying Git metadata.
 
-For a new snapshot, obtain the digest and source selection metadata before
-running Tart:
+For a direct Tart run, preview the exact source identity:
 
 ```sh
-python3 -B -m vm_runner.workspace_snapshot /absolute/path/to/sdk \
-  >/absolute/path/outside/sdk/snapshot.json
+python3 -B -m vm_runner.workspace_snapshot /absolute/path/to/sdk
+```
+
+The report contains `snapshotSha256`, which binds the commit, dirty flag,
+`contentSha256`, file and byte counts, and the `sourceFiles` descriptor. The
+preview reads the workspace without creating an archive or acquiring a lease.
+If you save the report, keep it outside the workspace.
+
+Copy `snapshotSha256` from a trusted preview and pass it before `--`:
+
+```sh
 python3 -m vm_runner --config local.toml verify-workspace macos-26 \
   --workspace /absolute/path/to/sdk --results /absolute/path/to/results \
-  --expect-snapshot /absolute/path/outside/sdk/snapshot.json \
+  --expect-snapshot-sha256 SNAPSHOT_SHA256 \
   -- /usr/bin/make check
 ```
 
-This read-only command prints the commit, dirty flag, `contentSha256`, captured
-file and byte counts, and the `sourceFiles` descriptor used by a Tart run.
-It needs no controller configuration and does not create an archive or acquire
-a lease. Keep the JSON outside the workspace so it does not become a captured
-file. `--expect-snapshot` compares the whole report with a fresh capture before
-packaging or acquiring the lease, including the commit even when content is
-unchanged. Use it in place of `--expect-content-sha256` for Tart; Windows may
-omit macOS framework links from its selection.
-The preview's byte limit applies to captured source files; archive and profile
-checks still run when verification starts.
+The runner compares that digest with its fresh capture before packaging or
+acquiring the lease. The preview's byte limit applies to captured source files.
+The run also checks the archive and VM profile.
 The run uses one private archive for the transfer and its receipt. Tart hashes the
 TAR while writing it, and creating the guest artifacts directory shares the guest
 command's timeout.
 
-To verify exactly the source used by a previous direct Tart run, pass
-`--expect-receipt /absolute/path/to/previous-job/lease.json` in place of
-`--expect-snapshot`. This uses the captured source in a finished receipt,
-including one whose guest command failed, and compares it with a fresh capture.
-The new run still takes its own explicit command and offline source ZIP when
-needed.
+For a repeat run, use `workspace.source.snapshotSha256` from a trusted, finished
+direct Tart `lease.json`. The digest is available even if the guest command
+failed. Supply the command and any stdin file or offline source ZIP again.
+Older receipts and previews remain readable. For a record without
+`snapshotSha256`, use its `contentSha256` with `--expect-content-sha256` to check
+the files, or preview the same trusted source to obtain the snapshot digest.
 
 The guest also receives `VM_RUNNER_SOURCE_FILES`, the absolute path to the reserved
 root file `.vm-runner-source-files.json`, and `VM_RUNNER_SOURCE_FILES_SHA256`, the digest
@@ -447,21 +447,19 @@ identity and paths. Use separate, non-nested work, workspace and tools roots.
     "workspace_root": "C:\\w",
     "boot_timeout": 300,
     "job_timeout": 900,
-    "path": ["C:\\vm-runner\\tools\\cargo\\bin", "C:\\vm-runner\\tools\\dotnet"],
+    "path": ["C:\\vm-runner\\tools\\cargo\\bin"],
     "environment": {
+      "CARGO_HOME": "C:\\vm-runner\\tools\\cargo-home",
       "RUSTUP_HOME": "C:\\vm-runner\\tools\\rustup",
-      "DOTNET_ROOT": "C:\\vm-runner\\tools\\dotnet",
       "PYTHONUTF8": "1"
     }
   }
 }
 ```
 
-Invoke the API from the host with that explicitly selected file. The example
-`checks.py` is supplied and owned by the source repository; it must assert its own
-source/result contract and return nonzero on acceptance failure. This transport
-does not select Cargo/.NET tests, install dependencies or interpret migration data.
-The source owner validates its manifest and dependency revisions before this call.
+Invoke the API from the host with that explicitly selected file. The project's
+`checks.py` defines the acceptance criteria and returns nonzero on failure.
+The source owner validates the manifest and dependency revisions before this call.
 
 ```sh
 python3 - /absolute/path/to/windows-local.json \

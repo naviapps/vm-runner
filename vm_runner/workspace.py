@@ -39,7 +39,6 @@ from .workspace_source import (
     _check_links,
     _digest,
     _identity,
-    _load_unique_json,
     _read,
     _safe_name,
 )
@@ -53,8 +52,6 @@ from .workspace_source import (
     _staging_path as _staging_path,
 )
 
-MAXIMUM_SNAPSHOT_BYTES = 4096
-MAXIMUM_RECEIPT_BYTES = 128 * 1024 * 1024
 MAXIMUM_COMMAND_TIMEOUT = 86400
 SOURCE_BYTES_RANGE = f"1..{MAXIMUM_BYTES} bytes ({MAXIMUM_BYTES // (1024 * 1024)} MiB maximum)"
 COMMAND_TIMEOUT_RANGE = f"1..{MAXIMUM_COMMAND_TIMEOUT} seconds"
@@ -246,7 +243,7 @@ def _snapshot_summary(provenance, *, selection_record=None):
     files = provenance["files"]
     if selection_record is None:
         selection_record = _selection_summary(_source_files_manifest(files, []))
-    return {
+    summary = {
         "commit": provenance["commit"],
         "dirty": provenance["dirty"],
         "contentSha256": provenance["contentSha256"],
@@ -254,75 +251,7 @@ def _snapshot_summary(provenance, *, selection_record=None):
         "sourceBytes": provenance["bytes"],
         "sourceFiles": selection_record,
     }
-
-
-def _read_expected_json(path, *, option, label, limit):
-    path = Path(path)
-    if not path.is_file():
-        raise ValueError(f"{option} requires a {label} file")
-    with path.open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        if size > limit:
-            raise ValueError(f"{option} JSON exceeds its size limit")
-        data = stream.read(size + 1)
-    if len(data) != size:
-        raise ValueError(f"{option} JSON changed while reading")
-
-    try:
-        snapshot = _load_unique_json(
-            data, duplicate_message=f"{option} contains duplicate JSON fields"
-        )
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        raise ValueError(f"{option} requires valid {label}") from None
-    if not isinstance(snapshot, dict):
-        raise ValueError(f"{option} requires a {label} object")
-    return snapshot
-
-
-def _snapshot_from_receipt(path):
-    receipt = _read_expected_json(
-        path,
-        option="--expect-receipt",
-        label="local lease receipt JSON",
-        limit=MAXIMUM_RECEIPT_BYTES,
-    )
-    workspace = receipt.get("workspace")
-    if (
-        type(receipt.get("schema")) is not int
-        or receipt["schema"] != 1
-        or receipt.get("state") != "finished"
-        or type(receipt.get("exitCode")) is not int
-        or receipt.get("backend") != "tart"
-        or not isinstance(workspace, dict)
-        or workspace.get("kind") != "direct-workspace"
-    ):
-        raise ValueError("--expect-receipt requires a finished direct-workspace Tart receipt")
-    source = workspace.get("source")
-    if (
-        not isinstance(source, dict)
-        or not isinstance(source.get("files"), dict)
-        or not isinstance(source.get("commit"), str)
-        or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", source["commit"])
-        or type(source.get("dirty")) is not bool
-        or type(source.get("bytes")) is not int
-        or source["bytes"] < 0
-    ):
-        raise ValueError("The workspace receipt does not contain complete captured source metadata")
-    if source.get("contentSha256") != _digest(source["files"]):
-        raise ValueError("The workspace receipt content digest differs from its file map")
-    snapshot = _snapshot_summary(source)
-    if _digest(source.get("sourceFiles")) != _digest(snapshot["sourceFiles"]):
-        raise ValueError("The workspace receipt source selection differs from its file map")
-    return snapshot
-
-
-def _check_expected_snapshot(expected, actual):
-    if expected.keys() != actual.keys():
-        raise ValueError("--expect-snapshot requires the complete workspace_snapshot JSON")
-    # Compare encoded values so booleans and numbers do not compare equal.
-    different = [key for key in actual if _digest(actual[key]) != _digest(expected[key])]
-    if different:
-        raise ValueError("Workspace snapshot differs: " + ", ".join(different))
+    return dict(summary, snapshotSha256=_digest(summary))
 
 
 def _capture_command_input(path, destination, maximum_bytes):
@@ -485,8 +414,7 @@ def verify_workspace(
     sources=None,
     source_manifest=None,
     expect_content_sha256=None,
-    expect_snapshot=None,
-    expect_receipt=None,
+    expect_snapshot_sha256=None,
     on_job_ready=None,
     guest_offline=False,
     guest_stdin=None,
@@ -497,18 +425,22 @@ def verify_workspace(
     Windows requires an absolute native .exe/.com, as WindowsSession does.
     Read-only profile environment/path overrides are copied, never mutated.
     An offline sources ZIP requires a workspace-relative source_manifest of repository pins.
-    An optional expected content digest is checked before packaging or VM execution.
-    expect_snapshot accepts a Tart workspace_snapshot JSON file instead of a digest.
-    expect_receipt accepts a finished direct Tart job's lease.json instead.
+    Expected digests are checked before packaging or VM execution.
+    For Tart, expect_snapshot_sha256 also binds the commit, dirty flag and source selection.
     on_job_ready(directory) receives the active job's state directory before VM creation.
     guest_offline disconnects the Tart guest's Ethernet while preserving its agent.
     guest_stdin freezes a Tart command's input file before acquiring a lease.
     """
-    if expect_content_sha256 is not None and (
-        not isinstance(expect_content_sha256, str)
-        or not re.fullmatch(r"[0-9a-f]{64}", expect_content_sha256)
+    if expect_content_sha256 is not None and expect_snapshot_sha256 is not None:
+        raise ValueError("Select one workspace source expectation")
+    for flag, digest in (
+        ("--expect-content-sha256", expect_content_sha256),
+        ("--expect-snapshot-sha256", expect_snapshot_sha256),
     ):
-        raise ValueError("--expect-content-sha256 requires a lowercase SHA-256 digest")
+        if digest is not None and (
+            not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError(f"{flag} requires a lowercase SHA-256 digest")
     selected = copy.deepcopy(config["profiles"][profile])
     windows = selected.get("provider", "tart") == "parallels"
     if selected.get("provider", "tart") not in {"tart", "parallels"}:
@@ -521,25 +453,8 @@ def verify_workspace(
         raise ValueError("Windows profile git is required with --sources")
     if guest_stdin is not None and windows:
         raise ValueError("--guest-stdin requires Tart")
-    expected_snapshot = None
-    if (
-        sum(value is not None for value in (expect_content_sha256, expect_snapshot, expect_receipt))
-        > 1
-    ):
-        raise ValueError("Select one workspace source expectation")
-    if expect_snapshot is not None:
-        if windows:
-            raise ValueError("--expect-snapshot is for Tart")
-        expected_snapshot = _read_expected_json(
-            expect_snapshot,
-            option="--expect-snapshot",
-            label="workspace_snapshot JSON",
-            limit=MAXIMUM_SNAPSHOT_BYTES,
-        )
-    if expect_receipt is not None:
-        if windows:
-            raise ValueError("--expect-receipt is for Tart")
-        expected_snapshot = _snapshot_from_receipt(expect_receipt)
+    if expect_snapshot_sha256 is not None and windows:
+        raise ValueError("--expect-snapshot-sha256 is for Tart")
     timeout = selected.get("job_timeout", DEFAULT_JOB_TIMEOUT) if timeout is None else timeout
     _require_bound(maximum_bytes, "--maximum-bytes", MAXIMUM_BYTES, SOURCE_BYTES_RANGE)
     _require_bound(timeout, "--timeout", MAXIMUM_COMMAND_TIMEOUT, COMMAND_TIMEOUT_RANGE)
@@ -621,10 +536,20 @@ def verify_workspace(
         omitted = _windows_omitted_links(files) if windows else []
         selection = _source_files_manifest(files, omitted)
         selection_record = _selection_summary(selection)
-        if expected_snapshot is not None:
-            actual = _snapshot_summary(provenance, selection_record=selection_record)
-            _check_expected_snapshot(expected_snapshot, actual)
+        snapshot_sha256 = None
+        if not windows:
+            snapshot_sha256 = _snapshot_summary(provenance, selection_record=selection_record)[
+                "snapshotSha256"
+            ]
+            if expect_snapshot_sha256 is not None and snapshot_sha256 != expect_snapshot_sha256:
+                raise ValueError(
+                    f"Workspace snapshot SHA-256 differs: expected {expect_snapshot_sha256}, "
+                    f"captured {snapshot_sha256}. "
+                    "Use workspace.source.snapshotSha256 from the lease receipt."
+                )
         provenance["fingerprint"] = _digest(provenance)
+        if snapshot_sha256 is not None:
+            provenance["snapshotSha256"] = snapshot_sha256
         # Keep one private archive for generation, validation and transfer.
         # Tart passes its descriptor to a subprocess, so file offsets must be unbuffered.
         archive = resources.enter_context(tempfile.TemporaryFile(dir=staging, buffering=0))
@@ -813,14 +738,8 @@ def add_parser(subparsers):
         "--expect-content-sha256", help="Require this captured source content digest before boot"
     )
     expectation.add_argument(
-        "--expect-snapshot",
-        type=Path,
-        help="Require the workspace_snapshot JSON to match before starting Tart",
-    )
-    expectation.add_argument(
-        "--expect-receipt",
-        type=Path,
-        help="Require the source recorded in a finished direct Tart lease.json",
+        "--expect-snapshot-sha256",
+        help="Require the snapshot digest from a preview or direct Tart receipt before boot",
     )
     parser.add_argument(
         "--sources", type=Path, help="Offline Git bundle archive to install before execution"
@@ -869,8 +788,7 @@ def run_from_args(config, args):
         sources=args.sources,
         source_manifest=args.source_manifest,
         expect_content_sha256=args.expect_content_sha256,
-        expect_snapshot=args.expect_snapshot,
-        expect_receipt=args.expect_receipt,
+        expect_snapshot_sha256=args.expect_snapshot_sha256,
         on_job_ready=announce if args.announce_job_directory else None,
         guest_offline=args.guest_offline,
         guest_stdin=args.guest_stdin,

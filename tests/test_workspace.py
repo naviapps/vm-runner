@@ -240,6 +240,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(env["VM_RUNNER_SOURCE_COMMIT"], self.commit)
             self.assertEqual(env["VM_RUNNER_SOURCE_FINGERPRINT"], source["contentSha256"])
             self.assertEqual(source["dirty"], dirty)
+            self.assertNotIn("snapshotSha256", source)
 
     def test_snapshot_cli_matches_the_next_tart_capture_without_packaging(self):
         renamed = self.root / "repository with trailing space and newline \n"
@@ -256,15 +257,13 @@ class WorkspaceTests(unittest.TestCase):
         ):
             workspace_snapshot.main([str(self.source)])
             payload.assert_not_called()
-        expectation = self.root / "snapshot.json"
-        expectation.write_text(output.getvalue())
         plan = json.loads(output.getvalue())
         self.execution.assert_not_called()
         self.assertFalse(self.results.exists())
         self.assertEqual(index.read_bytes(), original_index)
         self.assertTrue(plan["dirty"])
 
-        _, receipt = self.verify(expect_snapshot=expectation)
+        _, receipt = self.verify(expect_snapshot_sha256=plan["snapshotSha256"])
         source = receipt["workspace"]["source"]
         self.assertEqual(
             plan,
@@ -272,6 +271,7 @@ class WorkspaceTests(unittest.TestCase):
                 "commit": source["commit"],
                 "dirty": source["dirty"],
                 "contentSha256": source["contentSha256"],
+                "snapshotSha256": source["snapshotSha256"],
                 "fileCount": len(source["files"]),
                 "sourceBytes": source["bytes"],
                 "sourceFiles": source["sourceFiles"],
@@ -295,53 +295,69 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(source["dirty"])
         self.assertTrue(source["indexDirty"])
 
-    def test_expected_snapshot_rejects_a_different_commit_with_identical_content(self):
+    def test_snapshot_digest_binds_the_commit_but_content_digest_allows_an_empty_commit(self):
         original = workspace.snapshot_workspace(self.source)
-        expectation = self.root / "snapshot.json"
-        expectation.write_text(json.dumps(original))
         self.git("commit", "--allow-empty", "-qm", "same source files")
         current = workspace.snapshot_workspace(self.source)
         self.assertEqual(original["contentSha256"], current["contentSha256"])
         self.assertNotEqual(original["commit"], current["commit"])
+        self.assertNotEqual(original["snapshotSha256"], current["snapshotSha256"])
         with (
             patch.object(workspace, "_payload") as payload,
-            self.assertRaisesRegex(ValueError, "Workspace snapshot differs: commit"),
+            self.assertRaisesRegex(ValueError, "Workspace snapshot SHA-256 differs: expected"),
         ):
-            self.verify(expect_snapshot=expectation)
+            self.verify(expect_snapshot_sha256=original["snapshotSha256"])
         payload.assert_not_called()
         self.execution.assert_not_called()
         self.assertFalse(self.results.exists())
 
-    def test_snapshot_guard_rejects_malformed_or_changed_selection_before_packaging(self):
-        snapshot = workspace.snapshot_workspace(self.source)
-        expectation = self.root / "snapshot.json"
-        invalid = (
-            (None, "requires a workspace_snapshot JSON object"),
-            (dict(snapshot, dirty=0), "Workspace snapshot differs: dirty"),
-            (
-                dict(snapshot, sourceFiles=dict(snapshot["sourceFiles"], sha256="a" * 64)),
-                "Workspace snapshot differs: sourceFiles",
-            ),
+        _, receipt = self.verify(expect_content_sha256=original["contentSha256"])
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertEqual(
+            receipt["workspace"]["source"]["snapshotSha256"], current["snapshotSha256"]
         )
-        with patch.object(workspace, "_payload") as payload:
-            for data, error in invalid:
-                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
-                    expectation.write_text(json.dumps(data))
-                    self.verify(expect_snapshot=expectation)
-            duplicate = (
-                json.dumps(snapshot)[:-1] + ', "commit": ' + json.dumps(snapshot["commit"]) + "}"
-            )
-            expectation.write_text(duplicate)
-            with self.assertRaisesRegex(ValueError, "contains duplicate JSON fields"):
-                self.verify(expect_snapshot=expectation)
-            expectation.write_text(json.dumps(snapshot))
-            with self.assertRaisesRegex(ValueError, "--expect-snapshot is for Tart"):
-                self.verify(profile="windows", expect_snapshot=expectation)
+
+    def test_snapshot_digest_binds_staging_only_changes_before_packaging(self):
+        original = workspace.snapshot_workspace(self.source)
+        self.assertFalse(original["dirty"])
+        self.git("update-index", "--chmod=+x", "tracked.txt")
+        current = workspace.snapshot_workspace(self.source)
+        self.assertEqual(original["commit"], current["commit"])
+        self.assertEqual(original["contentSha256"], current["contentSha256"])
+        self.assertTrue(current["dirty"])
+        self.assertNotEqual(original["snapshotSha256"], current["snapshotSha256"])
+        with (
+            patch.object(workspace, "_payload") as payload,
+            self.assertRaisesRegex(ValueError, "Workspace snapshot SHA-256 differs: expected"),
+        ):
+            self.verify(expect_snapshot_sha256=original["snapshotSha256"])
         payload.assert_not_called()
         self.execution.assert_not_called()
         self.assertFalse(self.results.exists())
 
-    def test_finished_failed_receipt_binds_source_but_does_not_replay_the_command(self):
+    def test_snapshot_digest_rejects_invalid_options_before_capture(self):
+        snapshot = workspace.snapshot_workspace(self.source)
+        with patch.object(workspace, "_verified_capture") as capture:
+            for invalid in ("a" * 63, "A" * 64):
+                with (
+                    self.subTest(invalid=invalid),
+                    self.assertRaisesRegex(
+                        ValueError, "--expect-snapshot-sha256 requires a lowercase SHA-256 digest"
+                    ),
+                ):
+                    self.verify(expect_snapshot_sha256=invalid)
+            with self.assertRaisesRegex(ValueError, "--expect-snapshot-sha256 is for Tart"):
+                self.verify(profile="windows", expect_snapshot_sha256=snapshot["snapshotSha256"])
+            with self.assertRaises(ValueError):
+                self.verify(
+                    expect_snapshot_sha256=snapshot["snapshotSha256"],
+                    expect_content_sha256=snapshot["contentSha256"],
+                )
+        capture.assert_not_called()
+        self.execution.assert_not_called()
+        self.assertFalse(self.results.exists())
+
+    def test_snapshot_digest_from_a_failed_receipt_allows_an_explicit_new_command_and_input(self):
         first_input = self.root / "first-input"
         first_input.write_bytes(b"input from the first command")
         self.failure = subprocess.CalledProcessError(7, ["first-command"])
@@ -349,49 +365,24 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((first["state"], first["exitCode"]), ("finished", 1))
         previous = first_dir / "lease.json"
         original = previous.read_bytes()
+        snapshot_digest = json.loads(original)["workspace"]["source"]["snapshotSha256"]
         self.failure = None
         self.execution.reset_mock()
         command = ["/usr/bin/python3", "retry.py"]
+        next_input = self.root / "next-input"
+        next_input.write_bytes(b"input chosen for the retry")
 
-        _, second = self.verify(command=command, expect_receipt=previous)
+        _, second = self.verify(
+            command=command, guest_stdin=next_input, expect_snapshot_sha256=snapshot_digest
+        )
 
         self.execution.assert_called_once()
         self.assertEqual(second["exitCode"], 0)
         self.assertEqual(second["workspace"]["command"], command)
         self.assertEqual(second["workspace"]["source"], first["workspace"]["source"])
-        self.assertIn("commandInput", first["workspace"])
-        self.assertNotIn("commandInput", second["workspace"])
-        self.assertEqual(self.command_inputs, [first_input.read_bytes(), None])
+        self.assertNotEqual(first["workspace"]["commandInput"], second["workspace"]["commandInput"])
+        self.assertEqual(self.command_inputs, [first_input.read_bytes(), next_input.read_bytes()])
         self.assertEqual(previous.read_bytes(), original)
-
-    def test_invalid_receipt_or_drift_cannot_reach_packaging_or_execution(self):
-        first_dir, receipt = self.verify()
-        self.execution.reset_mock()
-        self.results = self.root / "rejected-receipt-results"
-        invalid_file = self.root / "invalid-receipt.json"
-        bad_digest, bad_selection = copy.deepcopy(receipt), copy.deepcopy(receipt)
-        bad_digest["workspace"]["source"]["contentSha256"] = "a" * 64
-        bad_selection["workspace"]["source"]["sourceFiles"]["sha256"] = "a" * 64
-        cases = (
-            (dict(receipt, state="running"), "requires a finished direct-workspace Tart receipt"),
-            (
-                dict(receipt, backend="parallels"),
-                "requires a finished direct-workspace Tart receipt",
-            ),
-            (bad_digest, "content digest differs from its file map"),
-            (bad_selection, "source selection differs from its file map"),
-        )
-        with patch.object(workspace, "_payload") as payload:
-            for record, error in cases:
-                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
-                    invalid_file.write_text(json.dumps(record))
-                    self.verify(expect_receipt=invalid_file)
-            (self.source / "tracked.txt").write_text("different current bytes")
-            with self.assertRaisesRegex(ValueError, "Workspace snapshot differs: .*contentSha256"):
-                self.verify(expect_receipt=first_dir / "lease.json")
-            payload.assert_not_called()
-        self.execution.assert_not_called()
-        self.assertFalse(self.results.exists())
 
     def test_expected_content_allows_the_same_dirty_snapshot(self):
         (self.source / "tracked.txt").write_text("working edit")
@@ -1631,7 +1622,7 @@ class WorkspaceTests(unittest.TestCase):
                 str(self.root / "sources.zip"),
                 "--source-manifest",
                 "ci/pins.json",
-                "--expect-content-sha256",
+                "--expect-snapshot-sha256",
                 "a" * 64,
                 "--guest-offline",
                 "--guest-stdin",
@@ -1657,7 +1648,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(verify.call_args.kwargs["timeout"], 23)
         self.assertEqual(verify.call_args.kwargs["sources"], self.root / "sources.zip")
         self.assertEqual(verify.call_args.kwargs["source_manifest"], "ci/pins.json")
-        self.assertEqual(verify.call_args.kwargs["expect_content_sha256"], "a" * 64)
+        self.assertEqual(verify.call_args.kwargs["expect_snapshot_sha256"], "a" * 64)
+        self.assertIsNone(verify.call_args.kwargs["expect_content_sha256"])
         self.assertIs(verify.call_args.kwargs["guest_offline"], True)
         self.assertEqual(verify.call_args.kwargs["guest_stdin"], self.root / "stdin")
         self.assertIsNone(verify.call_args.kwargs["on_job_ready"])
