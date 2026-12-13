@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
-from vm_runner.prepare_local_sources import _pack, main
+from vm_runner.prepare_local_sources import _pack, main, prepare
 from vm_runner.sources import _offline_git, restore_git_pack, validate_archive
 
 
@@ -116,6 +116,29 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertEqual(self.git(mirror, "rev-list", "--all"), self.revision + "\n")
         self.assertEqual(self.git(mirror, "rev-parse", "--is-shallow-repository").strip(), "true")
 
+    def test_prepare_returns_a_receipt_for_the_published_archive(self):
+        repositories = {self.tooling_url: self.source}
+        receipt = prepare(
+            self.workspace, repositories, self.output, source_manifest=self.source_manifest
+        )
+        content = self.output.read_bytes()
+        with zipfile.ZipFile(self.output) as packed:
+            self.assertEqual(receipt["manifest"], json.loads(packed.read("manifest.json")))
+            expanded_bytes = sum(member.file_size for member in packed.infolist())
+        self.assertEqual(receipt["bytes"], len(content))
+        self.assertEqual(receipt["sha256"], hashlib.sha256(content).hexdigest())
+        limited = self.root / "limited.zip"
+        with self.assertRaisesRegex(ValueError, "^Source archive exceeds size limit$"):
+            prepare(
+                self.workspace,
+                repositories,
+                limited,
+                source_manifest=self.source_manifest,
+                maximum_bytes=expanded_bytes,
+            )
+        self.assertFalse(limited.exists())
+        self.assertFalse(list(self.root.glob(".local-sources-*")))
+
     def restore_mirror(self, archive, source):
         name = source["pack"]
         payload = archive.read(name)
@@ -210,8 +233,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 self.assertFalse(list(self.root.glob(".source-intake-*")))
 
     def test_rejects_a_pending_archive_whose_members_differ_from_its_manifest(self):
-        def add_member(expected, repositories, pending):
-            _pack(expected, repositories, pending)
+        def add_member(expected, repositories, pending, *, maximum_bytes):
+            _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
             with zipfile.ZipFile(pending, "a") as packed:
                 packed.writestr("unlisted.bundle", b"unlisted content")
 
@@ -281,8 +304,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 )
 
     def test_manifest_drift_leaves_no_output(self):
-        def change_manifest(expected, repositories, pending):
-            _pack(expected, repositories, pending)
+        def change_manifest(expected, repositories, pending, *, maximum_bytes):
+            _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
             self.pin.write_text(
                 json.dumps({"https://forge.example.test/team/updated.git": self.revision})
             )

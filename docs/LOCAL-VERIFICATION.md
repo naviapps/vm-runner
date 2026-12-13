@@ -182,7 +182,14 @@ python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
 
 The command verifies the archive and writes it to a new path outside the
 workspace and dependency repositories. Keep archives containing private source
-in private storage. Run the project with the archive and the same pin file.
+in private storage.
+
+Python callers that prepare sources locally can call
+`vm_runner.prepare_local_sources.prepare(workspace, repositories, output, source_manifest=...)`.
+It accepts the repository mapping as clone URLs to checkout paths and returns
+the verified archive's `sha256`, `bytes`, and `manifest` after publication.
+
+Run the project with the archive and the same pin file.
 
 ```sh
 vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
