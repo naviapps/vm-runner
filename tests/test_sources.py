@@ -15,7 +15,15 @@ from unittest.mock import Mock, patch
 
 from tests._git_fixtures import git_line as fixture_git
 from vm_runner.config import load
-from vm_runner.sources import _git_output, bundle, pinned_sources, prepared, validate_archive
+from vm_runner.sources import (
+    _git_output,
+    _offline_git,
+    pack_source,
+    pinned_sources,
+    prepared,
+    restore_git_pack,
+    validate_archive,
+)
 
 
 def prepare(config, repository, head, github, directory):
@@ -105,7 +113,7 @@ class SourcesTests(unittest.TestCase):
                 github.request.return_value = repository_file(
                     json.dumps({SOURCE_URL: "a" * 40, invalid: "b" * 40}).encode()
                 )
-                with self.subTest(url=invalid), patch("vm_runner.sources.bundle") as export:
+                with self.subTest(url=invalid), patch("vm_runner.sources.pack_source") as export:
                     with self.assertRaises(ValueError):
                         prepare(config, "test/consumer", "c" * 40, github, root)
                     github.verify_repository.assert_not_called()
@@ -124,9 +132,9 @@ class SourcesTests(unittest.TestCase):
             def export(source, path, *, cancel, gh):
                 self.assertEqual(source["revision"], "a" * 40)
                 self.assertEqual(gh, config["host"]["gh"])
-                path.write_bytes(b"fixture bundle")
+                path.write_bytes(b"fixture pack")
 
-            with patch("vm_runner.sources.bundle", side_effect=export):
+            with patch("vm_runner.sources.pack_source", side_effect=export):
                 archive, sources = prepare(
                     config, "test/consumer", "c" * 40, github, Path(temporary)
                 )
@@ -135,10 +143,10 @@ class SourcesTests(unittest.TestCase):
             )
             github.verify_repository.assert_called_once_with("test/source", {"id": 2})
             with zipfile.ZipFile(archive) as packed:
-                self.assertEqual(set(packed.namelist()), {"manifest.json", "0.bundle"})
+                self.assertEqual(set(packed.namelist()), {"manifest.json", "0.pack"})
                 self.assertEqual(json.loads(packed.read("manifest.json")), sources)
                 self.assertEqual(
-                    hashlib.sha256(packed.read("0.bundle")).hexdigest(), sources[0]["sha256"]
+                    hashlib.sha256(packed.read("0.pack")).hexdigest(), sources[0]["sha256"]
                 )
 
     def test_optional_capture_makes_no_remote_request(self):
@@ -152,7 +160,7 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(list(directory.iterdir()), [])
         self.assertEqual(github.mock_calls, [])
 
-    def test_host_bundle_credentials_are_scoped_to_https_github_and_accept_quoted_paths(self):
+    def test_host_pack_credentials_are_scoped_to_https_github_and_accept_quoted_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             gh = root / "operator's gh"
@@ -167,9 +175,9 @@ class SourcesTests(unittest.TestCase):
                 ) as git,
                 self.assertRaisesRegex(RuntimeError, "Git fixture"),
             ):
-                bundle(
+                pack_source(
                     {"repository": "test/source", "revision": "a" * 40, "url": SOURCE_URL},
-                    root / "fixture.bundle",
+                    root / "fixture.pack",
                     gh=str(gh),
                 )
             helper = next(
@@ -210,13 +218,13 @@ class SourcesTests(unittest.TestCase):
                     self.assertEqual("username=fixture\n" in response.stdout, accepted)
             with patch("vm_runner.sources._git_output") as git:
                 with self.assertRaises(ValueError):
-                    bundle(
+                    pack_source(
                         {
                             "repository": "test/source",
                             "revision": "a" * 40,
                             "url": "https://git.example.org/test/source.git",
                         },
-                        root / "fixture.bundle",
+                        root / "fixture.pack",
                     )
                 git.assert_not_called()
 
@@ -251,7 +259,7 @@ class SourcesTests(unittest.TestCase):
         with patch("vm_runner.config.tomllib.loads", return_value=base):
             self.assertEqual(load(example)["repositories"][name]["sources"], sources)
 
-    def test_complete_bundle_exports_source_without_authentication_configuration(self):
+    def test_root_commit_pack_exports_source_without_authentication_configuration(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             repository = root / "source"
@@ -291,19 +299,21 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(validated["manifest"], sources)
             self.assertEqual(validated["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
             with zipfile.ZipFile(archive) as packed:
-                self.assertEqual(set(packed.namelist()), {"manifest.json", "0.bundle"})
-                data = packed.read("0.bundle")
+                self.assertEqual(set(packed.namelist()), {"manifest.json", "0.pack"})
+                data = packed.read("0.pack")
                 manifest = json.loads(packed.read("manifest.json"))
                 self.assertEqual(hashlib.sha256(data).hexdigest(), manifest[0]["sha256"])
                 self.assertNotIn(b"host-management-sentinel", data)
-                bundle = root / "source.bundle"
-                bundle.write_bytes(data)
-            checkout = root / "consumer"
-            subprocess.run(
-                ["git", "clone", str(bundle), str(checkout)], check=True, capture_output=True
+                pack = root / "source.pack"
+                pack.write_bytes(data)
+            git = _offline_git(
+                path="/usr/bin:/bin", timeout=30, error="Source fixture restore failed"
             )
-            self.assertEqual((checkout / "payload.txt").read_text(), "immutable source")
-            self.assertNotIn("credential", (checkout / ".git/config").read_text())
+            mirror = root / "consumer.git"
+            restore_git_pack(git, pack, mirror, revision)
+            self.assertEqual(git("-C", mirror, "show", "HEAD:payload.txt"), "immutable source")
+            self.assertEqual(git("-C", mirror, "rev-list", "--all"), revision)
+            self.assertNotIn("credential", (mirror / "config").read_text())
 
     def test_offline_source_archive_refuses_nonregular_inputs_without_blocking(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -353,7 +363,7 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(gh, "gh")
             self.assertIn(source["repository"], verified)
             if path.stem == "4":
-                self.assertFalse(list(path.parent.glob("*.bundle")))
+                self.assertFalse(list(path.parent.glob("*.pack")))
             else:
                 first_batch.wait()
             path.write_text(source["repository"], encoding="utf-8")
@@ -361,19 +371,19 @@ class SourcesTests(unittest.TestCase):
         github.verify_repository.side_effect = verify
         with (
             tempfile.TemporaryDirectory() as temporary,
-            patch("vm_runner.sources.bundle", side_effect=export),
+            patch("vm_runner.sources.pack_source", side_effect=export),
         ):
             archive, sources = prepare(config, "test/consumer", "c" * 40, github, Path(temporary))
             self.assertEqual(verified, list(pins))
             self.assertEqual([source["repository"] for source in sources], list(pins))
             with zipfile.ZipFile(archive) as packed:
                 self.assertEqual(
-                    packed.namelist(), [f"{index}.bundle" for index in range(5)] + ["manifest.json"]
+                    packed.namelist(), [f"{index}.pack" for index in range(5)] + ["manifest.json"]
                 )
                 for source in sources:
-                    self.assertEqual(packed.read(source["bundle"]).decode(), source["repository"])
+                    self.assertEqual(packed.read(source["pack"]).decode(), source["repository"])
 
-    def test_later_bundle_failure_cancels_git_and_keeps_existing_archive(self):
+    def test_later_pack_failure_cancels_git_and_keeps_existing_archive(self):
         pins = {"test/first": "a" * 40, "test/second": "b" * 40}
         config = source_config({name: {"id": index + 2} for index, name in enumerate(pins)})
         github = Mock()
@@ -406,7 +416,7 @@ time.sleep(15)
 
             started = time.monotonic()
             with (
-                patch("vm_runner.sources.bundle", side_effect=export),
+                patch("vm_runner.sources.pack_source", side_effect=export),
                 self.assertRaisesRegex(RuntimeError, "second export failed"),
             ):
                 prepare(config, "test/consumer", "c" * 40, github, root)
@@ -415,7 +425,7 @@ time.sleep(15)
             self.assertEqual(set(root.iterdir()), {previous, helper_ready})
             self.assertEqual(previous.read_bytes(), b"previous complete archive")
 
-    def test_identity_and_source_corruption_stop_before_bundle_creation(self):
+    def test_identity_and_source_corruption_stop_before_pack_creation(self):
         config = source_config({"test/source": {"id": 2}})
         source = json.dumps({SOURCE_URL: "a" * 40}).encode()
         github = Mock()
@@ -423,11 +433,11 @@ time.sleep(15)
         github.verify_repository.side_effect = RuntimeError("identity changed")
         with (
             tempfile.TemporaryDirectory() as temporary,
-            patch("vm_runner.sources.bundle") as bundle,
+            patch("vm_runner.sources.pack_source") as pack,
         ):
             with self.assertRaisesRegex(RuntimeError, "identity changed"):
                 prepare(config, "test/consumer", "a" * 40, github, Path(temporary))
-            bundle.assert_not_called()
+            pack.assert_not_called()
             github.request.return_value["size"] += 1
             with self.assertRaisesRegex(RuntimeError, "length differs"):
                 prepare(config, "test/consumer", "a" * 40, github, Path(temporary))

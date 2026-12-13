@@ -21,12 +21,36 @@ class TartSourceTests(unittest.TestCase):
         env = cls.git_environment(root)
         repository = root / "repository"
         cls.git(env, "init", "-q", repository)
-        cls.git(env, "-C", repository, "commit", "-qm", "first", "--allow-empty")
+        source = repository / "fixture.txt"
+        source.write_text("First revision")
+        cls.git(env, "-C", repository, "add", source.name)
+        cls.git(env, "-C", repository, "commit", "-qm", "first")
         cls.first = cls.git(env, "-C", repository, "rev-parse", "HEAD")
-        cls.git(env, "-C", repository, "commit", "-qm", "second", "--allow-empty")
+        source.write_text("Pinned revision")
+        cls.git(env, "-C", repository, "commit", "-qam", "second")
         revision = cls.git(env, "-C", repository, "rev-parse", "HEAD")
         bundle = root / "fixture.bundle"
         cls.git(env, "-C", repository, "bundle", "create", bundle, "HEAD")
+        cls.bundle = bundle
+        packs = []
+        for depth, name in ((["--depth=1"], "shallow"), ([], "full")):
+            mirror = root / (name + ".git")
+            cls.git(
+                env,
+                "-c",
+                "fetch.unpackLimit=1",
+                "clone",
+                "--quiet",
+                "--bare",
+                "--no-tags",
+                *depth,
+                "--",
+                repository.resolve().as_uri(),
+                mirror,
+            )
+            (pack,) = (mirror / "objects/pack").glob("*.pack")
+            packs.append(pack.read_bytes())
+        cls.shallow_pack, cls.full_pack = packs
         checksum = hashlib.sha256(bundle.read_bytes()).hexdigest()
         cls.source_fixture = [
             {
@@ -90,6 +114,17 @@ class TartSourceTests(unittest.TestCase):
     def install(self):
         self.vm.install_sources(str(self.guest), self.archive, self.digest, self.log)
 
+    def use_pack(self, pack):
+        source = self.sources[0]
+        del source["bundle"]
+        source.update(pack="0.pack", sha256=hashlib.sha256(pack).hexdigest())
+        self.archive = self.guest.parent / "mixed.zip"
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            archive.writestr("manifest.json", json.dumps(self.sources))
+            archive.writestr(source["pack"], pack)
+            archive.write(self.bundle, self.sources[1]["bundle"])
+        self.digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+
     def test_one_guest_setup_installs_mirrors_and_offline_rewrites(self):
         self.install()
         self.assertEqual(self.vm.execute.call_count, 1)
@@ -130,3 +165,41 @@ class TartSourceTests(unittest.TestCase):
         self.assertFalse((self.guest / "gitconfig").exists())
         self.assertFalse((self.guest / "sources/1.git").exists())
         self.assertIn(b"Source mirror revision differs: 0.bundle", Path(self.log.name).read_bytes())
+
+    def test_shallow_pack_and_legacy_bundle_share_the_offline_rewrite(self):
+        self.use_pack(self.shallow_pack)
+        self.install()
+        self.assertEqual(self.vm.execute.call_count, 1)
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.guest / "gitconfig")
+        for source in self.sources:
+            self.assertEqual(
+                self.git(self.env, "ls-remote", source["url"], "HEAD"),
+                source["revision"] + "\tHEAD",
+            )
+        mirror = self.guest / "sources/0.git"
+        self.assertEqual(self.git(self.env, "-C", mirror, "rev-list", "--count", "HEAD"), "1")
+        self.assertEqual(
+            self.git(self.env, "-C", mirror, "show", "HEAD:fixture.txt"), "Pinned revision"
+        )
+        self.assertEqual(
+            self.git(self.env, "-C", mirror, "symbolic-ref", "HEAD"), "refs/heads/ci-source"
+        )
+
+    def test_pack_with_history_is_not_configured(self):
+        self.use_pack(self.full_pack)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install()
+        self.assertFalse((self.guest / "gitconfig").exists())
+        self.assertIn(
+            b"Source pack contains unexpected objects: 0.pack", Path(self.log.name).read_bytes()
+        )
+
+    def test_pack_with_trailing_bytes_is_not_configured(self):
+        self.use_pack(self.shallow_pack + b"trailing data")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install()
+        self.assertFalse((self.guest / "gitconfig").exists())
+        self.assertIn(
+            b"Source pack could not be imported exactly: 0.pack",
+            Path(self.log.name).read_bytes(),
+        )

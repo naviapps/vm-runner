@@ -742,7 +742,7 @@ def add_parser(subparsers):
         help="Require the snapshot digest from a preview or direct Tart receipt before boot",
     )
     parser.add_argument(
-        "--sources", type=Path, help="Offline Git bundle archive to install before execution"
+        "--sources", type=Path, help="Offline Git source ZIP to install before execution"
     )
     parser.add_argument(
         "--source-manifest",

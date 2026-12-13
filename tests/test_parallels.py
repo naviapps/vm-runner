@@ -581,6 +581,7 @@ class ParallelsTests(unittest.TestCase):
                 json.dumps(
                     [
                         {
+                            "repository": "example/private",
                             "bundle": "0.bundle",
                             "revision": self.source_revision,
                             "url": "https://github.com/example/private.git",

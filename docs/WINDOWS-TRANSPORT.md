@@ -87,7 +87,7 @@ receipt records the transferred hash and completion state.
 
 Actions private Git sources use a distinct nested `sourceTransfer` name and lease.
 An exclusive source setup moves the leased upload to the runner's `sources`
-directory, checks bundle hashes and each mirror's `HEAD` against its pinned
+directory, checks source hashes and each mirror's `HEAD` against its pinned
 revision, then publishes Git configuration with a completion marker. Repeated
 setup frames perform the same checks before acknowledging completion, or wait
 for the original setup. Source setup allows

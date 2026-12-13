@@ -18,12 +18,12 @@ from urllib.parse import quote
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
 from .state import run_cancellable
 from .windows_local_guest import source_members
-from .windows_runner_guest import valid_source_url
+from .windows_runner_guest import restore_git_pack, source_artifact, valid_source_url
 from .workspace_source import _safe_name
 
 SOURCE_BRANCH = "ci-source"
 SOURCE_REF = f"refs/heads/{SOURCE_BRANCH}"
-SOURCE_BUNDLE_WORKERS = 4
+SOURCE_PACK_WORKERS = 4
 MAXIMUM_PIN_BYTES = 1024 * 1024
 
 
@@ -97,7 +97,7 @@ def pinned_sources(data, allowed=None):
 
 def _git_output(command, env, cancel):
     result = run_cancellable(
-        command, cancel, timeout=300, cancel_message="Source bundle export cancelled", env=env
+        command, cancel, timeout=300, cancel_message="Source pack export cancelled", env=env
     )
     if result.returncode:
         # Credential-helper output and remote errors do not belong in receipts.
@@ -105,25 +105,40 @@ def _git_output(command, env, cancel):
     return os.fsdecode(result.stdout).strip()
 
 
-def _export_bundle(git, bare, origin, destination, revision):
-    git("init", "--bare", "--template=", "--initial-branch=" + SOURCE_BRANCH, bare)
+def _export_pack(git, bare, origin, destination, revision):
+    git(
+        "init",
+        "--bare",
+        "--template=",
+        "--object-format=sha1",
+        "--initial-branch=" + SOURCE_BRANCH,
+        bare,
+    )
     git(
         "-C",
         bare,
+        "-c",
+        "fetch.unpackLimit=1",
         "fetch",
         "--atomic",
+        "--depth=1",
         "--no-tags",
         "--no-recurse-submodules",
         "--",
         origin,
         f"{revision}:{SOURCE_REF}",
     )
-    if git("-C", bare, "rev-parse", "HEAD^{commit}") != revision:
+    if git("-C", bare, "rev-list", "--max-count=2", "HEAD") != revision:
         raise RuntimeError("Source Git revision changed")
-    git("-C", bare, "bundle", "create", destination, "HEAD", SOURCE_REF)
+    packs = list((bare / "objects/pack").glob("*.pack"))
+    if len(packs) != 1:
+        raise ValueError("Source Git fetch did not produce a single pack")
+    if git("-C", bare, "fsck", "--full", "--strict", "--unreachable", "--no-reflogs"):
+        raise ValueError("Source pack contains objects outside its pinned revision")
+    os.link(packs[0], destination)
 
 
-def bundle(source, destination, *, cancel=None, gh="gh"):
+def pack_source(source, destination, *, cancel=None, gh="gh"):
     # No checkout or repository code runs on the host. The helper asks the existing
     # host gh session for authentication; it stores neither the response nor a token.
     repository = source["repository"]
@@ -135,7 +150,13 @@ def bundle(source, destination, *, cancel=None, gh="gh"):
         for key in ("PATH", "HOME", "TMPDIR", "GH_TOKEN", "GH_HOST", "GH_CONFIG_DIR")
         if key in os.environ
     }
-    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_TERMINAL_PROMPT="0",
+    )
     command = [
         "git",
         "-c",
@@ -149,17 +170,14 @@ def bundle(source, destination, *, cancel=None, gh="gh"):
         def git(*args):
             return _git_output([*command, *map(str, args)], env, cancel)
 
-        destination = destination.resolve()
-        _export_bundle(git, bare, source["url"], destination, source["revision"])
-        git("-C", bare, "bundle", "verify", destination)
+        _export_pack(git, bare, source["url"], destination, source["revision"])
 
 
-def _write_archive(pending, bundles, *, remaining=None):
-    """Pack source bundles in order and describe the exact bytes written."""
+def _write_archive(pending, packs, *, remaining=None):
+    """Store compressed Git packs in pin order and describe the exact bytes written."""
     manifest = []
-    with closing(bundles), zipfile.ZipFile(pending, "x", zipfile.ZIP_DEFLATED) as archive:
-        for source, path, member in bundles:
-            member.compress_type = archive.compression
+    with closing(packs), zipfile.ZipFile(pending, "x") as archive:
+        for source, path, member in packs:
             with path.open("rb") as stream, archive.open(member, "w") as output:
                 size, digest = copy_with_digest(
                     stream,
@@ -169,23 +187,23 @@ def _write_archive(pending, bundles, *, remaining=None):
                 )
             if remaining is not None:
                 remaining -= size
-            manifest.append(source | {"bundle": member.filename, "sha256": digest})
+            manifest.append(source | {"pack": member.filename, "sha256": digest})
             path.unlink()
         archive.writestr("manifest.json", json.dumps(manifest))
     return manifest
 
 
-def _download_bundles(staging, sources, github, allowed, *, gh):
+def _download_packs(staging, sources, github, allowed, *, gh):
     cancel = threading.Event()
-    pool = ThreadPoolExecutor(max_workers=SOURCE_BUNDLE_WORKERS)
+    pool = ThreadPoolExecutor(max_workers=SOURCE_PACK_WORKERS)
     try:
-        for first in range(0, len(sources), SOURCE_BUNDLE_WORKERS):
+        for first in range(0, len(sources), SOURCE_PACK_WORKERS):
             batch = {}
-            for index, source in enumerate(sources[first : first + SOURCE_BUNDLE_WORKERS], first):
+            for index, source in enumerate(sources[first : first + SOURCE_PACK_WORKERS], first):
                 repository = source["repository"]
                 github.verify_repository(repository, allowed[repository])
-                path = staging / f"{index}.bundle"
-                batch[pool.submit(bundle, source, path, cancel=cancel, gh=gh)] = (source, path)
+                path = staging / f"{index}.pack"
+                batch[pool.submit(pack_source, source, path, cancel=cancel, gh=gh)] = (source, path)
             # Observe all completed tasks before writing the members in pin order.
             for task in as_completed(batch):
                 task.result()
@@ -222,11 +240,11 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
     gh = config.get("host", {}).get("gh", "gh")
     with ExitStack() as resources:
         snapshot = None
-        with tempfile.TemporaryDirectory(prefix="bundles-", dir=directory) as temporary:
+        with tempfile.TemporaryDirectory(prefix="source-packs-", dir=directory) as temporary:
             staging = Path(temporary)
             pending = staging / archive.name
-            bundles = _download_bundles(staging, list(sources.values()), github, allowed, gh=gh)
-            manifest = _write_archive(pending, bundles)
+            packs = _download_packs(staging, list(sources.values()), github, allowed, gh=gh)
+            manifest = _write_archive(pending, packs)
             if windows_upload:
                 from .local_windows import _source_snapshot
 
@@ -260,10 +278,11 @@ def _offline_git(*options, path, timeout, error, metadata_only=False):
         *map(str, options),
     ]
 
-    def git(*arguments):
+    def git(*arguments, stdin=None):
         result = subprocess.run(
             [*command, *map(str, arguments)],
             env=env,
+            stdin=stdin,
             capture_output=True,
             check=False,
             timeout=timeout,
@@ -278,7 +297,7 @@ def _offline_git(*options, path, timeout, error, metadata_only=False):
 def validate_archive(
     archive, captured, destination, *, source_manifest, maximum_bytes=MAXIMUM_BYTES
 ):
-    """Freeze offline bundles and verify the captured pins before any VM operation."""
+    """Freeze offline Git sources and verify the captured pins before any VM operation."""
     expected = pinned_sources(read_pins(captured, source_manifest))
     with staged_output(destination, prefix=".source-intake-") as staged:
         descriptor = os.open(archive, os.O_RDONLY | os.O_NONBLOCK)
@@ -294,7 +313,7 @@ def validate_archive(
 
 
 def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
-    """Verify every bundle in a ZIP already held in private staging."""
+    """Verify every Git source in a ZIP already held in private staging."""
     with zipfile.ZipFile(archive) as packed:
         members = source_members(packed, limit=maximum_bytes)
         if (
@@ -306,59 +325,52 @@ def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
         if not isinstance(manifest, list) or not manifest:
             raise ValueError("Source manifest must be a nonempty list")
         seen = set()
+        payloads = []
         for index, item in enumerate(manifest):
-            if (
-                not isinstance(item, dict)
-                or set(item) != {"repository", "revision", "url", "bundle", "sha256"}
-                or not isinstance(item["url"], str)
-                or item["url"] in seen
-                or item["bundle"] != str(index) + ".bundle"
-                or not isinstance(item["sha256"], str)
-                or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"])
-            ):
-                raise ValueError("Invalid source manifest identity")
+            payloads.append(source_artifact(item, index))
             url = item["url"]
             identity = {key: item[key] for key in ("repository", "revision", "url")}
-            if expected.get(url) != identity:
+            if url in seen or expected.get(url) != identity:
                 raise ValueError("Source manifest differs from captured pins")
             seen.add(url)
         if seen != expected.keys():
             raise ValueError("Source archive omits captured pins")
-        if {member.filename for member in members} != {
-            "manifest.json",
-            *(item["bundle"] for item in manifest),
-        }:
+        if {member.filename for member in members} != {"manifest.json", *payloads}:
             raise ValueError("Source archive members differ from its manifest")
-        git = _offline_git(
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.file.allow=always",
-            path=os.environ.get("PATH"),
-            timeout=30,
-            error="Offline source bundle verification failed",
-        )
-        for item in manifest:
-            # Each bundle must import independently. Release its scratch before the next one.
+        for item, name in zip(manifest, payloads):
+            kind = Path(name).suffix[1:]
+            git = _offline_git(
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+                path=os.environ.get("PATH"),
+                timeout=30,
+                error=f"Offline source {kind} verification failed",
+            )
+            # Release each source's scratch before importing the next one.
             with tempfile.TemporaryDirectory(
                 prefix="source-check-", dir=archive.parent
             ) as temporary:
                 staging = Path(temporary)
-                bundle = staging / item["bundle"]
-                member = packed.getinfo(item["bundle"])
-                with packed.open(member) as stream, bundle.open("xb") as output:
+                payload = staging / name
+                member = packed.getinfo(name)
+                with packed.open(member) as stream, payload.open("xb") as output:
                     size, digest = copy_with_digest(
                         stream,
                         output,
                         maximum_bytes=member.file_size,
-                        overflow_message="Source bundle exceeds its declared size",
+                        overflow_message=f"Source {kind} exceeds its declared size",
                     )
                 if size != member.file_size or digest != item["sha256"]:
-                    raise ValueError("Source bundle checksum changed")
+                    raise ValueError(f"Source {kind} checksum changed")
                 bare = staging / "verify.git"
-                # Git checks bundle prerequisites against the empty repository before importing.
-                git("init", "--bare", "--template=", bare)
-                git("-C", bare, "fetch", "--no-tags", "--", bundle, "HEAD")
-                if git("-C", bare, "rev-parse", "FETCH_HEAD^{commit}") != item["revision"]:
-                    raise ValueError("Source bundle revision differs from captured pin")
+                if kind == "pack":
+                    restore_git_pack(git, payload, bare, item["revision"])
+                else:
+                    # Git checks legacy bundle prerequisites against the empty repository.
+                    git("init", "--bare", "--template=", "--object-format=sha1", bare)
+                    git("-C", bare, "fetch", "--no-tags", "--", payload, "HEAD")
+                    if git("-C", bare, "rev-parse", "FETCH_HEAD^{commit}") != item["revision"]:
+                        raise ValueError("Source bundle revision differs from captured pin")
     return manifest

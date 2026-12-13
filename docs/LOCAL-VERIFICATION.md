@@ -122,7 +122,7 @@ Windows lists only files actually transferred, excluding omitted
 framework links. Reserved root file or directory collisions, including case variants,
 are rejected before boot. The selection file is limited to 16 MiB.
 When `--sources` supplies an offline dependency archive, `VM_RUNNER_SOURCE_MANIFEST` points
-to its separate [Git bundle manifest](#prepare-private-source-inputs).
+to its separate [Git source manifest](#prepare-private-source-inputs).
 
 Source selection, bounded sizes, secret filenames, links and result collisions
 are checked before boot. A source change during capture requires a fresh attempt.
@@ -132,9 +132,11 @@ framework receipt. Other Windows source links, submodules and unresolved Git ind
 entries are rejected. Direct execution does not fetch private Git dependencies or
 inject credentials. For offline Git dependencies, pass `--sources` and
 `--source-manifest` together before `--`. The archive uses the same `manifest.json`
-and numbered Git bundles as controller source preparation. Before any VM operation,
-the host freezes the ZIP, checks its bounded contents and bundle hashes, and imports
-each bundle into temporary bare Git metadata to verify its actual pinned commit.
+and numbered Git packs as controller source preparation. Before any VM operation,
+the host freezes the ZIP, checks its bounded contents and source hashes, and imports
+each source into a temporary bare Git repository to verify its pinned commit.
+Packs contain the pinned commit and its tree. Archives made with Git bundles
+remain readable.
 Pins come from the declared JSON file in the captured workspace, including dirty
 edits. The archive must contain exactly the declared repositories at their pinned
 commits. Both the workspace payload and dependency ZIP must fit
@@ -168,7 +170,7 @@ Replace the sample URLs and SHAs with the addresses and commits you use.
 
 Supply an existing local checkout or bare mirror for each URL. Each checkout
 must contain its pinned commit, which can be unpublished. VM Runner exports
-the selected Git objects offline, including when the working tree has edits.
+the pinned commit and its tree offline, including when the working tree has edits.
 
 ```sh
 python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
@@ -205,7 +207,7 @@ network access. Tart must support `tart run --net-fd`; the command checks before
 cloning and fails if the option is unavailable. The guest's Ethernet has one
 private local endpoint that discards frames. The Tart guest agent still carries
 commands, source archives and artifacts. Supply tools and dependencies ahead
-of time using a prepared base and, when needed, a [Git bundle archive](#prepare-private-source-inputs).
+of time using a prepared base and, when needed, a [Git source archive](#prepare-private-source-inputs).
 
 This option affects the guest Ethernet only; host image retrieval is unchanged.
 The lease receipt records `guestNetwork` after the guest agent is ready, including

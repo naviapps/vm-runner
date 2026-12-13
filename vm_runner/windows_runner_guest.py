@@ -44,6 +44,57 @@ def valid_source_url(value):
     )
 
 
+def source_artifact(item, index):
+    """Return the canonical archive member for a pack or legacy bundle."""
+    if not isinstance(item, dict):
+        raise ValueError("Source manifest identity changed")
+    kind = "pack" if "pack" in item else "bundle"
+    filename = f"{index}.{kind}"
+    if (
+        set(item) != {"repository", "revision", "url", "sha256", kind}
+        or item[kind] != filename
+        or not isinstance(item["repository"], str)
+        or not item["repository"]
+        or not isinstance(item["revision"], str)
+        or not re.fullmatch(r"[a-f0-9]{40}", item["revision"])
+        or not isinstance(item["sha256"], str)
+        or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"])
+        or not valid_source_url(item["url"])
+    ):
+        raise ValueError("Source manifest identity changed")
+    return filename
+
+
+def restore_git_pack(git, payload, mirror, revision):
+    """Restore the pinned checkout and its tree in a new shallow repository."""
+    mirror.mkdir(mode=0o700)
+    git(
+        "-C",
+        mirror,
+        "init",
+        "--bare",
+        "--template=",
+        "--object-format=sha1",
+        "--initial-branch=ci-source",
+    )
+    with (mirror / "shallow").open("xb") as stream:
+        stream.write((revision + "\n").encode("ascii"))
+    with payload.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        result = git("-C", mirror, "index-pack", "--stdin", "--strict", stdin=stream)
+    installed = re.fullmatch(r"pack\t([a-f0-9]{40})", result.partition("\n")[0])
+    if installed is None:
+        raise ValueError("Source pack was not installed")
+    stored = mirror / "objects" / "pack" / f"pack-{installed[1]}.pack"
+    if stored.stat().st_size != size:
+        raise ValueError("Source pack contains trailing data")
+    if git("-C", mirror, "cat-file", "-t", revision) != "commit":
+        raise ValueError("Source pack revision is not a commit")
+    git("-C", mirror, "update-ref", "refs/heads/ci-source", revision)
+    if git("-C", mirror, "fsck", "--full", "--strict", "--unreachable", "--no-reflogs"):
+        raise ValueError("Source pack contains objects outside its pinned revision")
+
+
 def plain(path, directory=False):
     for parent in reversed(path.parents):
         metadata = parent.lstat()
@@ -352,7 +403,7 @@ def prepare_sources(spec):
     if not isinstance(manifest, list):
         raise ValueError("Source manifest must be a list")
     configuration = _GIT_CONFIGURATION
-    # Source setup accepts only this lease's local bundles and mirrors.
+    # Source setup accepts only this lease's local archives and mirrors.
     environment = {
         key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")
     }
@@ -367,7 +418,7 @@ def prepare_sources(spec):
     )
     deadline = time.monotonic() + 90
 
-    def git(*arguments):
+    def git(*arguments, stdin=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Source mirror setup exceeded its deadline")
@@ -381,6 +432,7 @@ def prepare_sources(spec):
                 *map(str, arguments),
             ],
             env=environment,
+            stdin=stdin,
             capture_output=True,
             timeout=remaining,
             check=False,
@@ -390,22 +442,23 @@ def prepare_sources(spec):
         return result.stdout.decode("utf-8").strip()
 
     for index, item in enumerate(manifest):
-        if (
-            item.get("bundle") != str(index) + ".bundle"
-            or not re.fullmatch(r"[a-f0-9]{40}", item.get("revision", ""))
-            or not re.fullmatch(r"[a-f0-9]{64}", item.get("sha256", ""))
-            or not valid_source_url(item.get("url"))
-        ):
-            raise ValueError("Source manifest identity changed")
-        bundle = plain(source / item["bundle"])
-        with bundle.open("rb") as stream:
+        payload = plain(source / source_artifact(item, index))
+        with payload.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
-                raise ValueError("Source bundle checksum changed")
-        mirror = bundle.with_suffix(".git")
+                raise ValueError("Source archive checksum changed")
+        mirror = payload.with_suffix(".git")
+        revision = item["revision"]
         if complete is None:
-            git("clone", "--bare", "--", bundle, mirror)
+            if payload.suffix == ".pack":
+                restore_git_pack(git, payload, mirror, revision)
+            else:
+                git("clone", "--bare", "--", payload, mirror)
         plain(mirror, True)
-        if git("-C", mirror, "rev-parse", "--verify", "HEAD^{commit}") != item["revision"]:
+        if payload.suffix == ".pack" and plain(mirror / "shallow").read_bytes() != (
+            revision + "\n"
+        ).encode("ascii"):
+            raise ValueError("Source mirror shallow boundary differs")
+        if git("-C", mirror, "rev-parse", "--verify", "HEAD^{commit}") != revision:
             raise ValueError("Source mirror revision differs")
         configuration += '[url "' + mirror.as_uri() + '"]\n insteadOf = ' + item["url"] + "\n"
     content = configuration.encode("utf-8")

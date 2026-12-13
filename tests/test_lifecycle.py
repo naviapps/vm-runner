@@ -1681,8 +1681,8 @@ macAddress = "00:00:00:00:00:01"
         with (
             patch("vm_runner.controller.prepare_sources", wraps=prepared),
             patch(
-                "vm_runner.sources.bundle",
-                side_effect=lambda source, path, **_: path.write_bytes(b"bundle"),
+                "vm_runner.sources.pack_source",
+                side_effect=lambda source, path, **_: path.write_bytes(b"pack"),
             ),
         ):
             directory = run_job(*args)
@@ -1691,6 +1691,7 @@ macAddress = "00:00:00:00:00:01"
         receipt = json.loads((directory / "receipt.json").read_text())
         self.assertEqual(receipt["sourceArchiveSHA256"], hashlib.sha256(original).hexdigest())
         self.assertEqual(receipt["gitSources"][0]["repository"], "example/source")
+        self.assertEqual(receipt["gitSources"][0]["pack"], "0.pack")
         github.jit.assert_not_called()
 
 

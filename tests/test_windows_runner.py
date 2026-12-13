@@ -492,6 +492,7 @@ class SourceSetupTests(unittest.TestCase):
         self.bundle = self.root / "workspace/0.bundle"
         self.bundle.write_bytes(b"immutable bundle fixture")
         self.item = {
+            "repository": "example/private",
             "bundle": "0.bundle",
             "revision": "c" * 40,
             "sha256": hashlib.sha256(self.bundle.read_bytes()).hexdigest(),
@@ -597,6 +598,103 @@ class SourceSetupTests(unittest.TestCase):
             )
             self.assertEqual({path: path.read_bytes() for path in recorded}, recorded)
 
+    def write_pack_fixture(self, *, contents="checkout", suffix=b""):
+        executable = shutil.which("git")
+        if executable is None:
+            self.skipTest("The source mirror fixture requires Git")
+        self.spec["git"] = executable
+        origin = self.root / "origin"
+        origin.mkdir()
+        git_line(origin, "init", "--initial-branch=main", executable=executable)
+        for content in ("first", "pinned"):
+            (origin / "fixture").write_text(content, encoding="utf-8")
+            git_line(origin, "add", "fixture", executable=executable)
+            git_line(origin, "commit", "--no-gpg-sign", "-m", content, executable=executable)
+        revision = git_line(origin, "rev-parse", "HEAD", executable=executable)
+        objects = [revision]
+        if contents != "commit":
+            root = revision
+            if contents == "checkout":
+                root += "^{tree}"
+            objects.extend(
+                git_line(
+                    origin,
+                    "rev-list",
+                    "--objects",
+                    "--no-object-names",
+                    root,
+                    executable=executable,
+                ).splitlines()
+            )
+        data = subprocess.check_output(
+            [executable, "-C", origin, "pack-objects", "--stdout"],
+            input=("\n".join(objects) + "\n").encode("ascii"),
+            env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+            timeout=30,
+        )
+        data += suffix
+        pack = self.bundle.with_suffix(".pack")
+        self.bundle.unlink()
+        pack.write_bytes(data)
+        self.item.pop("bundle")
+        self.item.update(pack=pack.name, revision=revision, sha256=hashlib.sha256(data).hexdigest())
+        (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
+        return executable
+
+    def test_git_rewrites_to_pack_with_only_the_pinned_commit(self):
+        with patch.object(guest.subprocess, "run", self.real_run):
+            executable = self.write_pack_fixture()
+            revision = self.item["revision"]
+            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+            mirror = self.root / "runner/sources/0.git"
+            self.assertEqual(git_line(mirror, "rev-list", "HEAD", executable=executable), revision)
+            self.assertEqual(
+                git_line(mirror, "show", "HEAD:fixture", executable=executable), "pinned"
+            )
+            head = git_line(
+                self.root,
+                "-c",
+                f"include.path={self.root / 'runner/gitconfig'}",
+                "ls-remote",
+                self.item["url"],
+                "HEAD",
+                executable=executable,
+            )
+            self.assertEqual(head, revision + "\tHEAD")
+            (mirror / "shallow").unlink()
+            with self.assertRaises(FileNotFoundError):
+                guest.prepare_sources(self.spec)
+
+    def test_pack_with_parent_history_is_rejected_before_publication(self):
+        with patch.object(guest.subprocess, "run", self.real_run):
+            self.write_pack_fixture(contents="history")
+            with self.assertRaisesRegex(ValueError, "objects outside its pinned revision"):
+                guest.prepare_sources(self.spec)
+            self.assertFalse((self.root / "runner/gitconfig").exists())
+            self.assertEqual(guest.prepare_sources(self.spec), {"pending": True})
+
+    def test_pack_with_trailing_data_is_rejected_before_publication(self):
+        with patch.object(guest.subprocess, "run", self.real_run):
+            self.write_pack_fixture(suffix=b"extra data")
+            with self.assertRaises((ValueError, RuntimeError)):
+                guest.prepare_sources(self.spec)
+            self.assertFalse((self.root / "runner/gitconfig").exists())
+
+    def test_pack_missing_the_pinned_commit_tree_is_rejected_before_publication(self):
+        with patch.object(guest.subprocess, "run", self.real_run):
+            self.write_pack_fixture(contents="commit")
+            with self.assertRaises(RuntimeError):
+                guest.prepare_sources(self.spec)
+            self.assertFalse((self.root / "runner/gitconfig").exists())
+
+    def test_manifest_rejects_items_with_both_archive_formats(self):
+        self.item["pack"] = "0.pack"
+        (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
+        with self.assertRaisesRegex(ValueError, "Source manifest identity changed"):
+            guest.prepare_sources(self.spec)
+        self.native.assert_not_called()
+
     def test_git_rewrites_same_path_on_two_hosts_to_their_own_pinned_bundles(self):
         git = shutil.which("git")
         if git is None:
@@ -616,6 +714,7 @@ class SourceSetupTests(unittest.TestCase):
                 git_line(origin, "bundle", "create", str(bundle), "HEAD", executable=git)
                 entries.append(
                     {
+                        "repository": url,
                         "url": url,
                         "bundle": bundle.name,
                         "revision": git_line(origin, "rev-parse", "HEAD", executable=git),

@@ -364,20 +364,20 @@ ownership, loss recovery, and the opt-in lifecycle fixture.
 ## GitHub access
 
 Authenticate `gh` on the host only. Set `host.gh` to an absolute executable path
-to use the same CLI for controller API requests, private dependency bundles and
+to use the same CLI for controller API requests, private dependency sources and
 the controller's maintenance commands. The default resolves `gh` on `PATH`.
 A dedicated GitHub App installation token
 or fine-grained token can be supplied to `gh` through `GH_TOKEN`, restricted to the
 selected repositories: repository Administration write for JIT runner
 registration/removal, Actions write for cancellation/readback, and Metadata read.
-For private dependency bundles, grant the host credential Contents read on each
+For private dependency sources, grant the host credential Contents read on each
 private repository whose pin files or source the controller reads.
 Existing host CLI authentication also works for supervised setup. Do not give the
 management credential to a guest, a workflow secret, a command-line argument or a
 base image. The controller transmits a one-job JIT configuration through stdin;
 the official runner consumes and clears its environment input before running a job.
 Workflow checkout uses its own `GITHUB_TOKEN`; cross-repository checkout needs a
-separate read-only credential unless using the source-bundle path below. Update a
+separate read-only credential unless using the source archive below. Update a
 runner archive's official URL and SHA-256 together. VM Runner verifies host-cached
 archives against the configured digest and repairs a mismatched cache with a
 verified download. An interrupted download or a mismatched replacement leaves the
@@ -418,17 +418,18 @@ host-authenticated fetches to the URLs approved by the enrollment.
 ```
 
 The host reads this file at the job's exact commit, verifies the enrolled
-repository identities and exports up to four complete Git bundles concurrently
-using host `gh` authentication. It records the bundles in manifest order and
-publishes the archive after every export succeeds. A failed export stops the
-pending Git processes and removes their staging directory.
+repository identities and exports up to four Git packs concurrently using host
+`gh` authentication. Each pack contains the pinned commit and its tree. The host
+records the packs in manifest order and publishes the archive after every export
+succeeds. A failed export stops the pending Git processes and removes their
+staging directory.
 
-The guest checks archive and bundle hashes and the advertised revisions, then
-maps each enrolled GitHub URL to a job-private bare mirror. The workflow can
-check out its pinned source there using ordinary Git commands. Credentials and
-controller configuration stay on the host. For bundled jobs,
-`VM_RUNNER_SOURCE_MANIFEST` points to `sources/manifest.json` with the captured
-revision, bundle file and SHA-256 for each entry.
+The guest checks archive and source hashes and restores each pinned commit to a
+job-private bare repository. It rewrites each enrolled GitHub URL to that
+repository for Git checkout. Credentials and
+controller configuration stay on the host. `VM_RUNNER_SOURCE_MANIFEST` points to
+`sources/manifest.json` with the captured `revision`, `pack` filename and `sha256`
+for each entry. Earlier archives use `bundle` in place of `pack`.
 
 When migrating an enrollment, consolidate its build and runtime pins into the
 project manifest and replace the host's previous dependency tables with

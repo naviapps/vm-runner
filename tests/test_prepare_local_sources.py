@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
 from vm_runner.prepare_local_sources import _pack, main
-from vm_runner.sources import _offline_git, validate_archive
+from vm_runner.sources import _offline_git, restore_git_pack, validate_archive
 
 
 class PrepareLocalSourcesTests(unittest.TestCase):
@@ -26,6 +26,10 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         cls.source_fixture = source
         cls.git(source, "init", "--template=")
         payload = source / "payload.txt"
+        payload.write_text("ancestor bytes", encoding="utf-8")
+        cls.git(source, "add", "payload.txt")
+        cls.git(source, "commit", "-m", "Ancestor fixture")
+        cls.ancestor = cls.git(source, "rev-parse", "HEAD").strip()
         payload.write_text("pinned bytes", encoding="utf-8")
         cls.git(source, "add", "payload.txt")
         cls.git(source, "commit", "-m", "Pinned fixture")
@@ -66,7 +70,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             path.relative_to(git): path.read_bytes() for path in git.rglob("*") if path.is_file()
         }
 
-    def test_only_bundle_git_admits_local_file_transport(self):
+    def test_only_source_git_admits_local_file_transport(self):
         options = ("-c", "protocol.file.allow=always", "-C", self.source)
         command = dict(path="/usr/bin:/bin", timeout=30, error="Git operation refused")
         with patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
@@ -74,8 +78,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             self.assertTrue(metadata("ls-files", "-z").endswith(b"\0"))
             with self.assertRaisesRegex(ValueError, "Git operation refused"):
                 metadata("ls-remote", self.source.as_uri(), "HEAD")
-        bundle = _offline_git(*options, **command)
-        self.assertTrue(bundle("ls-remote", self.source.as_uri(), "HEAD").endswith("\tHEAD"))
+        source_git = _offline_git(*options, **command)
+        self.assertTrue(source_git("ls-remote", self.source.as_uri(), "HEAD").endswith("\tHEAD"))
 
     def test_exports_the_pinned_commit_without_reading_dirty_or_replaced_content(self):
         metadata = self.git_metadata()
@@ -105,13 +109,23 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         (source,) = verified["manifest"]
         self.assertEqual(source["url"], self.tooling_url)
         self.assertEqual(source["revision"], self.revision)
-        bundle = self.root / "tooling.bundle"
         with zipfile.ZipFile(self.output) as packed:
-            bundle.write_bytes(packed.read(source["bundle"]))
-        self.assertEqual(source["sha256"], hashlib.sha256(bundle.read_bytes()).hexdigest())
-        imported = self.root / "imported"
-        self.git(self.root, "clone", "--no-checkout", bundle, imported)
-        self.assertEqual(self.git(imported, "show", "HEAD:payload.txt"), "pinned bytes")
+            self.assertEqual(packed.namelist(), ["0.pack", "manifest.json"])
+            mirror = self.restore_mirror(packed, source)
+        self.assertEqual(self.git(mirror, "show", "HEAD:payload.txt"), "pinned bytes")
+        self.assertEqual(self.git(mirror, "rev-list", "--all"), self.revision + "\n")
+        self.assertEqual(self.git(mirror, "rev-parse", "--is-shallow-repository").strip(), "true")
+
+    def restore_mirror(self, archive, source):
+        name = source["pack"]
+        payload = archive.read(name)
+        self.assertEqual(source["sha256"], hashlib.sha256(payload).hexdigest())
+        pack = self.root / name
+        pack.write_bytes(payload)
+        mirror = pack.with_suffix(".git")
+        git = _offline_git(path="/usr/bin:/bin", timeout=30, error="Source fixture restore failed")
+        restore_git_pack(git, pack, mirror, source["revision"])
+        return mirror
 
     def test_missing_pinned_commit_leaves_the_checkout_and_output_unchanged(self):
         self.pin.write_text(json.dumps({self.tooling_url: "a" * 40}), encoding="utf-8")
@@ -125,29 +139,75 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
-    def test_offline_source_fetch_rejects_a_bundle_with_missing_prerequisites(self):
+    def test_offline_source_fetch_checks_legacy_bundle_prerequisites(self):
         revision = self.git(self.source, "rev-parse", "HEAD").strip()
         self.pin.write_text(json.dumps({self.tooling_url: revision}), encoding="utf-8")
-        bundle = self.root / "partial.bundle"
-        self.git(self.source, "bundle", "create", bundle, self.revision + "..HEAD")
-        data = bundle.read_bytes()
-        record = {
-            "repository": self.tooling_url,
-            "revision": revision,
-            "url": self.tooling_url,
-            "bundle": "0.bundle",
-            "sha256": hashlib.sha256(data).hexdigest(),
-        }
-        with zipfile.ZipFile(self.output, "w") as archive:
-            archive.writestr("manifest.json", json.dumps([record]))
-            archive.writestr(record["bundle"], data)
         verified = self.root / "verified.zip"
+        partial = self.root / "partial.bundle"
+        self.git(self.source, "bundle", "create", partial, self.revision + "..HEAD")
+        self.write_source_archive(partial.read_bytes(), revision=revision, kind="bundle")
         with self.assertRaisesRegex(ValueError, "Offline source bundle verification failed"):
             validate_archive(
                 self.output, self.workspace, verified, source_manifest=self.source_manifest
             )
         self.assertFalse(verified.exists())
         self.assertFalse(list(self.root.glob(".source-intake-*")))
+        complete = self.root / "complete.bundle"
+        self.git(self.source, "bundle", "create", complete, "HEAD")
+        record = self.write_source_archive(complete.read_bytes(), revision=revision, kind="bundle")
+        result = validate_archive(
+            self.output, self.workspace, verified, source_manifest=self.source_manifest
+        )
+        self.assertEqual(result["manifest"], [record])
+
+    def write_source_archive(self, payload, *, revision, kind):
+        record = {
+            "repository": self.tooling_url,
+            "revision": revision,
+            "url": self.tooling_url,
+            kind: f"0.{kind}",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        with zipfile.ZipFile(self.output, "w") as archive:
+            archive.writestr("manifest.json", json.dumps([record]))
+            archive.writestr(record[kind], payload)
+        return record
+
+    def test_pack_refuses_missing_and_unrelated_objects_and_trailing_bytes(self):
+        tree = self.git(self.source, "rev-parse", self.revision + "^{tree}").strip()
+        blob = self.git(self.source, "rev-parse", self.revision + ":payload.txt").strip()
+        ancestor_tree = self.git(self.source, "rev-parse", self.ancestor + "^{tree}").strip()
+        ancestor_blob = self.git(self.source, "rev-parse", self.ancestor + ":payload.txt").strip()
+
+        def pack_objects(*objects):
+            return subprocess.check_output(
+                ["/usr/bin/git", "-C", self.source, "pack-objects", "--stdout"],
+                input=("\n".join(objects) + "\n").encode("ascii"),
+                env={
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_NO_REPLACE_OBJECTS": "1",
+                },
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+
+        verified = self.root / "verified.zip"
+        snapshot = (self.revision, tree, blob)
+        for payload in (
+            pack_objects(self.revision, tree),
+            pack_objects(*snapshot, self.ancestor, ancestor_tree, ancestor_blob),
+            pack_objects(*snapshot, ancestor_tree, ancestor_blob),
+            pack_objects(*snapshot) + b"trailing bytes",
+        ):
+            with self.subTest(payload_size=len(payload)):
+                self.write_source_archive(payload, revision=self.revision, kind="pack")
+                with self.assertRaises(ValueError):
+                    validate_archive(
+                        self.output, self.workspace, verified, source_manifest=self.source_manifest
+                    )
+                self.assertFalse(verified.exists())
+                self.assertFalse(list(self.root.glob(".source-intake-*")))
 
     def test_rejects_a_pending_archive_whose_members_differ_from_its_manifest(self):
         def add_member(expected, repositories, pending):
@@ -196,13 +256,12 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         run = subprocess.run
 
         def observe_import(command, **kwargs):
-            result = run(command, **kwargs)
-            if command[-1] == "HEAD" and command[-2].endswith(".bundle"):
-                staging = Path(command[-2]).parent.parent
+            if "index-pack" in command:
+                staging = Path(kwargs["stdin"].name).parent.parent
                 scratch_counts.append(
-                    (len(list(staging.rglob("*.bundle"))), len(list(staging.rglob("*.git"))))
+                    (len(list(staging.rglob("*.pack"))), len(list(staging.rglob("*.git"))))
                 )
-            return result
+            return run(command, **kwargs)
 
         with patch("vm_runner.sources.subprocess.run", side_effect=observe_import):
             verified = validate_archive(
@@ -216,13 +275,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertEqual({source["url"]: source["revision"] for source in manifest}, locked)
         with zipfile.ZipFile(self.output) as archive:
             for source in manifest:
-                name = source["bundle"]
-                payload = archive.read(name)
-                self.assertEqual(source["sha256"], hashlib.sha256(payload).hexdigest())
-                bundle = self.root / name
-                bundle.write_bytes(payload)
-                imported = self.root / Path(name).stem
-                self.git(self.root, "clone", "--no-checkout", bundle, imported)
+                imported = self.restore_mirror(archive, source)
                 self.assertEqual(
                     self.git(imported, "rev-parse", "HEAD").strip(), source["revision"]
                 )

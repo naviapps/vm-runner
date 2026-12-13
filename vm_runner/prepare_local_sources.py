@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .artifacts import MAXIMUM_BYTES, staged_output
 from .sources import (
-    _export_bundle,
+    _export_pack,
     _offline_git,
     _verify_archive,
     _write_archive,
@@ -17,7 +17,7 @@ from .sources import (
 )
 
 
-def _bundle(local, source, destination):
+def _pack_repository(local, source, destination):
     # Fetch the pin from the absolute local path into a private branch.
     with tempfile.TemporaryDirectory(prefix="local-git-", dir=destination.parent) as temporary:
         bare = Path(temporary)
@@ -26,17 +26,17 @@ def _bundle(local, source, destination):
             timeout=300,
             error="Cannot export the pinned local commit for " + source["url"],
         )
-        _export_bundle(git, bare, local, destination, source["revision"])
+        _export_pack(git, bare, local.as_uri(), destination, source["revision"])
 
 
 def _pack(expected, local_repositories, pending):
-    def bundles():
+    def packs():
         for index, (url, source) in enumerate(sorted(expected.items())):
-            path = pending.parent / f"{index}.bundle"
-            _bundle(local_repositories[url], source, path)
+            path = pending.parent / f"{index}.pack"
+            _pack_repository(local_repositories[url], source, path)
             yield source, path, zipfile.ZipInfo(path.name)
 
-    _write_archive(pending, bundles(), remaining=MAXIMUM_BYTES)
+    _write_archive(pending, packs(), remaining=MAXIMUM_BYTES)
 
 
 def _prepare(workspace, repositories, output, *, source_manifest):
