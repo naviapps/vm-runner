@@ -4,13 +4,11 @@ Callers own payload validation, command selection and result acceptance. This mo
 never imports a product or treats a successful guest command as product acceptance.
 """
 
-import argparse
 import json
 import os
 import shutil
 import stat
 import subprocess
-import sys
 import tarfile
 import tempfile
 import time
@@ -41,7 +39,6 @@ from .state import (
 )
 from .vm import (
     DEFAULT_COMMAND_TIMEOUT,
-    DEFAULT_JOB_TIMEOUT,
     TartVM,
     validate_tart_resources,
     validate_tart_source,
@@ -413,69 +410,5 @@ def execute_job(
             return destination, receipt
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--state", required=True, help="The Actions controller's host state directory"
-    )
-    parser.add_argument("--tart-home", required=True)
-    parser.add_argument("--tart", required=True, help="Absolute path to the native Tart executable")
-    parser.add_argument("--image", required=True, help="Immutable vendor image digest")
-    parser.add_argument("--cpu", type=int, default=6)
-    parser.add_argument("--memory", type=int, default=16384)
-    parser.add_argument("--results", required=True)
-    parser.add_argument("--payload", type=Path, help="Caller-validated tar payload")
-    parser.add_argument(
-        "--upload-timeout",
-        type=int,
-        default=DEFAULT_COMMAND_TIMEOUT,
-        help=f"Tart workspace upload timeout in seconds (default {DEFAULT_COMMAND_TIMEOUT}, "
-        f"maximum {MAXIMUM_UPLOAD_TIMEOUT})",
-    )
-    parser.add_argument("--timeout", type=int, default=DEFAULT_JOB_TIMEOUT)
-    parser.add_argument("--collect", help="Top-level guest directory to collect as regular files")
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument(
-        "command",
-        nargs=argparse.REMAINDER,
-        help="Guest argv; {workspace} and {lease} are substituted",
-    )
-    args = parser.parse_args(argv)
-    command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if not command or args.timeout <= 0:
-        parser.error("A guest command and positive timeout are required")
-    profile = {"image": args.image, "cpu": args.cpu, "memory": args.memory}
-    try:
-        validate_tart_resources(profile)
-        if args.collect is not None:
-            _check_artifact_root(args.collect)
-        _check_upload_timeout(args.upload_timeout)
-    except ValueError as error:
-        parser.error(str(error))
-    host = {"state": args.state, "tart_home": args.tart_home, "tart": args.tart}
-
-    def operation(session):
-        if args.payload:
-            session.upload_archive(args.payload, timeout=args.upload_timeout)
-        else:
-            session._prepare_workspace()
-        session.execute(
-            [
-                part.replace("{workspace}", session.guest).replace("{lease}", session.lease)
-                for part in command
-            ],
-            timeout=args.timeout,
-        )
-
-    def collect(session):
-        collect_tart_directory(session, args.collect, exclude=args.exclude)
-
-    directory, receipt = execute_job(
-        host, profile, args.results, operation, collect=collect if args.collect else None
-    )
-    print(directory)
-    return receipt["exitCode"]
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit("Use vm-runner verify-workspace for local verification.")

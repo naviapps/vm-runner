@@ -824,76 +824,8 @@ class LocalTests(unittest.TestCase):
         self.assertFalse(list(directory.glob(".guest-*")))
         self.assertEqual(self.events[-1], "cleanup")
 
-    def test_cli_substitutes_workspace_and_lease_and_forwards_explicit_collection(self):
-        payload = self.root / "payload.tar"
-        payload.write_bytes(b"fixture")
-        session = Mock(guest="/tmp/owned", lease="fixture")
-
-        def execute(host, profile, results, operation, **options):
-            self.assertEqual(host, self.host)
-            self.assertEqual(profile, self.profile)
-            operation(session)
-            options["collect"](session)
-            return self.root, {"exitCode": 7}
-
-        with (
-            patch.object(local, "execute_job", side_effect=execute),
-            patch("sys.stdout", io.StringIO()),
-        ):
-            status = local.main(
-                [
-                    "--state",
-                    self.host["state"],
-                    "--tart-home",
-                    self.host["tart_home"],
-                    "--tart",
-                    self.host["tart"],
-                    "--image",
-                    IMAGE,
-                    "--cpu",
-                    "2",
-                    "--memory",
-                    "2048",
-                    "--results",
-                    str(self.root),
-                    "--payload",
-                    str(payload),
-                    "--upload-timeout",
-                    "420",
-                    "--timeout",
-                    "19",
-                    "--collect",
-                    "Diagnostics",
-                    "--exclude",
-                    "Diagnostics/cache",
-                    "--",
-                    "/usr/bin/python3",
-                    "{workspace}/test.py",
-                    "--lease",
-                    "{lease}",
-                ]
-            )
-        self.assertEqual(status, 7)
-        session.upload_archive.assert_called_once_with(payload, timeout=420)
-        session.execute.assert_called_once_with(
-            ["/usr/bin/python3", "/tmp/owned/test.py", "--lease", "fixture"], timeout=19
-        )
-        self.assertEqual(session.collect_tar.call_args.kwargs, {"root": "Diagnostics"})
-        self.assertIn("--exclude=Diagnostics/cache", session.collect_tar.call_args.args[0])
-
-    def test_cli_rejects_unusable_collection_roots_before_starting_a_job(self):
-        arguments = [
-            "--state",
-            self.host["state"],
-            "--tart-home",
-            self.host["tart_home"],
-            "--tart",
-            self.host["tart"],
-            "--image",
-            IMAGE,
-            "--results",
-            str(self.root / "results"),
-        ]
+    def test_collection_rejects_invalid_roots_before_guest_commands(self):
+        session = local.Session(directory=self.root, receipt={}, save=Mock(), vm=Mock(), log=None)
         cases = (
             ("", "single path components"),
             ("results/reports", "single path components"),
@@ -905,19 +837,9 @@ class LocalTests(unittest.TestCase):
             ("Guest-Results.TAR", "collides with an execution record"),
         )
         for root, diagnostic in cases:
-            with self.subTest(root=root):
-                with (
-                    patch.object(
-                        local, "execute_job", return_value=(self.root, {"exitCode": 0})
-                    ) as job,
-                    patch("sys.stdout", io.StringIO()),
-                    patch("sys.stderr", io.StringIO()) as error,
-                    self.assertRaises(SystemExit) as exit_status,
-                ):
-                    local.main([*arguments, "--collect", root, "--", "/usr/bin/true"])
-                self.assertEqual(exit_status.exception.code, 2)
-                self.assertIn(diagnostic, error.getvalue())
-                job.assert_not_called()
+            with self.subTest(root=root), self.assertRaisesRegex(ValueError, diagnostic):
+                session.collect_tar(["/usr/bin/tar", "-cf", "-"], root=root)
+        session.vm.execute_chunks.assert_not_called()
 
     def test_invalid_profile_or_host_is_rejected_before_provider_construction(self):
         for key, value in (("image", "mutable:latest"), ("cpu", 0), ("memory", 1)):

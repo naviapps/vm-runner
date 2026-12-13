@@ -260,9 +260,11 @@ tools and any caches prepared by the operator. Cleanup discards job changes.
 
 ## Local execution API and CLI
 
-Select the host settings for `vm-runner` with `--config PATH`. A downstream
-wrapper may use `VM_RUNNER_PATH` to select a source checkout to import and
-`VM_RUNNER_CONFIG` to select a settings file. Both variables belong to the wrapper.
+Use [`vm-runner verify-workspace`](../README.md#run-an-independent-project) to
+run a command from a Git workspace. Select the host settings with `--config PATH`.
+A downstream wrapper may use `VM_RUNNER_PATH` to select a source checkout to
+import and `VM_RUNNER_CONFIG` to select a settings file. Both variables belong to
+the wrapper.
 
 `vm_runner.local.execute_job` runs caller-defined local work with the same
 `state.Lease` and existing Tart or designated Parallels lifecycle used by Actions.
@@ -278,36 +280,21 @@ files privately beside the requested export and publishes them after cleanup.
 Recovery reads the canonical journal and log under controller state, including
 when the requested results directory is unavailable.
 
-The command-line entry point below selects Tart. The Python API also selects the
-existing Windows backend with `profile["provider"] = "parallels"`.
+For a caller-validated archive, pass an `operation(session)` and optional
+`collect(session)` to `execute_job`. Pass literal guest argv to `session.execute`,
+using `session.guest` for the workspace and `session.lease` for the lease. The
+transport starts no login shell, forwards no host management or release
+credentials, and enables no host folder, clipboard, audio or USB sharing.
 
-```sh
-python3 -m vm_runner.local \
-  --state /absolute/path/to/controller-state \
-  --tart-home /absolute/path/to/tart-storage \
-  --tart /absolute/path/to/tart \
-  --image ghcr.io/vendor/image@sha256:REPLACE_WITH_IMMUTABLE_DIGEST \
-  --results /absolute/path/to/results \
-  --payload /absolute/path/to/validated-payload.tar \
-  --collect results --exclude results/build \
-  -- /usr/bin/python3 '{workspace}/checks.py' --lease '{lease}'
-```
-
-Guest arguments are literal argv, with `{workspace}` and `{lease}` substitutions.
-No login shell or inherited host management/release credentials are used. The
-caller validates its source payload before invoking this transport. No host folder,
-clipboard, audio or USB sharing is enabled.
-
-API callers provide an `operation(session)` and optional `collect(session)`.
-For Tart, `session.upload_archive`, `session.execute` and `session.collect_tar` own
-transport; `session.vm.publish_clone` can retain a stopped, identified source-only
-cache. Windows uses the session methods described below.
+For Tart, `collect_tart_directory(session, root, exclude=())` collects one
+top-level guest directory. Use `session.collect_tar` when the caller supplies
+the archive command. `session.vm.publish_clone` can retain a stopped, identified
+source-only cache. Set `profile["provider"] = "parallels"` for the Windows session
+methods described below.
 Tart's `session.upload_archive(path, timeout=120)` creates the private guest
 directory, streams the tar to the guest extractor, and writes the lease marker in
 one command. Leave the guest workspace's top-level `lease.json` available for
-VM Runner. For a large archive, pass a timeout of 1 to 86400 seconds for the
-entire command or pass `--upload-timeout SECONDS` with `--payload` to
-`python3 -m vm_runner.local`.
+VM Runner. Pass a `timeout` of 1 to 86400 seconds to bound the entire upload.
 An optional `prepare(session)` executes under the host lease before VM creation;
 returning `False` permits reuse of a caller-validated cache without booting a VM.
 Pass `guest_offline=True` to `execute_job` to apply the same Tart Ethernet isolation
