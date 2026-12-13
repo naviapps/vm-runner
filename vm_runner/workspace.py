@@ -20,6 +20,7 @@ from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import local
+from .archive_paths import TarPathTree
 from .artifacts import MAXIMUM_BYTES, copy_with_digest
 from .guest_environment import (
     guest_environment,
@@ -343,49 +344,35 @@ def _payload(source, archive_file, windows, maximum_bytes, files, selection, omi
         archive_file.seek(0)
         expected_files = files | {SOURCE_FILES_NAME: {}}
         with tarfile.open(fileobj=archive_file, mode="r:") as archive:
-            members, names, entries = archive.getmembers(), set(), {}
-            for member in members:
-                path = PurePosixPath(member.name)
-                if (
-                    path.is_absolute()
-                    or ".." in path.parts
-                    or not path.parts
-                    or path.parts[0] != "source"
-                    or member.name in names
-                    or not (member.isfile() or member.isdir() or member.issym())
-                ):
+            paths = TarPathTree(label="Source archive")
+            entries, expanded_size = {}, 0
+            for member in archive:
+                directory = member.isdir()
+                if not (member.isfile() or directory or member.issym()):
                     raise ValueError("Unsafe source archive member")
-                names.add(member.name)
-                if not member.isdir():
-                    name = path.relative_to("source").as_posix()
-                    if name == SOURCE_FILES_NAME:
-                        if (
-                            not member.isfile()
-                            or member.size != len(selection)
-                            or archive.extractfile(member).read() != selection
-                        ):
-                            raise ValueError("Source file selection metadata changed")
-                    else:
-                        name = _safe_name(name).as_posix()
-                    entries[name] = {"link": member.linkname} if member.issym() else {}
-                    if name not in expected_files or (
-                        member.issym() != ("link" in expected_files[name])
+                parts = paths.add(member.name, directory=directory)
+                if parts[0] != "source" or (len(parts) == 1 and not directory):
+                    raise ValueError("Unsafe source archive member")
+                expanded_size += member.size
+                if directory:
+                    continue
+                name = "/".join(parts[1:])
+                if name == SOURCE_FILES_NAME:
+                    if (
+                        not member.isfile()
+                        or member.size != len(selection)
+                        or archive.extractfile(member).read() != selection
                     ):
-                        raise ValueError("Source archive differs from snapshot")
-                    if member.issym() and member.linkname != files[name]["link"]:
-                        raise ValueError("Source archive link changed")
+                        raise ValueError("Source file selection metadata changed")
+                else:
+                    _safe_name(name)
+                entries[name] = {"link": member.linkname} if member.issym() else {}
+                if name not in expected_files or member.issym() != ("link" in expected_files[name]):
+                    raise ValueError("Source archive differs from snapshot")
+                if member.issym() and member.linkname != files[name]["link"]:
+                    raise ValueError("Source archive link changed")
             _check_links(entries)
-            for member in members:
-                if any(
-                    parent.as_posix().startswith("source/")
-                    and parent.relative_to("source").as_posix() in entries
-                    for parent in PurePosixPath(member.name).parents
-                ):
-                    raise ValueError("Source archive member has a file or symlink parent")
-            if (
-                entries.keys() != expected_files.keys()
-                or sum(member.size for member in members) > maximum_bytes
-            ):
+            if entries.keys() != expected_files.keys() or expanded_size > maximum_bytes:
                 raise ValueError("Expanded source archive exceeds size limit")
     size = os.fstat(archive_file.fileno()).st_size
     if size > maximum_bytes:

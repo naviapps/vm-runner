@@ -590,6 +590,29 @@ class WorkspaceTests(unittest.TestCase):
         self.execution.assert_not_called()
         self.assertEqual(self.events, [])
 
+    def test_tart_source_archive_rejects_ambiguous_directory_names_before_vm_construction(self):
+        addfile = tarfile.TarFile.addfile
+        for names in (("Report", "report"), ("caf\u00e9", "cafe\u0301")):
+
+            def add_aliased_directories(archive, member, fileobj=None):
+                addfile(archive, member, fileobj)
+                # Construct the names in the TAR so a case-insensitive or
+                # normalization-insensitive host filesystem cannot merge them.
+                if member.name == "source":
+                    for name in names:
+                        alias = tarfile.TarInfo(f"source/{name}")
+                        alias.type = tarfile.DIRTYPE
+                        addfile(archive, alias)
+
+            with (
+                self.subTest(names=names),
+                patch.object(tarfile.TarFile, "addfile", add_aliased_directories),
+                self.assertRaisesRegex(ValueError, "Source archive has ambiguous member names"),
+            ):
+                self.verify()
+        self.execution.assert_not_called()
+        self.assertEqual(self.events, [])
+
     def test_offline_sources_install_before_commands_under_same_lease_on_both_platforms(self):
         archive, item, _ = self.source_archive()
         original = archive.read_bytes()
