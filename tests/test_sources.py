@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from tests._git_fixtures import git_line as fixture_git
 from vm_runner.config import load
-from vm_runner.git_pack import restore_git_pack
+from vm_runner.git_pack import restore_git_pack, valid_source_url
 from vm_runner.sources import (
     _git_output,
     _offline_git,
@@ -227,6 +227,24 @@ class SourcesTests(unittest.TestCase):
                         root / "fixture.pack",
                     )
                 git.assert_not_called()
+
+    def test_source_url_rejects_alias_ports_unsafe_segments_and_git_configuration_syntax(self):
+        for suffix in (
+            ":0/r",
+            ":0443/r",
+            ":443/r",
+            ":65536/r",
+            "/r/",
+            "//r",
+            "/.GiT/r",
+            "/r;comment",
+            "/r%2fs",
+            '/r"x',
+            "/r\\x",
+            "/r\nkey=value",
+        ):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(valid_source_url("https://example.org" + suffix))
 
     def test_source_capture_configuration_requires_safe_path_and_repository_identities(self):
         example = Path(__file__).resolve().parents[1] / "vm_runner/config.example.toml"

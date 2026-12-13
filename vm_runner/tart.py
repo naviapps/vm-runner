@@ -1,6 +1,7 @@
 """GitHub Actions runner installation on the shared owned Tart lifecycle."""
 
 import hashlib
+import json
 import re
 import shlex
 import subprocess
@@ -42,85 +43,6 @@ if [ "${actual%% *}" != "$expected" ]; then
 fi
 /usr/bin/tar -xzf "$archive" -C "$directory" >&2
 printf 'installed\\n'
-"""
-
-INSTALL_SOURCES = """
-set -eu
-umask 077
-directory=$1
-archive=$directory/sources.zip
-expected=$2
-shift 2
-
-/bin/cat > "$archive"
-actual=$(/usr/bin/shasum -a 256 "$archive")
-if [ "${actual%% *}" != "$expected" ]; then
-    echo 'Source archive checksum mismatch' >&2
-    exit 1
-fi
-/usr/bin/ditto -xk "$archive" "$directory/sources"
-
-git_local() {
-    /usr/bin/env -i PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-        GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=file GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 \
-        /usr/bin/git -c core.hooksPath=/dev/null "$@"
-}
-
-matches_pack() {
-    [ "$#" -eq 2 ] && [ -f "$2" ] && /usr/bin/cmp -s "$1" "$2"
-}
-
-while [ "$#" -gt 0 ]; do
-    member=$1
-    case "${member%.*}" in
-        ''|*[!0-9]*) echo 'Invalid source archive member' >&2; exit 1 ;;
-    esac
-    case "$member" in
-        *.pack) type=pack ;;
-        *.bundle) type=bundle ;;
-        *) echo 'Invalid source archive member' >&2; exit 1 ;;
-    esac
-    input=$directory/sources/$member
-    mirror=${input%.*}.git
-    if [ -L "$input" ] || [ ! -f "$input" ] || [ -e "$mirror" ] || [ -L "$mirror" ]; then
-        printf 'Invalid source input or mirror: %s\\n' "$member" >&2
-        exit 1
-    fi
-    actual=$(/usr/bin/shasum -a 256 < "$input")
-    if [ "${actual%% *}" != "$2" ]; then
-        printf 'Source %s checksum mismatch: %s\\n' "$type" "$member" >&2
-        exit 1
-    fi
-    if [ "$type" = pack ]; then
-        branch=ci-source
-        git_local init --quiet --bare --template= --object-format=sha1 --initial-branch="$branch" "$mirror"
-        printf '%s\\n' "$3" > "$mirror/shallow"
-        if ! git_local -C "$mirror" index-pack --stdin --strict < "$input" >/dev/null ||
-            ! matches_pack "$input" "$mirror"/objects/pack/*.pack; then
-            printf 'Source pack could not be imported exactly: %s\\n' "$member" >&2
-            exit 1
-        fi
-        if [ "$(git_local -C "$mirror" cat-file -t "$3")" != commit ]; then
-            printf 'Source pack does not contain the pinned commit: %s\\n' "$member" >&2
-            exit 1
-        fi
-        git_local -C "$mirror" update-ref "refs/heads/$branch" "$3"
-        if ! unreachable=$(git_local -C "$mirror" fsck --full --strict --unreachable --no-reflogs) ||
-            [ -n "$unreachable" ]; then
-            printf 'Source pack contains unexpected objects: %s\\n' "$member" >&2
-            exit 1
-        fi
-    else
-        git_local clone --bare -- "$input" "$mirror"
-    fi
-    if ! actual=$(git_local -C "$mirror" rev-parse 'HEAD^{commit}') ||
-        [ "$actual" != "$3" ]; then
-        printf 'Source mirror revision differs: %s\\n' "$member" >&2
-        exit 1
-    fi
-    git_local config --file "$directory/gitconfig" "url.file://$mirror.insteadOf" "$4"
-    shift 4
-done
 """
 
 SEND_ARTIFACTS = """
@@ -286,27 +208,22 @@ class Tart(TartVM):
         return process
 
     def install_sources(self, directory, archive, digest, log):
-        # Both Actions and workspace installs use the host-validated source list.
         sources = self.receipt["gitSources"]
-        arguments = [
-            value
-            for source in sources
-            for value in (
-                source.get("pack") or source["bundle"],
-                source["sha256"],
-                source["revision"],
-                source["url"],
-            )
-        ]
+        # Embed both modules so the guest can install sources without VM Runner.
+        script = "\n".join(
+            Path(__file__).with_name(name).read_text(encoding="utf-8")
+            for name in ("git_pack.py", "tart_sources_guest.py")
+        )
         with Path(archive).open("rb") as stream:
             self.execute(
-                "/bin/sh",
+                "/usr/bin/python3",
+                "-I",
+                "-B",
                 "-c",
-                INSTALL_SOURCES,
-                "ci",
+                script,
                 directory,
                 digest,
-                *arguments,
+                json.dumps(sources),
                 timeout=DEFAULT_COMMAND_TIMEOUT * (3 + 4 * len(sources)),
                 stdin=stream,
                 stdout=log,

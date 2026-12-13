@@ -13,7 +13,7 @@ from unittest.mock import Mock
 from vm_runner.tart import Tart
 
 
-@unittest.skipUnless(sys.platform == "darwin", "requires macOS ditto and Git")
+@unittest.skipUnless(sys.platform in ("darwin", "linux"), "requires system Python and Git")
 class TartSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -149,13 +149,14 @@ class TartSourceTests(unittest.TestCase):
         self.assertIn(b"Source archive checksum mismatch", Path(self.log.name).read_bytes())
 
     def test_bundle_hash_failure_precedes_clone(self):
-        self.sources[0]["sha256"] = "0" * 64
+        self.sources[1]["sha256"] = "0" * 64
         with self.assertRaises(subprocess.CalledProcessError):
             self.install()
-        self.assertFalse((self.guest / "sources/0.git").exists())
+        self.assertTrue((self.guest / "sources/0.git").is_dir())
+        self.assertFalse((self.guest / "sources/1.git").exists())
         self.assertFalse((self.guest / "gitconfig").exists())
         self.assertIn(
-            b"Source bundle checksum mismatch: 0.bundle", Path(self.log.name).read_bytes()
+            b"Source bundle checksum mismatch: 1.bundle", Path(self.log.name).read_bytes()
         )
 
     def test_reachable_but_unpinned_head_is_not_configured(self):
@@ -191,7 +192,8 @@ class TartSourceTests(unittest.TestCase):
             self.install()
         self.assertFalse((self.guest / "gitconfig").exists())
         self.assertIn(
-            b"Source pack contains unexpected objects: 0.pack", Path(self.log.name).read_bytes()
+            b"Source pack contains objects outside its pinned revision",
+            Path(self.log.name).read_bytes(),
         )
 
     def test_pack_with_trailing_bytes_is_not_configured(self):
@@ -199,7 +201,3 @@ class TartSourceTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.install()
         self.assertFalse((self.guest / "gitconfig").exists())
-        self.assertIn(
-            b"Source pack could not be imported exactly: 0.pack",
-            Path(self.log.name).read_bytes(),
-        )

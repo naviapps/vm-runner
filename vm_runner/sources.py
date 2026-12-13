@@ -16,10 +16,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
-from .git_pack import export_git_pack, restore_git_pack
+from .git_pack import export_git_pack, restore_git_pack, source_artifact, valid_source_url
 from .state import run_cancellable
 from .windows_local_guest import source_members
-from .windows_runner_guest import source_artifact, valid_source_url
 from .workspace_source import _safe_name
 
 SOURCE_PACK_WORKERS = 4

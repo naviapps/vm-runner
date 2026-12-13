@@ -743,24 +743,6 @@ class SourceSetupTests(unittest.TestCase):
                 )
                 self.assertEqual(head, entry["revision"] + "\tHEAD")
 
-    def test_source_url_rejects_alias_ports_unsafe_segments_and_git_configuration_syntax(self):
-        for suffix in (
-            ":0/r",
-            ":0443/r",
-            ":443/r",
-            ":65536/r",
-            "/r/",
-            "//r",
-            "/.GiT/r",
-            "/r;comment",
-            "/r%2fs",
-            '/r"x',
-            "/r\\x",
-            "/r\nkey=value",
-        ):
-            with self.subTest(suffix=suffix):
-                self.assertFalse(guest.valid_source_url("https://example.org" + suffix))
-
     def test_partial_setup_claim_never_executes_git_or_moves_sources(self):
         control = self.root / "runner/.source-setup"
         control.mkdir()
