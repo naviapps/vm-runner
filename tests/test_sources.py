@@ -15,13 +15,13 @@ from unittest.mock import Mock, patch
 
 from tests._git_fixtures import git_line as fixture_git
 from vm_runner.config import load
+from vm_runner.git_pack import restore_git_pack
 from vm_runner.sources import (
     _git_output,
     _offline_git,
     pack_source,
     pinned_sources,
     prepared,
-    restore_git_pack,
     validate_archive,
 )
 
@@ -310,7 +310,8 @@ class SourcesTests(unittest.TestCase):
                 path="/usr/bin:/bin", timeout=30, error="Source fixture restore failed"
             )
             mirror = root / "consumer.git"
-            restore_git_pack(git, pack, mirror, revision)
+            with pack.open("rb") as stream:
+                restore_git_pack(git, stream, mirror, revision)
             self.assertEqual(git("-C", mirror, "show", "HEAD:payload.txt"), "immutable source")
             self.assertEqual(git("-C", mirror, "rev-list", "--all"), revision)
             self.assertNotIn("credential", (mirror / "config").read_text())

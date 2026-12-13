@@ -2,13 +2,12 @@
 
 import argparse
 import subprocess
-import tempfile
 import zipfile
 from pathlib import Path
 
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
+from .git_pack import export_git_pack
 from .sources import (
-    _export_pack,
     _offline_git,
     _verify_archive,
     _write_archive,
@@ -18,15 +17,12 @@ from .sources import (
 
 
 def _pack_repository(local, source, destination):
-    # Fetch the pin from the absolute local path into a private branch.
-    with tempfile.TemporaryDirectory(prefix="local-git-", dir=destination.parent) as temporary:
-        bare = Path(temporary)
-        git = _offline_git(
-            path="/usr/bin:/bin",
-            timeout=300,
-            error="Cannot export the pinned local commit for " + source["url"],
-        )
-        _export_pack(git, bare, local.as_uri(), destination, source["revision"])
+    git = _offline_git(
+        path="/usr/bin:/bin",
+        timeout=300,
+        error="Cannot export the pinned local commit for " + source["url"],
+    )
+    export_git_pack(git, local.as_uri(), destination, source["revision"])
 
 
 def _pack(expected, local_repositories, pending, *, maximum_bytes):

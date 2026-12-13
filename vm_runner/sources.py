@@ -16,13 +16,12 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
+from .git_pack import export_git_pack, restore_git_pack
 from .state import run_cancellable
 from .windows_local_guest import source_members
-from .windows_runner_guest import restore_git_pack, source_artifact, valid_source_url
+from .windows_runner_guest import source_artifact, valid_source_url
 from .workspace_source import _safe_name
 
-SOURCE_BRANCH = "ci-source"
-SOURCE_REF = f"refs/heads/{SOURCE_BRANCH}"
 SOURCE_PACK_WORKERS = 4
 MAXIMUM_PIN_BYTES = 1024 * 1024
 
@@ -105,39 +104,6 @@ def _git_output(command, env, cancel):
     return os.fsdecode(result.stdout).strip()
 
 
-def _export_pack(git, bare, origin, destination, revision):
-    git(
-        "init",
-        "--bare",
-        "--template=",
-        "--object-format=sha1",
-        "--initial-branch=" + SOURCE_BRANCH,
-        bare,
-    )
-    git(
-        "-C",
-        bare,
-        "-c",
-        "fetch.unpackLimit=1",
-        "fetch",
-        "--atomic",
-        "--depth=1",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--",
-        origin,
-        f"{revision}:{SOURCE_REF}",
-    )
-    if git("-C", bare, "rev-list", "--max-count=2", "HEAD") != revision:
-        raise RuntimeError("Source Git revision changed")
-    packs = list((bare / "objects/pack").glob("*.pack"))
-    if len(packs) != 1:
-        raise ValueError("Source Git fetch did not produce a single pack")
-    if git("-C", bare, "fsck", "--full", "--strict", "--unreachable", "--no-reflogs"):
-        raise ValueError("Source pack contains objects outside its pinned revision")
-    os.link(packs[0], destination)
-
-
 def pack_source(source, destination, *, cancel=None, gh="gh"):
     # No checkout or repository code runs on the host. The helper asks the existing
     # host gh session for authentication; it stores neither the response nor a token.
@@ -164,13 +130,11 @@ def pack_source(source, destination, *, cancel=None, gh="gh"):
         "-c",
         f"credential.https://github.com.helper=!{shlex.quote(gh)} auth git-credential",
     ]
-    with tempfile.TemporaryDirectory(prefix="source-", dir=destination.parent) as temporary:
-        bare = Path(temporary) / "repository.git"
 
-        def git(*args):
-            return _git_output([*command, *map(str, args)], env, cancel)
+    def git(*args):
+        return _git_output([*command, *map(str, args)], env, cancel)
 
-        _export_pack(git, bare, source["url"], destination, source["revision"])
+    export_git_pack(git, source["url"], destination, source["revision"])
 
 
 def _write_archive(pending, packs, *, remaining=None):
@@ -366,7 +330,8 @@ def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
                     raise ValueError(f"Source {kind} checksum changed")
                 bare = staging / "verify.git"
                 if kind == "pack":
-                    restore_git_pack(git, payload, bare, item["revision"])
+                    with payload.open("rb") as stream:
+                        restore_git_pack(git, stream, bare, item["revision"])
                 else:
                     # Git checks legacy bundle prerequisites against the empty repository.
                     git("init", "--bare", "--template=", "--object-format=sha1", bare)

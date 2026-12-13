@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ from unittest.mock import Mock, patch
 from tests._git_fixtures import git_line
 from vm_runner import windows_local_guest as local_guest
 from vm_runner import windows_runner_guest as guest
-from vm_runner.parallels import RUNNER_SOURCE, Parallels, WindowsRunner
+from vm_runner.parallels import Parallels, WindowsRunner, runner_source
 
 
 class RunnerTransportTests(unittest.TestCase):
@@ -301,9 +302,7 @@ class RunnerTransportTests(unittest.TestCase):
 
     def test_handle_uses_its_pinned_source_for_later_reads(self):
         process = self.launch()
-        with patch.object(
-            RUNNER_SOURCE.__class__, "read_bytes", side_effect=AssertionError("source drift")
-        ):
+        with patch("vm_runner.parallels.runner_source", side_effect=AssertionError("source drift")):
             self.assertIsNone(process.poll())
 
     def test_launch_failure_state_is_not_replayed(self):
@@ -645,7 +644,15 @@ class SourceSetupTests(unittest.TestCase):
         with patch.object(guest.subprocess, "run", self.real_run):
             executable = self.write_pack_fixture()
             revision = self.item["revision"]
-            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", runner_source().decode("utf-8")],
+                input=json.dumps(dict(self.spec, action="sources")).encode(),
+                cwd=self.root,
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual(json.loads(result.stdout), {"complete": True})
             self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
             mirror = self.root / "runner/sources/0.git"
             self.assertEqual(git_line(mirror, "rev-list", "HEAD", executable=executable), revision)
@@ -801,7 +808,7 @@ class GuestRunnerTests(unittest.TestCase):
         self.directory = Path(temporary.name).resolve() / "owned"
         self.directory.mkdir()
         (self.directory / "run.cmd").write_text("@echo fixture")
-        source = RUNNER_SOURCE.read_text()
+        source = runner_source().decode("utf-8")
         self.spec = {
             "directory": str(self.directory),
             "nonce": "owned-nonce",

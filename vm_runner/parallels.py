@@ -26,9 +26,15 @@ from .windows_runner_guest import (
 )
 
 RUNNER_SOURCE = Path(__file__).with_name("windows_runner_guest.py")
+GIT_PACK_SOURCE = Path(__file__).with_name("git_pack.py")
 ARTIFACT_RECOVERY_SECONDS = 180
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
+
+
+def runner_source():
+    # The isolated guest executes this program without a package installation.
+    return GIT_PACK_SOURCE.read_bytes() + b"\n" + RUNNER_SOURCE.read_bytes()
 
 
 def validate_machine(profile):
@@ -77,7 +83,7 @@ class WindowsRunner:
         self.returncode = None
         self.identities = {}
         self.offset = 0
-        self.source = RUNNER_SOURCE.read_bytes()
+        self.source = runner_source()
         self.state = None
 
     def request(self, action, *, deadline=None, setup="", **values):
@@ -845,11 +851,11 @@ class Parallels:
                 }
             ),
         }
-        source = RUNNER_SOURCE.read_text()
+        source = runner_source()
         record = {
             "directory": directory,
             "nonce": str(uuid.uuid4()),
-            "sourceSHA256": hashlib.sha256(source.encode()).hexdigest(),
+            "sourceSHA256": hashlib.sha256(source).hexdigest(),
         }
         self.receipt["guestRunner"] = record
         self.save()  # Persist the attempt before any launch effect, including unknown outcomes.
@@ -879,7 +885,7 @@ class Parallels:
                         path=paths,
                         environment=environment,
                         secret=secret,
-                        source=source,
+                        source=source.decode("utf-8"),
                     )
                 except LaunchUnacknowledged:
                     self.receipt["guestRunnerLaunch"] = "unacknowledged"
@@ -943,7 +949,7 @@ class Parallels:
             "bytes": size,
             "git": git,
         }
-        script = python_stdin_script(self.profile, RUNNER_SOURCE.read_bytes(), isolated=True)
+        script = python_stdin_script(self.profile, runner_source(), isolated=True)
         deadline, failures = time.monotonic() + 120, 0
         while time.monotonic() < deadline:
             try:

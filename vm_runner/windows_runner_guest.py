@@ -13,6 +13,9 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
+if __package__:
+    from .git_pack import restore_git_pack
+
 LOG_LIMIT = 64 * 1024 * 1024
 LOG_CHUNK = 1024 * 1024
 STATUS_BYTES_LIMIT = 32768
@@ -63,36 +66,6 @@ def source_artifact(item, index):
     ):
         raise ValueError("Source manifest identity changed")
     return filename
-
-
-def restore_git_pack(git, payload, mirror, revision):
-    """Restore the pinned checkout and its tree in a new shallow repository."""
-    mirror.mkdir(mode=0o700)
-    git(
-        "-C",
-        mirror,
-        "init",
-        "--bare",
-        "--template=",
-        "--object-format=sha1",
-        "--initial-branch=ci-source",
-    )
-    with (mirror / "shallow").open("xb") as stream:
-        stream.write((revision + "\n").encode("ascii"))
-    with payload.open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        result = git("-C", mirror, "index-pack", "--stdin", "--strict", stdin=stream)
-    installed = re.fullmatch(r"pack\t([a-f0-9]{40})", result.partition("\n")[0])
-    if installed is None:
-        raise ValueError("Source pack was not installed")
-    stored = mirror / "objects" / "pack" / f"pack-{installed[1]}.pack"
-    if stored.stat().st_size != size:
-        raise ValueError("Source pack contains trailing data")
-    if git("-C", mirror, "cat-file", "-t", revision) != "commit":
-        raise ValueError("Source pack revision is not a commit")
-    git("-C", mirror, "update-ref", "refs/heads/ci-source", revision)
-    if git("-C", mirror, "fsck", "--full", "--strict", "--unreachable", "--no-reflogs"):
-        raise ValueError("Source pack contains objects outside its pinned revision")
 
 
 def plain(path, directory=False):
@@ -443,16 +416,16 @@ def prepare_sources(spec):
 
     for index, item in enumerate(manifest):
         payload = plain(source / source_artifact(item, index))
+        mirror = payload.with_suffix(".git")
+        revision = item["revision"]
         with payload.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
                 raise ValueError("Source archive checksum changed")
-        mirror = payload.with_suffix(".git")
-        revision = item["revision"]
-        if complete is None:
-            if payload.suffix == ".pack":
-                restore_git_pack(git, payload, mirror, revision)
-            else:
-                git("clone", "--bare", "--", payload, mirror)
+            if complete is None and payload.suffix == ".pack":
+                stream.seek(0)
+                restore_git_pack(git, stream, mirror, revision)
+        if complete is None and payload.suffix == ".bundle":
+            git("clone", "--bare", "--", payload, mirror)
         plain(mirror, True)
         if payload.suffix == ".pack" and plain(mirror / "shallow").read_bytes() != (
             revision + "\n"

@@ -1,0 +1,85 @@
+"""Export and restore the Git objects of one pinned shallow commit."""
+
+import os
+import re
+import tempfile
+from pathlib import Path
+
+SOURCE_BRANCH = "ci-source"
+SOURCE_REF = f"refs/heads/{SOURCE_BRANCH}"
+
+
+def _require_revision(revision):
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("Source pack requires a full SHA-1 commit")
+
+
+def export_git_pack(git, origin, destination, revision):
+    """Publish one shallow pack to a new path using the caller's isolated Git."""
+    _require_revision(revision)
+    with tempfile.TemporaryDirectory(prefix=".git-pack-", dir=destination.parent) as temporary:
+        repository = Path(temporary) / "repository.git"
+        git(
+            "init",
+            "--bare",
+            "--template=",
+            "--object-format=sha1",
+            "--initial-branch=" + SOURCE_BRANCH,
+            repository,
+        )
+        git(
+            "-C",
+            repository,
+            "-c",
+            "fetch.unpackLimit=1",
+            "fetch",
+            "--atomic",
+            "--depth=1",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+            origin,
+            f"{revision}:{SOURCE_REF}",
+        )
+        if git("-C", repository, "rev-list", "--max-count=2", "HEAD") != revision:
+            raise RuntimeError("Source Git revision changed")
+        packs = list((repository / "objects/pack").glob("pack-*.pack"))
+        if len(packs) != 1 or packs[0].is_symlink() or not packs[0].is_file():
+            raise ValueError("Source Git fetch did not produce a single ordinary pack")
+        if git("-C", repository, "fsck", "--full", "--strict", "--unreachable", "--no-reflogs"):
+            raise ValueError("Source pack contains objects outside its pinned revision")
+        os.link(packs[0], destination)
+
+
+def restore_git_pack(git, stream, mirror, revision):
+    """Restore a pinned tree from an open binary file positioned at its start."""
+    _require_revision(revision)
+    if stream.tell() != 0:
+        raise ValueError("Source pack stream must start at the beginning")
+    # Reset buffered reads before Git inherits the underlying file descriptor.
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    mirror.mkdir(mode=0o700)
+    git(
+        "-C",
+        mirror,
+        "init",
+        "--bare",
+        "--template=",
+        "--object-format=sha1",
+        "--initial-branch=" + SOURCE_BRANCH,
+    )
+    with (mirror / "shallow").open("xb") as boundary:
+        boundary.write((revision + "\n").encode("ascii"))
+    result = git("-C", mirror, "index-pack", "--stdin", "--strict", stdin=stream)
+    installed = re.fullmatch(r"pack\t([a-f0-9]{40})", result.partition("\n")[0])
+    if installed is None:
+        raise ValueError("Source pack was not installed")
+    stored = mirror / "objects" / "pack" / f"pack-{installed[1]}.pack"
+    if stored.stat().st_size != size:
+        raise ValueError("Source pack contains trailing data")
+    if git("-C", mirror, "cat-file", "-t", revision) != "commit":
+        raise ValueError("Source pack revision is not a commit")
+    git("-C", mirror, "update-ref", SOURCE_REF, revision)
+    if git("-C", mirror, "fsck", "--full", "--strict", "--unreachable", "--no-reflogs"):
+        raise ValueError("Source pack contains objects outside its pinned revision")

@@ -12,8 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
+from vm_runner.git_pack import restore_git_pack
 from vm_runner.prepare_local_sources import _pack, main, prepare
-from vm_runner.sources import _offline_git, restore_git_pack, validate_archive
+from vm_runner.sources import _offline_git, validate_archive
 
 
 class PrepareLocalSourcesTests(unittest.TestCase):
@@ -147,7 +148,10 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         pack.write_bytes(payload)
         mirror = pack.with_suffix(".git")
         git = _offline_git(path="/usr/bin:/bin", timeout=30, error="Source fixture restore failed")
-        restore_git_pack(git, pack, mirror, source["revision"])
+        with pack.open("rb") as stream:
+            stream.read(1)
+            stream.seek(0)
+            restore_git_pack(git, stream, mirror, source["revision"])
         return mirror
 
     def test_missing_pinned_commit_leaves_the_checkout_and_output_unchanged(self):

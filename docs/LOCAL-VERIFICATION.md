@@ -207,6 +207,14 @@ no sibling checkout, guest management credential or network source lookup is nee
 The receipt records the archive digest and resolved sources. Temporary inputs are
 retired after execution.
 
+Callers with their own archive format can reuse the standalone
+[`vm_runner.git_pack`](../vm_runner/git_pack.py) module. Pass an isolated Git
+callable that returns stripped text and accepts an open file as `stdin` for
+restoration. `export_git_pack` writes a new pack containing the pinned SHA-1
+commit and tree. `restore_git_pack` reads an open pack positioned at byte zero
+and creates a new bare shallow mirror. Callers own archive validation, Git
+configuration, and cleanup of any partially restored mirror.
+
 ## Run Tart without guest networking
 
 Use `--guest-offline` before `--` when a direct Tart check must run without guest

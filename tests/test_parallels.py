@@ -14,12 +14,12 @@ from unittest.mock import Mock, patch
 from tests._parallels_fixtures import guest_inspection, sealed_policy
 from vm_runner import windows_local_guest, windows_runner_guest
 from vm_runner.parallels import (
-    RUNNER_SOURCE,
     STOP_OBSERVATION_SECONDS,
     STOP_PROBE_SECONDS,
     Parallels,
     WindowsRunner,
     invocation,
+    runner_source,
     script_frame,
     validate_machine,
 )
@@ -1407,7 +1407,7 @@ class ParallelsTests(unittest.TestCase):
         record = {
             "directory": directory,
             "nonce": "fixture",
-            "sourceSHA256": hashlib.sha256(RUNNER_SOURCE.read_bytes()).hexdigest(),
+            "sourceSHA256": hashlib.sha256(runner_source()).hexdigest(),
         }
         previous = {
             "phase": "running",
