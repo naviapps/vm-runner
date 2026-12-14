@@ -5,11 +5,9 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from .archive_paths import MAXIMUM_BYTES as MAXIMUM_BYTES
 from .workspace_source import TRANSFER_BYTES as TRANSFER_BYTES
 from .workspace_source import copy_with_digest as copy_with_digest
-
-MAXIMUM_BYTES = 64 * 1024 * 1024
-
 
 # Runs with the provisioned guest Python, without importing host modules or
 # executing artifact contents. Extended paths avoid Windows PowerShell 5 limits.

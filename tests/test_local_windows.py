@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -21,6 +22,7 @@ from vm_runner import (
 from vm_runner import (
     windows_local_guest as guest,
 )
+from vm_runner.archive_paths import MAXIMUM_BYTES, windows_zip_members
 from vm_runner.artifacts import TRANSFER_BYTES, store_chunks, synced_artifact_output
 from vm_runner.config import load
 from vm_runner.local_windows import WindowsSession
@@ -302,7 +304,7 @@ class WindowsSessionTests(unittest.TestCase):
             with (
                 patch.object(Path, "open", opening),
                 patch.object(
-                    local_windows, "source_members", wraps=local_windows.source_members
+                    local_windows, "windows_zip_members", wraps=local_windows.windows_zip_members
                 ) as validate,
                 self.assertRaisesRegex(TimeoutError, "deadline"),
             ):
@@ -312,7 +314,7 @@ class WindowsSessionTests(unittest.TestCase):
         self.vm.powershell.assert_not_called()
 
     def test_upload_deadline_expires_during_zip_preflight(self):
-        original_members = local_windows.source_members
+        original_members = local_windows.windows_zip_members
         with patch.object(local_windows.time, "monotonic", return_value=0) as clock:
 
             def validate(archive, **options):
@@ -321,7 +323,7 @@ class WindowsSessionTests(unittest.TestCase):
                 return members
 
             with (
-                patch.object(local_windows, "source_members", side_effect=validate),
+                patch.object(local_windows, "windows_zip_members", side_effect=validate),
                 patch.object(self.session, "_initialize") as initialize,
                 self.assertRaisesRegex(TimeoutError, "deadline"),
             ):
@@ -330,7 +332,7 @@ class WindowsSessionTests(unittest.TestCase):
         self.vm.powershell.assert_not_called()
 
     def test_upload_deadline_retains_preflight_elapsed_time(self):
-        original_members = local_windows.source_members
+        original_members = local_windows.windows_zip_members
         with patch.object(local_windows.time, "monotonic", return_value=0) as clock:
 
             def validate(archive, **options):
@@ -339,7 +341,7 @@ class WindowsSessionTests(unittest.TestCase):
                 return members
 
             with (
-                patch.object(local_windows, "source_members", side_effect=validate),
+                patch.object(local_windows, "windows_zip_members", side_effect=validate),
                 patch.object(self.session, "_initialize") as initialize,
             ):
                 self.session.upload_archive(self.payload, timeout=10)
@@ -954,7 +956,7 @@ class GuestChunkTests(unittest.TestCase):
             {"offset": -1},
             {"offset": True},
             {"offset": 1},
-            {"offset": guest.MAXIMUM_BYTES},
+            {"offset": MAXIMUM_BYTES},
             {"data": "!invalid"},
             {"lease": "foreign"},
         ):
@@ -1004,7 +1006,13 @@ class GuestChunkTests(unittest.TestCase):
             "workspace": str(self.source),
             "chunks": True,
         }
-        guest.extract(request)
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-c", local_windows.local_guest_source().decode()],
+            input=json.dumps(request | {"action": "extract"}).encode(),
+            cwd=self.root,
+            check=True,
+            timeout=10,
+        )
         self.assertEqual(guest.extract(request), 0)
         self.assertEqual((self.source / "src/日本語.rs").read_bytes(), data)
         self.assertEqual((self.source / ".hidden").read_bytes(), b"fixture")
@@ -1506,6 +1514,32 @@ class GuestTransportTests(unittest.TestCase):
             "chunks": True,
         }
 
+    def test_standalone_guest_execution_unsets_and_overrides_inherited_environment(self):
+        probe = (
+            "import json, os; print(json.dumps([os.environ.get(key) "
+            'for key in ("KEEP", "REMOVE", "PATH")]))'
+        )
+        request = {
+            "action": "execute",
+            "argv": [sys.executable, "-I", "-B", "-c", probe],
+            "cwd": str(self.root),
+            "environment": {"REMOVE": None, "PATH": r"D:\Existing Tools"},
+            "path": [r"C:\Pinned Tools"],
+            "timeout": 5,
+        }
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", local_windows.local_guest_source().decode()],
+            input=json.dumps(request).encode(),
+            env={"KEEP": "inherited", "REMOVE": "inherited", "PATH": "inherited"},
+            cwd=self.root,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            json.loads(result.stdout), ["inherited", None, r"C:\Pinned Tools;D:\Existing Tools"]
+        )
+
     def test_wrong_identity_or_protocol_prevents_source_extraction(self):
         for change, error in (
             ({"sha256": "a" * 64}, "checksum changed"),
@@ -1524,7 +1558,7 @@ class GuestTransportTests(unittest.TestCase):
     def test_source_ownership_names_are_reserved_only_at_the_workspace_root(self):
         write_zip(self.payload, [("./LEASE.JSON", b"fixture")])
         with zipfile.ZipFile(self.payload) as archive:
-            self.assertEqual(len(guest.source_members(archive)), 1)
+            self.assertEqual(len(windows_zip_members(archive)), 1)
         with tempfile.TemporaryDirectory(dir=self.root) as root:
             spec = self.stage_archive(Path(root))
             with self.assertRaisesRegex(ValueError, "workspace ownership record"):
@@ -1550,7 +1584,7 @@ class GuestTransportTests(unittest.TestCase):
                     zipfile.ZipFile(self.payload) as archive,
                     self.assertRaisesRegex(ValueError, "ambiguous Windows directory names"),
                 ):
-                    guest.source_members(archive)
+                    windows_zip_members(archive)
 
     def test_directory_entries_and_implicit_parents_with_exact_spelling_are_accepted(self):
         names = ("src/Core/first.rs", "src/Core/", "src/Core/second.rs", "other/core/first.rs")
@@ -1560,7 +1594,7 @@ class GuestTransportTests(unittest.TestCase):
             )
             with self.subTest(order=order), zipfile.ZipFile(self.payload) as archive:
                 self.assertEqual(
-                    [member.filename for member in guest.source_members(archive)], list(order)
+                    [member.filename for member in windows_zip_members(archive)], list(order)
                 )
 
     def test_windows_aliases_links_parent_files_and_size_limits_are_refused(self):
@@ -1583,20 +1617,20 @@ class GuestTransportTests(unittest.TestCase):
                 zipfile.ZipFile(self.payload) as archive,
                 self.assertRaises(ValueError),
             ):
-                guest.source_members(archive)
+                windows_zip_members(archive)
         for mode in (stat.S_IFLNK, stat.S_IFIFO):
             with zipfile.ZipFile(self.payload, "w") as archive:
                 item = zipfile.ZipInfo("link")
                 item.external_attr = (mode | 0o777) << 16
                 archive.writestr(item, b"target")
             with zipfile.ZipFile(self.payload) as archive, self.assertRaises(ValueError):
-                guest.source_members(archive)
+                windows_zip_members(archive)
         write_zip(self.payload)
         with (
             zipfile.ZipFile(self.payload) as archive,
             self.assertRaisesRegex(ValueError, "size limit"),
         ):
-            guest.source_members(archive, limit=1)
+            windows_zip_members(archive, limit=1)
 
     def test_existing_workspace_data_prevents_source_extraction(self):
         spec = self.stage_archive(self.root)

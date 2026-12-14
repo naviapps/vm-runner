@@ -1,7 +1,11 @@
 """Validate exact archive paths and directory structure without opening an archive."""
 
+import re
+import stat
 import unicodedata
 from pathlib import PurePosixPath
+
+MAXIMUM_BYTES = 64 * 1024 * 1024
 
 
 def posix_parts(name):
@@ -52,3 +56,53 @@ class TarPathTree:
             if self._paths.setdefault(parts[:length], None) is False:
                 raise ValueError(f"{self._label} has a file as a parent")
         self._paths[parts] = directory
+
+
+def windows_zip_members(archive, limit=MAXIMUM_BYTES, *, reserved_roots=()):
+    """Validate Windows ZIP entries, including implicit parents and expanded size."""
+    members, paths, total = archive.infolist(), {}, 0
+    directories = {}
+    if len(members) > 100000:
+        raise ValueError("Source archive has too many entries")
+    for member in members:
+        path = PurePosixPath(member.filename)
+        mode = stat.S_IFMT(member.external_attr >> 16)
+        if (
+            not path.parts
+            or path.is_absolute()
+            or "\\" in member.filename
+            or ".." in path.parts
+            or member.flag_bits & 1
+            or mode not in (0, stat.S_IFREG, stat.S_IFDIR)
+            or member.external_attr & 0x400
+            or any(
+                part.endswith((".", " "))
+                or re.search(r'[<>:"|?*\x00-\x1f]', part)
+                or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", part)
+                for part in path.parts
+            )
+        ):
+            raise ValueError("Unsafe Windows source archive member: " + member.filename)
+        key = path.as_posix().casefold()
+        if key in paths:
+            raise ValueError("Duplicate Windows source archive path")
+        paths[key] = member
+        # Implicit parents and explicit directories must use the same spelling.
+        children = directories
+        for part in path.parts if member.is_dir() else path.parts[:-1]:
+            spelling, children = children.setdefault(part.casefold(), (part, {}))
+            if spelling != part:
+                raise ValueError("Source archive has ambiguous Windows directory names")
+        total += member.file_size
+        if member.file_size < 0 or total > limit:
+            raise ValueError("Expanded source archive exceeds size limit")
+    for key in paths:
+        if any(
+            parent.as_posix() in paths and not paths[parent.as_posix()].is_dir()
+            for parent in PurePosixPath(key).parents
+            if str(parent) != "."
+        ):
+            raise ValueError("Source archive has a file as a parent")
+    if reserved_roots and any(key.partition("/")[0] in reserved_roots for key in paths):
+        raise ValueError("Source archive collides with a workspace ownership record")
+    return members

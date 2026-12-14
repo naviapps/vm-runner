@@ -13,7 +13,13 @@ from pathlib import Path
 
 if __package__:
     from .git_pack import restore_git_pack, source_artifact
-    from .windows_guest_files import plain_metadata, read_json, require_leases, source_owned
+    from .windows_guest_files import (
+        command_environment,
+        plain_metadata,
+        read_json,
+        require_leases,
+        source_owned,
+    )
 
 LOG_LIMIT = 64 * 1024 * 1024
 LOG_CHUNK = 1024 * 1024
@@ -152,10 +158,7 @@ def supervise(spec):
     try:
         if not kernel.SetThreadExecutionState(0x80000003):
             raise ctypes.WinError(ctypes.get_last_error())
-        environment = {**os.environ, **spec.get("environment", {})}
-        environment = {key: value for key, value in environment.items() if value is not None}
-        if paths := spec.get("path", []):
-            environment["PATH"] = ";".join([*paths, environment.get("PATH", "")])
+        environment = command_environment(spec.get("environment", {}), spec.get("path", []))
         environment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = secret
         del secret
         command = str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")

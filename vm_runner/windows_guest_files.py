@@ -1,10 +1,14 @@
 """Validate private Windows guest paths and bounded records."""
 
 import json
+import os
 import stat
 from pathlib import Path
 
 LEASE_RECORD = "lease.json"
+SOURCE_UPLOAD_RECORD = ".source-upload.json"
+SOURCE_UPLOAD_PENDING = SOURCE_UPLOAD_RECORD + ".pending"
+SOURCE_RECORDS = frozenset({LEASE_RECORD, SOURCE_UPLOAD_RECORD, SOURCE_UPLOAD_PENDING})
 MAXIMUM_RECORD_BYTES = 16384
 
 
@@ -51,3 +55,11 @@ def source_owned(spec):
         Path(spec["workspace"]),
         message="Source directory ownership changed",
     )
+
+
+def command_environment(values, paths):
+    """Apply unset/override values and prepend the configured Windows tools."""
+    environment = {key: value for key, value in (os.environ | values).items() if value is not None}
+    if paths:
+        environment["PATH"] = ";".join([*paths, environment.get("PATH", "")])
+    return environment

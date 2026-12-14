@@ -20,8 +20,8 @@ from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import local
-from .archive_paths import TarPathTree
-from .artifacts import MAXIMUM_BYTES, copy_with_digest
+from .archive_paths import MAXIMUM_BYTES, TarPathTree, windows_zip_members
+from .artifacts import copy_with_digest
 from .guest_environment import (
     guest_environment,
     posix_profile_environment,
@@ -33,7 +33,6 @@ from .guest_environment import (
 from .sources import _offline_git, validate_archive
 from .tart import Tart
 from .vm import DEFAULT_JOB_TIMEOUT
-from .windows_local_guest import source_members
 from .workspace_source import (
     MAXIMUM_SOURCE_FILES_BYTES,
     SOURCE_FILES_NAME,
@@ -329,7 +328,7 @@ def _payload(source, archive_file, windows, maximum_bytes, files, selection, omi
             metadata.external_attr = (stat.S_IFREG | 0o600) << 16
             archive.writestr(metadata, selection, compress_type=zipfile.ZIP_DEFLATED)
         with zipfile.ZipFile(archive_file) as archive:
-            source_members(archive, limit=maximum_bytes)
+            windows_zip_members(archive, limit=maximum_bytes)
             if (
                 archive.getinfo(SOURCE_FILES_NAME).file_size != len(selection)
                 or archive.read(SOURCE_FILES_NAME) != selection

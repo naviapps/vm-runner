@@ -11,7 +11,8 @@ from contextlib import contextmanager
 from functools import partial
 from pathlib import Path, PureWindowsPath
 
-from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, copy_with_digest
+from .archive_paths import MAXIMUM_BYTES, windows_zip_members
+from .artifacts import TRANSFER_BYTES, copy_with_digest
 from .guest_environment import (
     environment_values,
     validate_guest_path,
@@ -25,21 +26,24 @@ from .parallels import (
     validate_machine,
 )
 from .vm import DEFAULT_JOB_TIMEOUT
+from .windows_guest_files import SOURCE_RECORDS
 from .windows_local_guest import (
     EXTRACT_INCOMPLETE,
     EXTRACT_NOT_STARTED,
     SOURCE_CHUNK_BYTES,
-    source_members,
 )
 
 REQUIRED_GUEST_PATHS = ("python", "work_root", "workspace_root")
 OPTIONAL_GUEST_PATHS = ("git", "runner_cache", "tools_root")
 GUEST_SOURCE = Path(__file__).with_name("windows_local_guest.py")
+ARCHIVE_PATHS = Path(__file__).with_name("archive_paths.py")
 SOURCE_UPLOAD_TIMEOUT = 300
 
 
 def local_guest_source():
-    return WINDOWS_GUEST_FILES.read_bytes() + b"\n" + GUEST_SOURCE.read_bytes()
+    return b"\n".join(
+        path.read_bytes() for path in (ARCHIVE_PATHS, WINDOWS_GUEST_FILES, GUEST_SOURCE)
+    )
 
 
 def _upload_remaining(deadline):
@@ -274,7 +278,7 @@ class WindowsSession:
 
         remaining()
         with zipfile.ZipFile(snapshot) as archive:
-            source_members(archive, reserve_ownership=True)
+            windows_zip_members(archive, reserved_roots=SOURCE_RECORDS)
         remaining()
         self.receipt["sourceArchive"] = {"bytes": size, "sha256": digest, "complete": False}
         self.save()

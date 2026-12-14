@@ -10,9 +10,13 @@ import tarfile
 import zipfile
 import zlib
 
-from .archive_paths import TarPathTree, _require_unambiguous_member_name, posix_parts
-from .artifacts import MAXIMUM_BYTES
-from .windows_local_guest import source_members
+from .archive_paths import (
+    MAXIMUM_BYTES,
+    TarPathTree,
+    _require_unambiguous_member_name,
+    posix_parts,
+    windows_zip_members,
+)
 
 CHUNK_BYTES = 1024 * 1024
 FILE_FLAGS = (
@@ -100,7 +104,7 @@ def _zip_member_digests(descriptor, requested):
             os.fdopen(descriptor, "rb", closefd=False) as stream,
             zipfile.ZipFile(stream) as archive,
         ):
-            for member in source_members(archive, limit=MAXIMUM_BYTES):
+            for member in windows_zip_members(archive, limit=MAXIMUM_BYTES):
                 if member.filename != member.orig_filename:
                     raise ValueError("Windows artifact members require exact relative POSIX paths")
                 name = member.filename.removesuffix("/") if member.is_dir() else member.filename

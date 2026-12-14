@@ -4,8 +4,6 @@ import base64
 import hashlib
 import json
 import os
-import re
-import stat
 import subprocess
 import sys
 import zipfile
@@ -13,8 +11,13 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 if __package__:
+    from .archive_paths import MAXIMUM_BYTES, windows_zip_members
     from .windows_guest_files import (
         LEASE_RECORD,
+        SOURCE_RECORDS,
+        SOURCE_UPLOAD_PENDING,
+        SOURCE_UPLOAD_RECORD,
+        command_environment,
         ordinary,
         plain_metadata,
         read_json,
@@ -22,63 +25,10 @@ if __package__:
         source_owned,
     )
 
-MAXIMUM_BYTES = 64 * 1024 * 1024
 SOURCE_CHUNK_BYTES = 8 * 1024 * 1024
-SOURCE_UPLOAD_RECORD = ".source-upload.json"
-SOURCE_UPLOAD_PENDING = SOURCE_UPLOAD_RECORD + ".pending"
-SOURCE_RECORDS = {LEASE_RECORD, SOURCE_UPLOAD_RECORD, SOURCE_UPLOAD_PENDING}
 EXTRACTION_CLAIM = ".source-extract.json"
 EXTRACT_NOT_STARTED = 75
 EXTRACT_INCOMPLETE = 76
-
-
-def source_members(archive, limit=MAXIMUM_BYTES, *, reserve_ownership=False):
-    members, paths, total = archive.infolist(), {}, 0
-    directories = {}
-    if len(members) > 100000:
-        raise ValueError("Source archive has too many entries")
-    for member in members:
-        path = PurePosixPath(member.filename)
-        mode = stat.S_IFMT(member.external_attr >> 16)
-        if (
-            not path.parts
-            or path.is_absolute()
-            or "\\" in member.filename
-            or ".." in path.parts
-            or member.flag_bits & 1
-            or mode not in (0, stat.S_IFREG, stat.S_IFDIR)
-            or member.external_attr & 0x400
-            or any(
-                part.endswith((".", " "))
-                or re.search(r'[<>:"|?*\x00-\x1f]', part)
-                or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", part)
-                for part in path.parts
-            )
-        ):
-            raise ValueError("Unsafe Windows source archive member: " + member.filename)
-        key = path.as_posix().casefold()
-        if key in paths:
-            raise ValueError("Duplicate Windows source archive path")
-        paths[key] = member
-        # Implicit parents and explicit directories must use the same spelling.
-        children = directories
-        for part in path.parts if member.is_dir() else path.parts[:-1]:
-            spelling, children = children.setdefault(part.casefold(), (part, {}))
-            if spelling != part:
-                raise ValueError("Source archive has ambiguous Windows directory names")
-        total += member.file_size
-        if member.file_size < 0 or total > limit:
-            raise ValueError("Expanded source archive exceeds size limit")
-    for key in paths:
-        if any(
-            parent.as_posix() in paths and not paths[parent.as_posix()].is_dir()
-            for parent in PurePosixPath(key).parents
-            if str(parent) != "."
-        ):
-            raise ValueError("Source archive has a file as a parent")
-    if reserve_ownership and any(key.partition("/")[0] in SOURCE_RECORDS for key in paths):
-        raise ValueError("Source archive collides with a workspace ownership record")
-    return members
 
 
 def initialize(spec):
@@ -291,7 +241,7 @@ def extract(spec):
     ):
         raise ValueError("Source assembly chunk changed")
     with _verified_archive(source, spec) as stream, zipfile.ZipFile(stream) as archive:
-        members = source_members(archive, reserve_ownership=True)
+        members = windows_zip_members(archive, reserved_roots=SOURCE_RECORDS)
         for member in members:
             target = destination.joinpath(*PurePosixPath(member.filename).parts)
             if target.exists() or target.is_symlink():
@@ -323,14 +273,7 @@ def extract(spec):
 
 
 def execute(spec):
-    environment = os.environ.copy()
-    for key, value in spec["environment"].items():
-        if value is None:
-            environment.pop(key, None)
-        else:
-            environment[key] = value
-    if spec["path"]:
-        environment["PATH"] = ";".join([*spec["path"], environment.get("PATH", "")])
+    environment = command_environment(spec["environment"], spec["path"])
     options = {"cwd": spec["cwd"], "env": environment, "timeout": spec["timeout"], "check": False}
     if spec.get("input") is not None:
         options["input"] = base64.b64decode(spec["input"], validate=True)
