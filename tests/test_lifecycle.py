@@ -1724,7 +1724,8 @@ macAddress = "00:00:00:00:00:01"
 
         def install(destination, archive, digest, log, *, verified_archive):
             nonlocal uploaded
-            uploaded, size, checksum = verified_archive
+            uploaded = verified_archive.stream
+            size, checksum = verified_archive.size, verified_archive.sha256
             self.assertEqual(digest, hashlib.sha256(original).hexdigest())
             self.assertEqual((checksum, size), (digest, len(original)))
             self.assertEqual(uploaded.read(), original)

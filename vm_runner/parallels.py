@@ -941,7 +941,10 @@ class Parallels:
             else nullcontext(verified_archive)
         )
         with source as prepared:
-            snapshot, size, checksum = prepared
+            if isinstance(prepared, _ValidatedSource):
+                snapshot, size, checksum = prepared.stream, prepared.size, prepared.sha256
+            else:
+                snapshot, size, checksum = prepared
             if checksum != digest:
                 raise RuntimeError("Source archive differs from its configured checksum")
             if not isinstance(prepared, _ValidatedSource):

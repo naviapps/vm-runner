@@ -3,14 +3,16 @@
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import time
 import zipfile
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path, PureWindowsPath
-from typing import BinaryIO, NamedTuple
+from typing import BinaryIO, Callable
 
 from .archive_paths import MAXIMUM_BYTES, windows_zip_members
 from .artifacts import TRANSFER_BYTES, copy_with_digest
@@ -26,6 +28,7 @@ from .parallels import (
     python_stdin_script,
     validate_machine,
 )
+from .state import _private_file, state_directory
 from .vm import DEFAULT_JOB_TIMEOUT
 from .windows_guest_files import SOURCE_RECORDS
 from .windows_local_guest import (
@@ -33,6 +36,7 @@ from .windows_local_guest import (
     EXTRACT_NOT_STARTED,
     SOURCE_CHUNK_BYTES,
 )
+from .workspace_source import _identity
 
 REQUIRED_GUEST_PATHS = ("python", "work_root", "workspace_root")
 OPTIONAL_GUEST_PATHS = ("git", "runner_cache", "tools_root")
@@ -54,21 +58,34 @@ def _upload_remaining(deadline):
     return value
 
 
-class _ValidatedSource(NamedTuple):
+@dataclass(frozen=True)
+class _ValidatedSource:
     """Private ZIP bytes that already passed the host path and size checks."""
 
     stream: BinaryIO
     size: int
     sha256: str
+    _check: Callable[[], None] | None = None
+
+    def verify(self):
+        if self._check is not None:
+            self._check()
 
 
-def _validate_source_zip(snapshot, *, deadline=None):
+@contextmanager
+def _open_source_zip(snapshot, *, deadline=None):
     if deadline is not None:
         _upload_remaining(deadline)
     with zipfile.ZipFile(snapshot) as archive:
         windows_zip_members(archive, reserved_roots=SOURCE_RECORDS)
-    if deadline is not None:
-        _upload_remaining(deadline)
+        if deadline is not None:
+            _upload_remaining(deadline)
+        yield archive
+
+
+def _validate_source_zip(snapshot, *, deadline=None):
+    with _open_source_zip(snapshot, deadline=deadline):
+        pass
     snapshot.seek(0)
 
 
@@ -85,6 +102,49 @@ def _source_snapshot(payload, *, deadline=None, expected_digest=None):
             raise RuntimeError("Source archive differs from its configured checksum")
         _validate_source_zip(snapshot, deadline=deadline)
         yield _ValidatedSource(snapshot, size, digest)
+
+
+@contextmanager
+def prepare_owned_source_archive(payload):
+    """Validate a retained ZIP created in a private directory for this job.
+
+    The caller may inspect the ZIP, then pass the prepared source to
+    `WindowsSession.upload_archive` while this context is open. Use a path
+    directly with `upload_archive` when the caller cannot keep it private.
+    """
+    path = Path(payload)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with (
+        state_directory(None, path.parent, owned=True, private=True) as (directory, _),
+        os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream,
+    ):
+        initial = os.fstat(stream.fileno())
+        if not _private_file(initial):
+            raise ValueError("Expected a private regular Windows source archive")
+        if initial.st_size > MAXIMUM_BYTES:
+            raise ValueError("Source archive exceeds size limit")
+        identity = _identity(initial)
+
+        def check():
+            current = os.fstat(stream.fileno())
+            try:
+                named = path.lstat()
+            except FileNotFoundError:
+                raise ValueError("Owned Windows source archive changed after opening") from None
+            if (
+                not _private_file(current)
+                or _identity(current) != identity
+                or _identity(named) != identity
+            ):
+                raise ValueError("Owned Windows source archive changed after opening")
+
+        check()
+        size, digest = copy_with_digest(stream, None, maximum_bytes=MAXIMUM_BYTES)
+        if size != initial.st_size:
+            raise ValueError("Owned Windows source archive changed after opening")
+        with _open_source_zip(stream) as archive:
+            check()
+            yield archive, _ValidatedSource(stream, size, digest, check)
 
 
 def validate(host, profile):
@@ -286,12 +346,15 @@ class WindowsSession:
         if not 0 < timeout <= 86400:
             raise ValueError("Upload timeout must be between 0 and 86400 seconds")
         deadline = time.monotonic() + timeout
+        if isinstance(payload, _ValidatedSource):
+            self._upload_snapshot(payload, deadline=deadline)
+            return
         with _source_snapshot(payload, deadline=deadline) as source:
             self._upload_snapshot(source, deadline=deadline)
 
     def _upload_snapshot(self, source, *, deadline=None):
         """Send an already validated private source ZIP."""
-        snapshot, size, digest = source
+        snapshot, size, digest = source.stream, source.size, source.sha256
         if deadline is None:
             deadline = time.monotonic() + SOURCE_UPLOAD_TIMEOUT
 
@@ -299,13 +362,18 @@ class WindowsSession:
             return _upload_remaining(deadline)
 
         remaining()
+        source.verify()
         self.receipt["sourceArchive"] = {"bytes": size, "sha256": digest, "complete": False}
         self.save()
         self._initialize(timeout=remaining())
         archive_path = str(PureWindowsPath(self.work) / "payload.zip")
         snapshot.seek(0)
         offset = 0
-        while chunk := snapshot.read(SOURCE_CHUNK_BYTES):
+        while offset < size:
+            chunk = snapshot.read(min(SOURCE_CHUNK_BYTES, size - offset))
+            if not chunk:
+                raise ValueError("Windows source archive was truncated during upload")
+            source.verify()
             value = {
                 "work": self.work,
                 "lease": self.lease,
@@ -330,6 +398,9 @@ class WindowsSession:
                     self.save()
                     time.sleep(min(1, remaining()))
             offset += len(chunk)
+        if snapshot.read(1):
+            raise ValueError("Windows source archive grew during upload")
+        source.verify()
         self._extract(
             {
                 "archive": archive_path,
@@ -341,6 +412,7 @@ class WindowsSession:
             },
             deadline=deadline,
         )
+        source.verify()
         self.receipt["sourceArchive"]["complete"] = True
         self.save()
 

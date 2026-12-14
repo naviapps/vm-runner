@@ -182,6 +182,88 @@ class WindowsSessionTests(unittest.TestCase):
             any("runner" in script or "JITCONFIG" in script for script, _ in self.events)
         )
 
+    def test_owned_source_archive_reuses_the_checked_file_and_digest(self):
+        self.payload.chmod(0o600)
+        expected = self.payload.read_bytes()
+        with (
+            patch.object(local_windows.tempfile, "TemporaryFile", side_effect=AssertionError),
+            patch.object(
+                local_windows, "copy_with_digest", wraps=local_windows.copy_with_digest
+            ) as digest,
+            local_windows.prepare_owned_source_archive(self.payload) as (archive, source),
+        ):
+            self.assertTrue(os.path.samestat(self.payload.stat(), os.fstat(source.stream.fileno())))
+            self.assertEqual(archive.namelist(), zipfile.ZipFile(io.BytesIO(expected)).namelist())
+            self.session.upload_archive(source)
+            digest.assert_called_once_with(source.stream, None, maximum_bytes=MAXIMUM_BYTES)
+
+        specifications = [
+            json.loads(call.kwargs["input"])
+            for call in self.vm.powershell.call_args_list
+            if call.args[0].startswith("$OutputEncoding=")
+        ]
+        chunks = [spec for spec in specifications if spec["action"] == "chunk"]
+        self.assertEqual(b"".join(base64.b64decode(spec["data"]) for spec in chunks), expected)
+        self.assertEqual(
+            self.receipt["sourceArchive"],
+            {
+                "bytes": len(expected),
+                "sha256": hashlib.sha256(expected).hexdigest(),
+                "complete": True,
+            },
+        )
+
+    def test_owned_source_archive_rejects_path_replacement_before_guest_use(self):
+        self.payload.chmod(0o600)
+        replacement = self.root / "replacement.zip"
+        write_zip(replacement, [("changed", b"data")])
+        replacement.chmod(0o600)
+        with local_windows.prepare_owned_source_archive(self.payload) as (_, source):
+            replacement.replace(self.payload)
+            with self.assertRaisesRegex(ValueError, "source archive changed"):
+                self.session.upload_archive(source)
+        self.assertNotIn("sourceArchive", self.receipt)
+        self.vm.powershell.assert_not_called()
+
+    def test_owned_source_archive_rejects_same_inode_edits_during_upload(self):
+        self.payload.chmod(0o600)
+
+        def operation(script, **options):
+            if (
+                script.startswith("$OutputEncoding=")
+                and json.loads(options["input"])["action"] == "chunk"
+            ):
+                with self.payload.open("r+b") as stream:
+                    stream.write(b"Changed")
+            return subprocess.CompletedProcess([], 0)
+
+        self.vm.powershell.side_effect = operation
+        with local_windows.prepare_owned_source_archive(self.payload) as (_, source):
+            with self.assertRaisesRegex(ValueError, "source archive changed"):
+                self.session.upload_archive(source)
+        self.assertFalse(self.receipt["sourceArchive"]["complete"])
+        specifications = [
+            json.loads(call.kwargs["input"])
+            for call in self.vm.powershell.call_args_list
+            if call.args[0].startswith("$OutputEncoding=")
+        ]
+        self.assertNotIn("extract", [spec["action"] for spec in specifications])
+
+    def test_owned_source_archive_rejects_shared_files_and_owned_workspace_records(self):
+        self.payload.chmod(0o640)
+        with (
+            self.assertRaisesRegex(ValueError, "private regular"),
+            local_windows.prepare_owned_source_archive(self.payload),
+        ):
+            self.fail("Shared source passed preflight")
+        self.payload.chmod(0o600)
+        write_zip(self.payload, [("lease.json", b"invalid")])
+        with (
+            self.assertRaisesRegex(ValueError, "workspace ownership record"),
+            local_windows.prepare_owned_source_archive(self.payload),
+        ):
+            self.fail("Reserved source passed preflight")
+
     def test_unsafe_oversized_or_protocol_colliding_source_never_reaches_guest(self):
         for name in (
             "../escape",

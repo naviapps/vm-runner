@@ -113,7 +113,8 @@ class WorkspaceTests(unittest.TestCase):
                     test.fail("Source installation escaped the execution lease")
                 test.events.append("install-sources")
                 if self.profile["provider"] == "parallels":
-                    stream, size, checksum = verified_archive
+                    stream = verified_archive.stream
+                    size, checksum = verified_archive.size, verified_archive.sha256
                     test.assertFalse(stream.writable())
                     test.assertFalse(archive.exists())
                     data = stream.read()
