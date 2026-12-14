@@ -2,23 +2,45 @@ import hashlib
 import io
 import json
 import os
+import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
 import warnings
 import zipfile
+import zlib
 from pathlib import Path
-from unittest.mock import patch
 
-from vm_runner.local_receipt import main
-
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = "vm-runner-receipt"
 LEASE = "00000000-0000-4000-8000-000000000001"
 OTHER_COMMIT = "1" * 40
 WORKSPACE = "2" * 40
 DIGEST = "3" * 64
 
 
+@unittest.skipUnless(os.name == "posix", "Receipt verifier requires POSIX no-follow reads")
 class LocalReceiptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        installed = os.environ.get("VM_RUNNER_RECEIPT_BIN")
+        if installed:
+            cls.binary = Path(installed).resolve(strict=True)
+            return
+        messages = subprocess.check_output(
+            ["cargo", "build", "--locked", "--bin", BINARY, "--message-format=json"],
+            cwd=ROOT,
+            text=True,
+        )
+        [cls.binary] = [
+            message["executable"]
+            for line in messages.splitlines()
+            if (message := json.loads(line)).get("reason") == "compiler-artifact"
+            and message.get("executable")
+            and message["target"]["name"] == BINARY
+        ]
+
     def setUp(self):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.path = self.directory / "lease.json"
@@ -32,24 +54,29 @@ class LocalReceiptTests(unittest.TestCase):
     def inspect(self, *args):
         return self.inspect_at(str(self.directory), *args)
 
+    def run_receipt(self, *argv):
+        return subprocess.run(
+            [self.binary, *argv],
+            cwd=self.directory,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
     def inspect_at(self, *argv):
-        with patch("sys.stdout", io.StringIO()) as output:
-            main(list(argv))
-        return json.loads(output.getvalue())
+        result = self.run_receipt(*argv)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
 
     def assert_rejected(self, message, *args):
         self.assert_rejected_at(message, str(self.directory), *args)
 
     def assert_rejected_at(self, message, *argv):
-        with (
-            patch("sys.stderr", io.StringIO()) as error,
-            patch("sys.stdout", io.StringIO()) as output,
-            self.assertRaises(SystemExit) as exit_status,
-        ):
-            main(list(argv))
-        self.assertNotEqual(exit_status.exception.code, 0)
-        self.assertIn(message, error.getvalue())
-        self.assertEqual(output.getvalue(), "")
+        result = self.run_receipt(*argv)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def make_job(self, root):
         job = root / ("workspace-" + LEASE)
@@ -64,11 +91,11 @@ class LocalReceiptTests(unittest.TestCase):
             for name, data, kind in members:
                 member = tarfile.TarInfo(name)
                 member.type = kind
-                if kind == tarfile.REGTYPE:
+                if kind in (tarfile.REGTYPE, tarfile.XHDTYPE):
                     member.size = len(data)
                 if kind in (tarfile.SYMTYPE, tarfile.LNKTYPE):
                     member.linkname = "elsewhere"
-                archive.addfile(member, io.BytesIO(data) if member.isfile() else None)
+                archive.addfile(member, io.BytesIO(data) if member.size else None)
         data = raw.getvalue() + tail
         descriptor = {
             "file": "guest-results.tar",
@@ -122,6 +149,11 @@ class LocalReceiptTests(unittest.TestCase):
             ],
         )
         self.assertEqual(self.inspect(*args), summary)
+        archive_path = self.directory / archive["file"]
+        raw = archive_path.read_bytes()
+        archive_path.write_bytes(raw[:-1] + b"!")
+        self.assert_rejected("Retained artifact archive SHA-256 differs", *args)
+        archive_path.write_bytes(raw)
         (self.directory / "artifacts/logs/unit.log").write_bytes(b"failed")
         self.assertEqual(self.inspect("--verify-artifact-archive")["artifactArchive"], archive)
         self.assert_rejected("Extracted artifact member SHA-256 differs", *args)
@@ -139,10 +171,42 @@ class LocalReceiptTests(unittest.TestCase):
             with self.subTest(other=other):
                 self.retain_tar([selected, other])
                 self.assert_rejected(message, "--verify-artifact-member", selected[0])
+        for directory, alias in (
+            ("Café", "Cafe\u0301"),
+            ("Straße", "STRASSE"),
+            ("\U00016ea0", "\U00016ebb"),
+        ):
+            with self.subTest(directory=directory, alias=alias):
+                self.retain_tar(
+                    [
+                        selected,
+                        (f"artifacts/{directory}/one.txt", b"x", tarfile.REGTYPE),
+                        (f"artifacts/{alias}/two.txt", b"y", tarfile.REGTYPE),
+                    ]
+                )
+                self.assert_rejected(
+                    "ambiguous member names", "--verify-artifact-member", selected[0]
+                )
         self.retain_tar([("artifacts/Report.txt/child", b"data", tarfile.REGTYPE), selected])
         self.assert_rejected("file as a parent", "--verify-artifact-member", selected[0])
         self.retain_tar([("artifacts", b"data", tarfile.REGTYPE)])
         self.assert_rejected("root must be a directory", "--verify-artifact-member", selected[0])
+
+        value = b" path=artifacts/Report.txt\n"
+        record = str(len(value) + 2).encode() + value
+        for override in (record, record * 2):
+            with self.subTest(override=override):
+                self.retain_tar([("pax", override, tarfile.XHDTYPE), selected])
+                if override == record:
+                    (self.directory / "artifacts").mkdir()
+                    (self.directory / selected[0]).write_bytes(selected[1])
+                    self.inspect("--verify-artifact-member", selected[0])
+                else:
+                    self.assert_rejected(
+                        "duplicate or conflicting PAX metadata",
+                        "--verify-artifact-member",
+                        selected[0],
+                    )
 
     def test_windows_members_bind_existing_file_bytes_to_the_retained_zip(self):
         files = {"summary.json": b"{}", "native/ARM64.txt": b"passed"}
@@ -177,18 +241,16 @@ class LocalReceiptTests(unittest.TestCase):
         self.assert_rejected("Cannot read extracted artifact member", *args)
 
     def test_windows_members_share_the_expanded_byte_budget(self):
-        descriptor = self.retain_zip(
-            [("summary.json", b"{}"), ("native/repeated.txt", b"0" * 16_384)]
+        chunk = b"0" * (1024 * 1024)
+        entries = [("summary.json", b"{}")]
+        entries.extend((f"native/chunk-{index}.txt", chunk) for index in range(64))
+        descriptor = self.retain_zip(entries)
+        self.assertEqual(self.inspect("--verify-artifact-archive")["artifactArchive"], descriptor)
+        self.assert_rejected(
+            "Expanded source archive exceeds size limit",
+            "--verify-artifact-member",
+            "summary.json",
         )
-        with patch("vm_runner.local_artifacts.MAXIMUM_BYTES", descriptor["bytes"]):
-            self.assertEqual(
-                self.inspect("--verify-artifact-archive")["artifactArchive"], descriptor
-            )
-            self.assert_rejected(
-                "Expanded source archive exceeds size limit",
-                "--verify-artifact-member",
-                "summary.json",
-            )
 
     def test_windows_members_reject_ambiguous_names_and_match_exact_spelling(self):
         selected = ("native/Report.txt", b"data")
@@ -204,6 +266,15 @@ class LocalReceiptTests(unittest.TestCase):
         self.retain_zip([selected])
         self.assert_rejected(
             "missing from the retained ZIP", "--verify-artifact-member", "native/report.txt"
+        )
+
+        member = zipfile.ZipInfo(selected[0])
+        alias = b"native/report.txt"
+        payload = struct.pack("<BI", 1, zlib.crc32(selected[0].encode())) + alias
+        member.extra = struct.pack("<HH", 0x7075, len(payload)) + payload
+        self.retain_zip([(member, selected[1])])
+        self.assert_rejected(
+            "exact relative POSIX paths", "--verify-artifact-member", alias.decode()
         )
 
     def test_tart_member_verification_never_follows_extracted_directory_or_file_links(self):
@@ -457,7 +528,7 @@ class LocalReceiptTests(unittest.TestCase):
     def test_invalid_phase_details_fail_only_when_diagnostics_are_requested(self):
         for phase in (
             {"name": "operation", "status": "failed", "seconds": True},
-            {"name": "operation", "status": "failed", "seconds": float("inf")},
+            {"name": "operation", "status": "failed", "seconds": -1},
             {"name": "arbitrary recorded text", "status": "failed", "seconds": 1},
         ):
             with self.subTest(phase=phase):
@@ -536,6 +607,8 @@ class LocalReceiptTests(unittest.TestCase):
 
     def test_invalid_records_are_not_reported_as_successful_evidence(self):
         self.path.write_text("{")
+        self.assert_rejected("Invalid local lease receipt")
+        self.write_receipt(timings=[{"seconds": float("inf")}])
         self.assert_rejected("Invalid local lease receipt")
         self.write_receipt(exitCode=False)
         self.assert_rejected("Invalid local lease receipt", "--require-success")

@@ -1,5 +1,6 @@
 __pycache__/
 /local.toml
 /mise.local.toml
+/target/
 /tools/controller-release-tree/target/
 .DS_Store

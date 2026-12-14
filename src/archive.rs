@@ -1,0 +1,475 @@
+//! Read retained archives and verify selected extracted files without following links.
+
+use caseless::Caseless;
+use rustix::fs::{Mode, OFlags, open, openat};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, Metadata};
+use std::io::{self, BufReader, Read, Take};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use unicode_normalization::UnicodeNormalization;
+use zip::ZipArchive;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Digests = HashMap<String, (u64, String)>;
+
+pub(super) const MAXIMUM_BYTES: u64 = 64 * 1024 * 1024;
+const MAXIMUM_ZIP_ENTRIES: usize = 100_000;
+const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+pub(super) fn open_directory(path: &Path) -> io::Result<File> {
+    Ok(open(path, DIRECTORY_FLAGS, Mode::empty())?.into())
+}
+
+pub(super) fn open_file_at(directory: &File, name: impl AsRef<Path>) -> io::Result<File> {
+    Ok(openat(
+        directory,
+        name.as_ref(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+pub(super) fn file_identity(metadata: &Metadata) -> impl PartialEq {
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
+
+fn open_member(root: &File, name: &str) -> io::Result<File> {
+    let mut parts = name.split('/').peekable();
+    let mut parent = root.try_clone()?;
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return open_file_at(&parent, part);
+        }
+        parent = openat(&parent, part, DIRECTORY_FLAGS, Mode::empty())?.into();
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "missing member name",
+    ))
+}
+
+struct DigestReader<R> {
+    reader: Take<R>,
+    digest: Sha256,
+}
+
+impl<R: Read> DigestReader<R> {
+    fn new(reader: R, size: u64) -> Self {
+        Self {
+            reader: reader.take(size),
+            digest: Sha256::new(),
+        }
+    }
+
+    fn finish(mut self) -> io::Result<String> {
+        io::copy(&mut self, &mut io::sink())?;
+        if self.reader.limit() != 0 || self.reader.get_mut().read(&mut [0])? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file size changed while reading",
+            ));
+        }
+        Ok(hex_digest(&self.digest.finalize()))
+    }
+}
+
+impl<R: Read> Read for DigestReader<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let size = self.reader.read(bytes)?;
+        self.digest.update(&bytes[..size]);
+        Ok(size)
+    }
+}
+
+pub(super) fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("write to String");
+    }
+    hex
+}
+
+fn exact_parts(name: &str) -> Result<impl Iterator<Item = &str> + Clone> {
+    let parts = name.split('/');
+    if name.contains(['\\', '\0']) || parts.clone().any(|part| matches!(part, "" | "." | "..")) {
+        return Err("Artifact members require exact relative POSIX paths".into());
+    }
+    Ok(parts)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Tar,
+    Zip,
+}
+
+impl Kind {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::Tar => "guest-results.tar",
+            Self::Zip => "artifacts.zip",
+        }
+    }
+
+    fn format(self) -> &'static str {
+        match self {
+            Self::Tar => "TAR",
+            Self::Zip => "ZIP",
+        }
+    }
+
+    fn invalid_archive(self, error: impl std::fmt::Display) -> String {
+        match self {
+            Self::Tar => format!("Invalid retained Tart artifact TAR: {error}"),
+            Self::Zip => format!("Invalid retained Windows artifact ZIP: {error}"),
+        }
+    }
+}
+
+struct PathEntry {
+    spelling: String,
+    directory: Option<bool>,
+    id: usize,
+    has_children: bool,
+}
+
+#[derive(Default)]
+struct Paths(HashMap<(usize, String), PathEntry>);
+
+fn case_fold(value: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    // Use full folds from caseless and the additional case pairs in Rust's Unicode 17 tables.
+    value.default_case_fold().flat_map(char::to_lowercase)
+}
+
+impl Paths {
+    fn add(&mut self, name: &str, directory: bool, kind: Kind) -> Result<()> {
+        let mut parts = exact_parts(name)?.peekable();
+        let mut parent = 0;
+        while let Some(part) = parts.next() {
+            let last = parts.peek().is_none();
+            if kind == Kind::Zip && !valid_windows_part(part) {
+                return Err(format!("Unsafe Windows source archive member: {name}").into());
+            }
+            let folded = case_fold(part.chars().nfd()).nfd().collect();
+            let id = self.0.len() + 1;
+            let entry = self.0.entry((parent, folded)).or_insert_with(|| PathEntry {
+                spelling: part.to_owned(),
+                directory: None,
+                id,
+                has_children: false,
+            });
+            let same_case_fold = || case_fold(entry.spelling.chars()).eq(case_fold(part.chars()));
+            if last
+                && entry.directory.is_some()
+                && (entry.spelling == part || kind == Kind::Zip && same_case_fold())
+            {
+                return Err(match kind {
+                    Kind::Tar => "Retained Tart archive has an unsafe or duplicate member",
+                    Kind::Zip => "Duplicate Windows source archive path",
+                }
+                .into());
+            }
+            if entry.spelling != part {
+                return Err(match kind {
+                    Kind::Tar => "Retained Tart archive has ambiguous member names",
+                    Kind::Zip if same_case_fold() => {
+                        "Source archive has ambiguous Windows directory names"
+                    }
+                    Kind::Zip => "Retained Windows archive has ambiguous member names",
+                }
+                .into());
+            }
+            if !last && entry.directory == Some(false) || last && !directory && entry.has_children {
+                return Err("Retained archive has a file as a parent".into());
+            }
+            if last {
+                entry.directory = Some(directory);
+            } else {
+                entry.has_children = true;
+            }
+            parent = entry.id;
+        }
+        Ok(())
+    }
+}
+
+fn valid_windows_part(part: &str) -> bool {
+    if part.ends_with(['.', ' ']) || part.chars().any(|ch| ch < ' ' || "<>:\"|?*".contains(ch)) {
+        return false;
+    }
+    let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+}
+
+fn tar_member_digests(reader: impl Read, requested: &HashSet<&str>) -> Result<Digests> {
+    let mut archive = tar::Archive::new(reader);
+    let invalid = |error| Kind::Tar.invalid_archive(error);
+    let mut found = Digests::new();
+    let mut root = None::<String>;
+    let mut paths = Paths::default();
+    for entry in archive.entries().map_err(invalid)? {
+        let mut entry = entry.map_err(invalid)?;
+        let kind = entry.header().entry_type();
+        let directory = kind.is_dir();
+        let ordinary = "Tart artifact members require ordinary non-sparse files or directories";
+        if !(directory || kind.is_file()) {
+            return Err(ordinary.into());
+        }
+        let ambiguous = "Retained Tart archive has duplicate or conflicting PAX metadata";
+        let mut pax_name = None;
+        let mut pax_size = false;
+        let size = entry.size();
+        for field in entry
+            .pax_extensions()
+            .map_err(invalid)?
+            .into_iter()
+            .flatten()
+        {
+            let field = field.map_err(invalid)?;
+            match field.key_bytes() {
+                b"path" if pax_name.is_none() => pax_name = Some(field.value_bytes().to_vec()),
+                b"size"
+                    if !pax_size
+                        && field.value().ok().and_then(|value| value.parse().ok())
+                            == Some(size) =>
+                {
+                    pax_size = true;
+                }
+                b"path" | b"size" => return Err(ambiguous.into()),
+                key if key.starts_with(b"GNU.sparse.") => return Err(ordinary.into()),
+                _ => {}
+            }
+        }
+        let raw_name = entry.path_bytes();
+        if pax_name
+            .as_deref()
+            .is_some_and(|path| path != raw_name.as_ref())
+        {
+            return Err(ambiguous.into());
+        }
+        let name = std::str::from_utf8(&raw_name)
+            .map_err(|_| "Artifact members require exact relative POSIX paths")?;
+        let name = if directory {
+            name.strip_suffix('/').unwrap_or(name)
+        } else {
+            name
+        };
+        let first = exact_parts(name)?
+            .next()
+            .expect("a validated name has a part");
+        if first != root.get_or_insert_with(|| first.to_owned()) {
+            return Err("Retained Tart archive has an unsafe or duplicate member".into());
+        }
+        if first == name && !directory {
+            return Err("Retained Tart archive root must be a directory".into());
+        }
+        paths.add(name, directory, Kind::Tar)?;
+        if requested.contains(name) {
+            if directory {
+                return Err("Expected a regular Tart artifact member".into());
+            }
+            let name = name.to_owned();
+            let digest = DigestReader::new(entry, size).finish().map_err(invalid)?;
+            found.insert(name, (size, digest));
+        }
+    }
+    Ok(found)
+}
+
+fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) -> Result<Digests> {
+    let invalid = |error| Kind::Zip.invalid_archive(error);
+    let mut archive = ZipArchive::new(reader).map_err(invalid)?;
+    if archive.has_duplicate_names() {
+        return Err("Duplicate Windows source archive path".into());
+    }
+    if archive.len() > MAXIMUM_ZIP_ENTRIES {
+        return Err("Source archive has too many entries".into());
+    }
+    archive.validate_header_consistency().map_err(invalid)?;
+    let mut paths = Paths::default();
+    let mut total = 0u64;
+    let mut selected = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index).map_err(invalid)?;
+        // VM Runner archives have one spelling per member, directly in the ZIP header.
+        if entry
+            .extra_data_fields()
+            .any(|field| matches!(field, zip::ExtraField::UnicodePath(_)))
+        {
+            return Err("Windows artifact members require exact relative POSIX paths".into());
+        }
+        let raw_name = entry.name().map_err(invalid)?;
+        let directory = raw_name.ends_with('/');
+        let name = raw_name.strip_suffix('/').unwrap_or(&raw_name);
+        let attributes = entry.external_attributes();
+        let mode = (attributes >> 16) & 0o170000;
+        if entry.encrypted() || attributes & 0x400 != 0 || !matches!(mode, 0 | 0o100000 | 0o040000)
+        {
+            return Err(format!("Unsafe Windows source archive member: {name}").into());
+        }
+        paths.add(name, directory, Kind::Zip)?;
+        total = total.saturating_add(entry.size());
+        if total > MAXIMUM_BYTES {
+            return Err("Expanded source archive exceeds size limit".into());
+        }
+        if requested.contains(name) {
+            if directory {
+                return Err("Expected a regular Windows artifact member".into());
+            }
+            if !matches!(
+                entry.compression(),
+                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+            ) {
+                return Err("Unsupported retained Windows artifact compression".into());
+            }
+            selected.push((name.to_owned(), index));
+        }
+    }
+    let mut found = Digests::new();
+    for (name, index) in selected {
+        let entry = archive.by_index(index).map_err(invalid)?;
+        let size = entry.size();
+        let digest = DigestReader::new(entry, size)
+            .finish()
+            .map_err(|error| Kind::Zip.invalid_archive(error))?;
+        found.insert(name, (size, digest));
+    }
+    Ok(found)
+}
+
+fn check_extracted(root: &File, name: &str, size: u64, digest: &str, kind: Kind) -> Result<()> {
+    let cannot_read = |error| format!("Cannot read extracted artifact member {name}: {error}");
+    let file = open_member(root, name).map_err(cannot_read)?;
+    let before = file.metadata().map_err(cannot_read)?;
+    if !before.is_file() || before.len() != size {
+        return Err(
+            "Extracted artifact member is not an ordinary file of the recorded size".into(),
+        );
+    }
+    let actual = DigestReader::new(BufReader::new(&file), size)
+        .finish()
+        .map_err(cannot_read)?;
+    if file_identity(&file.metadata()?) != file_identity(&before)
+        || file_identity(&open_member(root, name)?.metadata()?) != file_identity(&before)
+    {
+        return Err("Extracted artifact member changed while reading".into());
+    }
+    if actual != digest {
+        return Err(format!(
+            "Extracted artifact member SHA-256 differs from the retained {}",
+            kind.format()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn verify(
+    directory: &Path,
+    record: &Value,
+    members: &[String],
+) -> Result<(Value, Vec<Value>)> {
+    let artifact = record["artifactArchive"]
+        .as_object()
+        .ok_or("No retained artifact archive is recorded")?;
+    let invalid_metadata = "Invalid retained artifact archive metadata";
+    let kind = match record["backend"].as_str() {
+        Some("tart") => Kind::Tar,
+        Some("parallels") => Kind::Zip,
+        _ => return Err(invalid_metadata.into()),
+    };
+    let size = artifact
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .filter(|size| *size > 0)
+        .ok_or(invalid_metadata)?;
+    let expected = artifact
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|value| crate::receipt::lower_hex(value, &[64]))
+        .ok_or(invalid_metadata)?;
+    let filename = kind.filename();
+    if artifact.get("file").and_then(Value::as_str) != Some(filename)
+        || kind == Kind::Zip && size > MAXIMUM_BYTES
+    {
+        return Err(invalid_metadata.into());
+    }
+    let mut requested = HashSet::new();
+    for name in members {
+        if exact_parts(name)?.count() < 2 && kind == Kind::Tar || !requested.insert(name.as_str()) {
+            return Err("Select distinct artifact files beneath the archive root".into());
+        }
+    }
+
+    let root = open_directory(directory)?;
+    let file = open_file_at(&root, filename).map_err(|error| {
+        format!("Expected an ordinary retained artifact archive {filename}: {error}")
+    })?;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err("Expected an ordinary retained artifact archive".into());
+    }
+    if before.len() != size {
+        return Err("Retained artifact archive size differs from the receipt".into());
+    }
+    let mut reading = BufReader::new(&file);
+    let mut digest = DigestReader::new(&mut reading, size);
+    let mut found = if kind == Kind::Tar && !requested.is_empty() {
+        tar_member_digests(&mut digest, &requested)?
+    } else {
+        Digests::new()
+    };
+    // TAR reads stop at its end marker. Hash the complete file, including its padding.
+    if digest
+        .finish()
+        .map_err(|error| format!("Retained artifact archive changed while reading: {error}"))?
+        != expected
+    {
+        return Err("Retained artifact archive SHA-256 differs from the receipt".into());
+    }
+    if kind == Kind::Zip && !requested.is_empty() {
+        found = zip_member_digests(&mut reading, &requested)?;
+    }
+    if found.len() != requested.len() {
+        return Err(format!(
+            "Requested artifact member is missing from the retained {}",
+            kind.format()
+        )
+        .into());
+    }
+    let mut verified = Vec::with_capacity(found.len());
+    for name in members {
+        let (size, digest) = &found[name];
+        check_extracted(&root, name, *size, digest, kind)?;
+        verified.push(json!({"file": name, "bytes": size, "sha256": digest}));
+    }
+    if file_identity(&file.metadata()?) != file_identity(&before)
+        || file_identity(&directory.join(filename).symlink_metadata()?) != file_identity(&before)
+    {
+        return Err("Retained artifact archive changed while reading".into());
+    }
+    Ok((
+        json!({"file": filename, "bytes": size, "sha256": expected}),
+        verified,
+    ))
+}

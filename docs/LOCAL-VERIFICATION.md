@@ -318,14 +318,22 @@ for owner inspection. No automatic wildcard recovery or cache pruning is perform
 
 ### Read one local receipt
 
+Install the standalone Rust verifier on macOS or Linux from the reviewed VM
+Runner checkout. The controller wheel and guest helpers retain their existing
+Python installation.
+
+```sh
+mise exec -- cargo install --locked --path .
+```
+
 Use the exact job directory printed by the local runner or its recorded
 `lease.json` path to produce a small JSON record for a handoff or checkpoint:
 
 ```sh
-python3 -B -m vm_runner.local_receipt /absolute/path/to/job-directory
-python3 -B -m vm_runner.local_receipt /absolute/path/to/job-directory/lease.json
-python3 -B -m vm_runner.local_receipt --result-root /absolute/path/to/results
-python3 -B -m vm_runner.local_receipt /absolute/path/to/tart-workspace-job \
+vm-runner-receipt /absolute/path/to/job-directory
+vm-runner-receipt /absolute/path/to/job-directory/lease.json
+vm-runner-receipt --result-root /absolute/path/to/results
+vm-runner-receipt /absolute/path/to/tart-workspace-job \
   --expect-commit FULL_COMMIT_SHA --expect-source-sha256 WORKSPACE_CONTENT_SHA256 \
   --require-success
 ```
@@ -406,7 +414,7 @@ Keep the VM UUID, returned snapshot UUID and finished `lease.json`. Read the
 receipt without starting the VM to verify which snapshot was published.
 
 ```sh
-python3 -B -m vm_runner.local_receipt /path/to/finished-job/lease.json --require-success
+vm-runner-receipt /path/to/finished-job/lease.json --require-success
 ```
 
 `windowsBaseline` reports the exact VM and snapshot UUIDs. The project's

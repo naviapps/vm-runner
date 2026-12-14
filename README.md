@@ -41,6 +41,8 @@ Verify the installation.
 
 Use the executable's absolute path or activate the environment for the examples
 below. Installation is separate from [host and worker setup](docs/OPERATIONS.md#host-setup).
+For offline receipt and artifact verification, install
+[`vm-runner-receipt`](docs/LOCAL-VERIFICATION.md#read-one-local-receipt) with Cargo.
 
 ## Run an independent project
 
@@ -63,20 +65,13 @@ example with no private dependencies, use the [independent project check](exampl
 
 ## Develop VM Runner
 
-With read access to the repository, Git and Python 3.11.4 or later, run the
-standard-library test suite on macOS or Linux:
+Clone the repository to run the source, Rust receipt and installed package
+checks on macOS or Linux:
 
 ```sh
 git clone https://github.com/naviapps/vm-runner.git
 cd vm-runner
-python3 -B -m vm_runner --help
-python3 -B -m unittest discover -s tests
-```
-
-Run the full source and package checks before submitting a change. Review
-[`mise.toml`](mise.toml), then run:
-
-```sh
+# Review mise.toml before trusting it.
 mise trust mise.toml
 mise run check
 ```

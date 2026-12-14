@@ -1,0 +1,172 @@
+mod archive;
+mod receipt;
+
+use receipt::Location;
+use serde_json::Value;
+use std::error::Error;
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
+
+const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
+       vm-runner-receipt --result-root DIRECTORY [OPTIONS]
+
+Summarize one existing local VM lease receipt without consulting the runner.
+
+  --expect-commit SHA            Require a recorded workspace Git commit
+  --expect-source-sha256 SHA     Require a workspace or uploaded source digest
+  --require-success              Require finished state and exit 0
+  --verify-artifact-archive       Verify the retained archive's size and digest
+  --verify-artifact-member PATH   Verify one extracted file against its archive member
+                                 Repeat to verify multiple files
+  --diagnostics                  Include recorded VM phases and the log path
+  -h, --help                     Show usage"#;
+
+#[derive(Default)]
+struct Options {
+    expect_commit: Option<String>,
+    expect_source_sha256: Option<String>,
+    require_success: bool,
+    verify_artifact_archive: bool,
+    members: Vec<String>,
+    diagnostics: bool,
+}
+
+fn parse(mut arguments: impl Iterator<Item = OsString>) -> Check<Option<(Location, Options)>> {
+    let mut root = None;
+    let mut exact = None;
+    let mut options = Options::default();
+    let mut positional_only = false;
+    while let Some(argument) = arguments.next() {
+        let (flag, inline) = match argument.to_str() {
+            Some(word) if !positional_only => word
+                .split_once('=')
+                .map_or((word, None), |(flag, value)| (flag, Some(value))),
+            _ => ("", None),
+        };
+        let mut value = || {
+            inline
+                .map(OsString::from)
+                .or_else(|| arguments.next())
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match flag {
+            "-h" | "--help" if inline.is_none() => return Ok(None),
+            "--" if inline.is_none() => positional_only = true,
+            "--result-root" => root = Some(PathBuf::from(value()?)),
+            "--expect-commit" => {
+                let supplied = value()?.into_string().ok();
+                options.expect_commit = Some(
+                    supplied
+                        .filter(|commit| receipt::lower_hex(commit, &[40, 64]))
+                        .ok_or("--expect-commit requires a full Git commit SHA")?,
+                );
+            }
+            "--expect-source-sha256" => {
+                let supplied = value()?.into_string().ok();
+                options.expect_source_sha256 = Some(
+                    supplied
+                        .filter(|digest| receipt::lower_hex(digest, &[64]))
+                        .ok_or("--expect-source-sha256 requires a full lowercase SHA-256 digest")?,
+                );
+            }
+            "--require-success" if inline.is_none() => options.require_success = true,
+            "--verify-artifact-archive" if inline.is_none() => {
+                options.verify_artifact_archive = true
+            }
+            "--verify-artifact-member" => options.members.push(
+                value()?
+                    .into_string()
+                    .map_err(|_| "Artifact member path is not UTF-8")?,
+            ),
+            "--diagnostics" if inline.is_none() => options.diagnostics = true,
+            _ if flag.starts_with('-') => {
+                return Err(format!("Unrecognized argument {flag}").into());
+            }
+            _ if exact.is_none() => exact = Some(PathBuf::from(argument)),
+            _ => {
+                return Err("Provide one job directory or lease.json, or use --result-root".into());
+            }
+        }
+    }
+    let location = match (exact, root) {
+        (Some(path), None) => Location::Exact(path),
+        (None, Some(path)) => Location::ResultRoot(path),
+        _ => return Err("Provide one job directory or lease.json, or use --result-root".into()),
+    };
+    Ok(Some((location, options)))
+}
+
+fn inspect(location: Location, options: Options) -> Check<Value> {
+    let receipt::Receipt {
+        directory,
+        mut summary,
+        record,
+    } = receipt::read(location)?;
+    let source = &summary["source"];
+    if let Some(expected) = options.expect_commit {
+        let recorded = source["commit"].as_str();
+        if recorded != Some(&expected) {
+            let found = recorded.unwrap_or("no source commit");
+            return Err(format!("Expected commit {expected}, found {found}").into());
+        }
+    }
+    if let Some(expected) = options.expect_source_sha256 {
+        let (field, recorded) = if record["backend"] == "parallels" {
+            let archive = &summary["sourceArchive"];
+            if archive["complete"] == false {
+                return Err("Windows source archive upload is incomplete".into());
+            }
+            ("sourceArchive.sha256", archive["sha256"].as_str())
+        } else {
+            ("contentSha256", source["contentSha256"].as_str())
+        };
+        if recorded != Some(&expected) {
+            let found = recorded.map_or_else(
+                || "no source SHA-256".into(),
+                |digest| format!("{field} {digest}"),
+            );
+            return Err(format!("Expected source SHA-256 {expected}, found {found}").into());
+        }
+    }
+    if options.require_success && (summary["state"] != "finished" || summary["exitCode"] != 0) {
+        let state = summary["state"].as_str().expect("validated receipt state");
+        let code = &summary["exitCode"];
+        return Err(format!("Local job recorded state {state} and exit {code}").into());
+    }
+    if options.diagnostics {
+        summary["diagnostics"] = receipt::diagnostics(&directory, &record)?;
+    }
+    if options.verify_artifact_archive || !options.members.is_empty() {
+        let (archive, members) = archive::verify(&directory, &record, &options.members)?;
+        summary["artifactArchive"] = archive;
+        if !options.members.is_empty() {
+            summary["artifactMembers"] = Value::Array(members);
+        }
+    }
+    Ok(summary)
+}
+
+fn run() -> Check<()> {
+    let mut output = io::stdout().lock();
+    if let Some((location, options)) = parse(std::env::args_os().skip(1))? {
+        serde_json::to_writer_pretty(&mut output, &inspect(location, options)?)?;
+        writeln!(output)?;
+    } else {
+        writeln!(output, "{USAGE}")?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("vm-runner-receipt: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
