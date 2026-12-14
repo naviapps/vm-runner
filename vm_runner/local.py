@@ -145,16 +145,20 @@ def validate_tart_paths(members):
     )
 
 
-def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3):
-    """Write selected trees and return the exact archive and member identities."""
+def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=()):
+    """Write trees and named files, returning the exact archive and member identities."""
     output.flush()
     descriptor = output.fileno()
     target = os.fstat(descriptor)
     if not stat.S_ISREG(target.st_mode) or target.st_size or output.tell():
         raise ValueError("Tart archive output must be an empty ordinary file")
+    request = {"trees": trees}
+    files = list(files)
+    if files:
+        request["files"] = files
     result = _tart_extractor().run(
         ["--write-tart-trees-v1", str(maximum_bytes)],
-        input=json.dumps({"trees": trees}, ensure_ascii=False).encode(),
+        input=json.dumps(request, ensure_ascii=False).encode(),
         stdout=output,
         failure="Tart source archive creation failed",
     )
@@ -169,8 +173,10 @@ def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3):
         or not isinstance(states := receipt.get("trees"), list)
         or len(states) != len(trees)
         or any(not isinstance(state, dict) for state in states)
+        or receipt.get("files", {}) != {file["name"]: file["sha256"] for file in files}
     ):
         raise ValueError("Invalid Tart source archive receipt")
+    receipt.setdefault("files", {})
     return receipt
 
 

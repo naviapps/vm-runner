@@ -1,13 +1,15 @@
-//! Write the selected files of local trees directly to a Tart source archive.
+//! Write selected local files directly to a Tart source archive.
 
 use super::writer::TarWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, Kind, MAXIMUM_BYTES, Paths, Result, exact_parts, open_directory,
     open_file_at, open_member_parent,
 };
+use crate::receipt::lower_hex;
 use rustix::fs::{AtFlags, FileType, Mode, Stat, fstat, openat, readlinkat, statat};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -17,6 +19,8 @@ use std::path::{Component, Path, PathBuf};
 #[serde(deny_unknown_fields)]
 struct Request {
     trees: Vec<Tree>,
+    #[serde(default)]
+    files: Vec<AliasedFile>,
 }
 
 #[derive(Deserialize)]
@@ -27,11 +31,21 @@ struct Tree {
     members: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AliasedFile {
+    source: PathBuf,
+    name: String,
+    sha256: String,
+    mode: Option<u32>,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct Archive {
     bytes: u64,
     sha256: String,
     trees: Vec<BTreeMap<String, String>>,
+    files: BTreeMap<String, String>,
 }
 
 fn open_root(path: &Path) -> Result<File> {
@@ -69,8 +83,9 @@ fn write_file(
     archive: &mut TarWriter<impl Write>,
     path: &str,
     parent: &File,
-    name: &str,
+    name: &OsStr,
     before: &Stat,
+    mode: u32,
 ) -> Result<String> {
     let file = open_file_at(parent, name)?;
     if identity(&fstat(&file)?) != identity(before) {
@@ -78,7 +93,7 @@ fn write_file(
     }
     let size = u64::try_from(before.st_size)?;
     let mut content = DigestReader::new(&file, size);
-    archive.file(path, permission_bits(before.st_mode), size, &mut content)?;
+    archive.file(path, mode, size, &mut content)?;
     let digest = content.finish()?;
     if identity(&fstat(&file)?) != identity(before)
         || identity(&statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?) != identity(before)
@@ -86,6 +101,50 @@ fn write_file(
         return Err("Tart tree member changed during capture".into());
     }
     Ok(digest)
+}
+
+fn write_aliased_file(
+    file: AliasedFile,
+    paths: &mut Paths,
+    archive: &mut TarWriter<impl Write>,
+) -> Result<(String, String)> {
+    let AliasedFile {
+        source,
+        name,
+        sha256,
+        mode,
+    } = file;
+    if !lower_hex(&sha256, &[64]) {
+        return Err("Tart source files require a lowercase SHA-256".into());
+    }
+    if mode.is_some_and(|mode| mode > 0o777) {
+        return Err("Tart source file mode must contain only permission bits".into());
+    }
+    let path_error = "Tart source files require canonical absolute paths";
+    let relative = source
+        .as_os_str()
+        .as_encoded_bytes()
+        .strip_prefix(b"/")
+        .ok_or(path_error)?;
+    if relative
+        .split(|byte| *byte == b'/')
+        .any(|part| matches!(part, b"" | b"." | b".."))
+    {
+        return Err(path_error.into());
+    }
+    paths.add(&name, false, Kind::Tar)?;
+    let parent = open_root(source.parent().ok_or(path_error)?)?;
+    let leaf = source.file_name().ok_or(path_error)?;
+    let before = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
+        return Err("Tart source files must be regular files".into());
+    }
+    let mode = mode.unwrap_or_else(|| permission_bits(before.st_mode));
+    let digest = write_file(archive, &name, &parent, leaf, &before, mode)?;
+    if digest != sha256 {
+        return Err("Tart source file SHA-256 does not match the expected digest".into());
+    }
+    Ok((name, digest))
 }
 
 fn write_link(
@@ -144,7 +203,14 @@ fn write_tree(
                 archive.directory(&path, permission_bits(metadata.st_mode))?;
                 continue;
             }
-            FileType::RegularFile => write_file(archive, &path, &parent, leaf, &metadata)?,
+            FileType::RegularFile => write_file(
+                archive,
+                &path,
+                &parent,
+                OsStr::new(leaf),
+                &metadata,
+                permission_bits(metadata.st_mode),
+            )?,
             FileType::Symlink => write_link(archive, &path, &parent, leaf, &metadata)?,
             _ => {
                 return Err(
@@ -172,11 +238,17 @@ pub(crate) fn write(input: impl Read, output: impl Write, limit: u64) -> Result<
         .into_iter()
         .map(|tree| write_tree(tree, &mut paths, &mut archive))
         .collect::<Result<_>>()?;
+    let files = request
+        .files
+        .into_iter()
+        .map(|file| write_aliased_file(file, &mut paths, &mut archive))
+        .collect::<Result<_>>()?;
     let (bytes, sha256) = archive.finish()?;
     Ok(Archive {
         bytes,
         sha256,
         trees,
+        files,
     })
 }
 
@@ -224,6 +296,10 @@ mod tests {
         hex_digest(&Sha256::digest(bytes))
     }
 
+    fn alias(source: &Path, name: &str, sha256: &str) -> Value {
+        json!({"source": source, "name": name, "sha256": sha256})
+    }
+
     #[test]
     fn writes_selected_tree_and_reports_state_of_exact_stream() {
         let root = TestRoot::new();
@@ -257,6 +333,7 @@ mod tests {
         let output = write(plan.as_slice(), &mut captured, 64 * 1024).unwrap();
         assert_eq!(output.bytes, captured.len() as u64);
         assert_eq!(output.sha256, digest(&captured));
+        assert!(output.files.is_empty());
         assert_eq!(
             output.trees,
             vec![
@@ -305,6 +382,118 @@ mod tests {
             Some(b"./run".as_slice())
         );
         assert_eq!(entries[Path::new("manifest.json")].3, b"{}");
+    }
+
+    #[test]
+    fn writes_verified_files_under_selected_names_and_modes() {
+        let root = TestRoot::new();
+        let source = root.0.join("outside-the-prefix");
+        fs::write(&source, b"contents").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o751)).unwrap();
+        let sha256 = digest(b"contents");
+        let mut private = alias(&source, "bundle/private", &sha256);
+        private["mode"] = json!(0o600);
+        let plan = json!({
+            "trees": [tree(&root.0, "bundle", &[])],
+            "files": [private, alias(&source, "bundle/public", &sha256)],
+        });
+        let mut captured = Vec::new();
+        let receipt = write(plan.to_string().as_bytes(), &mut captured, 64 * 1024).unwrap();
+        assert_eq!(receipt.bytes, captured.len() as u64);
+        assert_eq!(receipt.sha256, digest(&captured));
+        assert_eq!(
+            receipt.files,
+            BTreeMap::from([
+                ("bundle/private".into(), sha256.clone()),
+                ("bundle/public".into(), sha256),
+            ]),
+        );
+        let mut archive = tar::Archive::new(Cursor::new(captured));
+        let mut entries = archive.entries().unwrap();
+        assert!(
+            entries
+                .next()
+                .unwrap()
+                .unwrap()
+                .header()
+                .entry_type()
+                .is_dir()
+        );
+        for (name, mode) in [("bundle/private", 0o600), ("bundle/public", 0o751)] {
+            let mut entry = entries.next().unwrap().unwrap();
+            assert_eq!(entry.path().unwrap(), Path::new(name));
+            assert_eq!(entry.header().mode().unwrap(), mode);
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"contents");
+        }
+        assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn rejects_unverified_or_conflicting_file_aliases() {
+        let root = TestRoot::new();
+        let source = root.0.join("blob");
+        fs::write(&source, b"contents").unwrap();
+        let leaf_link = root.0.join("link");
+        symlink(&source, &leaf_link).unwrap();
+        symlink(&root.0, root.0.join("linked-dir")).unwrap();
+        let sha256 = digest(b"contents");
+        let mut privileged = alias(&source, "extra", &sha256);
+        privileged["mode"] = json!(0o4755);
+        let cases = [
+            (
+                alias(&source, "extra", &sha256.to_uppercase()),
+                "lowercase SHA-256",
+            ),
+            (
+                alias(&source, "extra", &digest(b"changed")),
+                "expected digest",
+            ),
+            (privileged, "permission bits"),
+            (
+                alias(&source, "selected/BLOB", &sha256),
+                "ambiguous member names",
+            ),
+            (
+                alias(&source, "selected/blob", &sha256),
+                "unsafe or duplicate member",
+            ),
+            (
+                alias(&source, "selected/blob/leaf", &sha256),
+                "file as a parent",
+            ),
+            (
+                alias(&source, "../extra", &sha256),
+                "exact relative POSIX paths",
+            ),
+            (
+                alias(Path::new("blob"), "extra", &sha256),
+                "canonical absolute paths",
+            ),
+            (
+                alias(&root.0.join("./blob"), "extra", &sha256),
+                "canonical absolute paths",
+            ),
+            (alias(&leaf_link, "extra", &sha256), "regular files"),
+        ];
+        for (file, reason) in cases {
+            let plan = json!({"trees": [tree(&root.0, "selected", &["blob"])], "files": [file]});
+            let error = write(plan.to_string().as_bytes(), io::sink(), 64 * 1024).unwrap_err();
+            assert!(error.to_string().contains(reason), "{file}: {error}");
+        }
+        let through_ancestor = json!({
+            "trees": [],
+            "files": [alias(&root.0.join("linked-dir/blob"), "extra", &sha256)],
+        });
+        assert!(
+            write(
+                through_ancestor.to_string().as_bytes(),
+                io::sink(),
+                64 * 1024
+            )
+            .is_err()
+        );
     }
 
     #[test]

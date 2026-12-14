@@ -940,12 +940,21 @@ class LocalTests(unittest.TestCase):
         (source / "program").chmod(0o700)
         (source / "current").symlink_to("program")
         (source / "receipt.json").write_bytes(b"{}")
+        file_digest = hashlib.sha256(b"{}").hexdigest()
         with tempfile.TemporaryFile() as target:
             receipt = local.write_tart_trees(
                 target,
                 [
                     {"root": str(source), "prefix": "output", "members": ["program", "current"]},
                     {"root": str(source), "prefix": "", "members": ["receipt.json"]},
+                ],
+                files=[
+                    {
+                        "source": str(source / "receipt.json"),
+                        "name": "private/manifest.json",
+                        "sha256": file_digest,
+                        "mode": 0o600,
+                    }
                 ],
             )
             target.seek(0)
@@ -959,13 +968,16 @@ class LocalTests(unittest.TestCase):
                     "program": hashlib.sha256(b"captured executable").hexdigest(),
                     "current": "link:program",
                 },
-                {"receipt.json": hashlib.sha256(b"{}").hexdigest()},
+                {"receipt.json": file_digest},
             ],
         )
+        self.assertEqual(receipt["files"], {"private/manifest.json": file_digest})
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
             self.assertEqual(archive.getmember("output/program").mode, 0o700)
             self.assertEqual(archive.getmember("output/current").linkname, "program")
             self.assertEqual(archive.extractfile("receipt.json").read(), b"{}")
+            self.assertEqual(archive.getmember("private/manifest.json").mode, 0o600)
+            self.assertEqual(archive.extractfile("private/manifest.json").read(), b"{}")
 
     def test_tart_collection_requires_the_host_companion_before_creating_the_vm(self):
         legacy = self.root / "legacy-helper"
