@@ -1271,8 +1271,10 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_tart_preserves_tracked_framework_link_topology_and_link_hashes(self):
         root, links = self.framework()
-        _, receipt = self.verify()
+        with patch.object(workspace, "_check_links", wraps=workspace._check_links) as check_links:
+            _, receipt = self.verify()
         source = receipt["workspace"]["source"]
+        check_links.assert_called_once_with(source["files"])
         self.assertFalse(source["dirty"])
         self.assertEqual(source["archive"]["omittedLinks"], [])
         with tarfile.open(fileobj=io.BytesIO(self.uploads[0])) as archive:
@@ -1294,6 +1296,24 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(os.readlink(copied / name), target)
         self.assertEqual((copied / "Headers/f.h").read_bytes(), (root / "Headers/f.h").read_bytes())
         self.assertEqual((copied / "F").read_bytes(), (root / "F").read_bytes())
+
+    def test_tart_rejects_changed_archive_link_before_vm_construction(self):
+        self.framework()
+        addfile = tarfile.TarFile.addfile
+
+        def replace_link(archive, member, fileobj=None):
+            if member.name == "source/Artifacts/F.framework/F":
+                member = copy.copy(member)
+                member.linkname = "Versions/Current/Headers/f.h"
+            return addfile(archive, member, fileobj)
+
+        with (
+            patch.object(tarfile.TarFile, "addfile", replace_link),
+            self.assertRaisesRegex(ValueError, "Source archive link changed"),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
+        self.assertEqual(self.events, [])
 
     def test_windows_omits_only_framework_links_and_records_exact_omissions(self):
         _, links = self.framework()

@@ -159,7 +159,6 @@ def _capture(root, destination, maximum_bytes, *, confirmation_state=None):
                 size += record["bytes"]
     finally:
         os.close(descriptor)
-    _check_links(files)
     observed = _state(root)
     if initial_state != observed:
         raise ValueError("Git selection changed while capturing source")
@@ -178,6 +177,7 @@ def _verified_capture(root, destination, maximum_bytes):
             record["gitBlob"] = files[name]["gitBlob"]
     if provenance != confirmation:
         raise ValueError("Source changed while snapshotting; retry with a stable workspace")
+    _check_links(files)
     # Both scans checked the same commit. Read its immutable tree once.
     committed = {}
     for entry in _git(root, "ls-tree", "-r", "-z", provenance["commit"]).split(b"\0"):
@@ -341,10 +341,9 @@ def _payload(source, archive_file, windows, maximum_bytes, files, selection, omi
             metadata.size, metadata.mode = len(selection), 0o600
             archive.addfile(_tar_metadata(metadata), io.BytesIO(selection))
         archive_file.seek(0)
-        expected_files = files | {SOURCE_FILES_NAME: {}}
         with tarfile.open(fileobj=archive_file, mode="r:") as archive:
             paths = TarPathTree(label="Source archive")
-            entries, expanded_size = {}, 0
+            entries, expanded_size = set(), 0
             for member in archive:
                 directory = member.isdir()
                 if not (member.isfile() or directory or member.issym()):
@@ -365,13 +364,14 @@ def _payload(source, archive_file, windows, maximum_bytes, files, selection, omi
                         raise ValueError("Source file selection metadata changed")
                 else:
                     _safe_name(name)
-                entries[name] = {"link": member.linkname} if member.issym() else {}
-                if name not in expected_files or member.issym() != ("link" in expected_files[name]):
-                    raise ValueError("Source archive differs from snapshot")
-                if member.issym() and member.linkname != files[name]["link"]:
-                    raise ValueError("Source archive link changed")
-            _check_links(entries)
-            if entries.keys() != expected_files.keys() or expanded_size > maximum_bytes:
+                    expected = files.get(name)
+                    if expected is None or member.issym() != ("link" in expected):
+                        raise ValueError("Source archive differs from snapshot")
+                    if member.issym() and member.linkname != expected["link"]:
+                        raise ValueError("Source archive link changed")
+                entries.add(name)
+            # Matching names and link targets preserve the validated source topology.
+            if entries != files.keys() | {SOURCE_FILES_NAME} or expanded_size > maximum_bytes:
                 raise ValueError("Expanded source archive exceeds size limit")
     size = os.fstat(archive_file.fileno()).st_size
     if size > maximum_bytes:
