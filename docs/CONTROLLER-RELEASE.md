@@ -16,10 +16,11 @@ and job data outside the release archive.
 
 ## Stage and identify the release
 
-Build a wheel from a [reviewed full commit](../README.md#build-distributions).
-Keep its SHA-256 with the commit. On the execution host, set `wheel` to its
-absolute path, `wheel_sha256` to the reviewed digest, `commit` to the full
-commit ID, and `config` to the absolute path of the private host configuration.
+Build the wheel and host companion from a [reviewed full commit](../README.md#build-distributions).
+Keep their SHA-256 digests with the commit. On the execution host, set `wheel`
+and `host_companion` to their absolute paths, `wheel_sha256` and `host_companion_sha256`
+to the reviewed digests, `commit` to the full commit ID, and `config` to the absolute
+path of the private host configuration.
 Use the same Python version as the verified runtime.
 
 ```sh
@@ -30,9 +31,11 @@ release="$releases/$commit"
 launch_dir="$HOME/Library/LaunchAgents"
 mkdir -p "$releases" "$launch_dir" "$HOME/Library/Logs/vm-runner"
 printf '%s  %s\n' "$wheel_sha256" "$wheel" | shasum -a 256 -c -
+printf '%s  %s\n' "$host_companion_sha256" "$host_companion" | shasum -a 256 -c -
 mkdir "$release"
 python3 -m venv "$release"
 "$release/bin/python" -m pip install --no-index --no-deps "$wheel"
+install -m 755 "$host_companion" "$release/bin/vm-runner-receipt"
 "$release/bin/vm-runner" --config "$config" preflight --config-only
 controller_fingerprint=$("$release/bin/python" -I -B -c \
   'from vm_runner.state import controller_fingerprint; print(controller_fingerprint())')
@@ -45,7 +48,7 @@ live_plist="$launch_dir/$launch_label.plist"
 ```
 
 Keep each installed environment at the path used to generate its launch agent.
-Record the wheel digest and installed fingerprint. The service runs with the
+Record the wheel and companion digests and the installed fingerprint. The service runs with the
 selected interpreter, disables bytecode writes, and records the same fingerprint
 with each job.
 

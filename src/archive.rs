@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
-use std::io::{self, BufReader, Read, Take, Write};
+use std::io::{self, BufReader, Read, Seek, Take, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use unicode_normalization::UnicodeNormalization;
@@ -442,21 +442,22 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
     Ok(())
 }
 
-fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) -> Result<Digests> {
-    let invalid = |error| Kind::Zip.invalid_archive(error);
-    let mut archive = ZipArchive::new(reader).map_err(invalid)?;
+fn visit_windows_zip<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    invalid: impl Fn(zip::result::ZipError) -> String,
+    mut visit: impl FnMut(usize, &str, bool, zip::CompressionMethod) -> Result<()>,
+) -> Result<()> {
     if archive.has_duplicate_names() {
         return Err("Duplicate Windows source archive path".into());
     }
     if archive.len() > MAXIMUM_ZIP_ENTRIES {
         return Err("Source archive has too many entries".into());
     }
-    archive.validate_header_consistency().map_err(invalid)?;
+    archive.validate_header_consistency().map_err(&invalid)?;
     let mut paths = Paths::default();
     let mut total = 0u64;
-    let mut selected = Vec::new();
     for index in 0..archive.len() {
-        let entry = archive.by_index_raw(index).map_err(invalid)?;
+        let entry = archive.by_index_raw(index).map_err(&invalid)?;
         // VM Runner archives have one spelling per member, directly in the ZIP header.
         if entry
             .extra_data_fields()
@@ -464,7 +465,7 @@ fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) 
         {
             return Err("Windows artifact members require exact relative POSIX paths".into());
         }
-        let raw_name = entry.name().map_err(invalid)?;
+        let raw_name = entry.name().map_err(&invalid)?;
         let directory = raw_name.ends_with('/');
         let name = raw_name.strip_suffix('/').unwrap_or(&raw_name);
         let attributes = entry.external_attributes();
@@ -478,19 +479,56 @@ fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) 
         if total > MAXIMUM_BYTES {
             return Err("Expanded source archive exceeds size limit".into());
         }
-        if requested.contains(name) {
-            if directory {
-                return Err("Expected a regular Windows artifact member".into());
-            }
-            if !matches!(
-                entry.compression(),
-                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-            ) {
-                return Err("Unsupported retained Windows artifact compression".into());
-            }
-            selected.push((name.to_owned(), index));
-        }
+        visit(index, name, directory, entry.compression())?;
     }
+    Ok(())
+}
+
+pub(super) fn validate_windows_source_zip(file: File, reserved: &[String]) -> Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !(1..=MAXIMUM_BYTES).contains(&metadata.len()) {
+        return Err("Expected a bounded ordinary Windows source ZIP".into());
+    }
+    let invalid = |error| format!("Invalid Windows source ZIP: {error}");
+    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(invalid)?;
+    visit_windows_zip(&mut archive, invalid, |_, name, _, _| {
+        let root = name
+            .split('/')
+            .next()
+            .expect("validated relative member path");
+        if reserved
+            .iter()
+            .any(|reserved| case_fold(root.chars()).eq(reserved.chars()))
+        {
+            return Err("Source archive collides with a workspace ownership record".into());
+        }
+        Ok(())
+    })
+}
+
+fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) -> Result<Digests> {
+    let invalid = |error| Kind::Zip.invalid_archive(error);
+    let mut archive = ZipArchive::new(reader).map_err(invalid)?;
+    let mut selected = Vec::new();
+    visit_windows_zip(
+        &mut archive,
+        invalid,
+        |index, name, directory, compression| {
+            if requested.contains(name) {
+                if directory {
+                    return Err("Expected a regular Windows artifact member".into());
+                }
+                if !matches!(
+                    compression,
+                    zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+                ) {
+                    return Err("Unsupported retained Windows artifact compression".into());
+                }
+                selected.push((name.to_owned(), index));
+            }
+            Ok(())
+        },
+    )?;
     let mut found = Digests::new();
     for (name, index) in selected {
         let entry = archive.by_index(index).map_err(invalid)?;

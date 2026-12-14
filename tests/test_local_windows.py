@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from tests._parallels_fixtures import guest_inspection, sealed_policy
+from tests._receipt_fixture import receipt_binary
 from vm_runner import (
     local,
     local_windows,
@@ -112,6 +113,7 @@ class WindowsIdentityValidationTests(unittest.TestCase):
 
 class WindowsSessionTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -267,6 +269,8 @@ class WindowsSessionTests(unittest.TestCase):
     def test_unsafe_oversized_or_protocol_colliding_source_never_reaches_guest(self):
         for name in (
             "../escape",
+            "./alias",
+            "inside//alias",
             "C:/escape",
             "inside\\escape",
             "LEASE.JSON",
@@ -385,9 +389,7 @@ class WindowsSessionTests(unittest.TestCase):
             source.read.side_effect = read
             with (
                 patch.object(Path, "open", opening),
-                patch.object(
-                    local_windows, "windows_zip_members", wraps=local_windows.windows_zip_members
-                ) as validate,
+                patch.object(local_windows, "_validate_source_zip") as validate,
                 self.assertRaisesRegex(TimeoutError, "deadline"),
             ):
                 self.session.upload_archive(self.payload, timeout=300)
@@ -396,16 +398,16 @@ class WindowsSessionTests(unittest.TestCase):
         self.vm.powershell.assert_not_called()
 
     def test_upload_deadline_expires_during_zip_preflight(self):
-        original_members = local_windows.windows_zip_members
+        original_run = local._ArchiveTool.run
         with patch.object(local_windows.time, "monotonic", return_value=0) as clock:
 
-            def validate(archive, **options):
-                members = original_members(archive, **options)
+            def validate(tool, arguments, **options):
+                result = original_run(tool, arguments, **options)
                 clock.return_value = 301
-                return members
+                return result
 
             with (
-                patch.object(local_windows, "windows_zip_members", side_effect=validate),
+                patch.object(local._ArchiveTool, "run", validate),
                 patch.object(self.session, "_initialize") as initialize,
                 self.assertRaisesRegex(TimeoutError, "deadline"),
             ):
@@ -414,16 +416,16 @@ class WindowsSessionTests(unittest.TestCase):
         self.vm.powershell.assert_not_called()
 
     def test_upload_deadline_retains_preflight_elapsed_time(self):
-        original_members = local_windows.windows_zip_members
+        original_run = local._ArchiveTool.run
         with patch.object(local_windows.time, "monotonic", return_value=0) as clock:
 
-            def validate(archive, **options):
-                members = original_members(archive, **options)
+            def validate(tool, arguments, **options):
+                result = original_run(tool, arguments, **options)
                 clock.return_value = 7
-                return members
+                return result
 
             with (
-                patch.object(local_windows, "windows_zip_members", side_effect=validate),
+                patch.object(local._ArchiveTool, "run", validate),
                 patch.object(self.session, "_initialize") as initialize,
             ):
                 self.session.upload_archive(self.payload, timeout=10)

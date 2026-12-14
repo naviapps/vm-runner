@@ -12,6 +12,7 @@ from pathlib import Path, PureWindowsPath
 from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import guest_inspection, sealed_policy
+from tests._receipt_fixture import receipt_binary
 from vm_runner import windows_local_guest, windows_runner_guest
 from vm_runner.local_windows import _ValidatedSource
 from vm_runner.parallels import (
@@ -28,6 +29,7 @@ from vm_runner.parallels import (
 
 class ParallelsTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.profile = {

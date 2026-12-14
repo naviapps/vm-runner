@@ -114,7 +114,7 @@ class _ArchiveTool:
         return result
 
 
-def _archive_tool():
+def _archive_tool(*, timeout=5):
     path = Path(
         os.environ.get("VM_RUNNER_RECEIPT_BIN", Path(sys.executable).with_name("vm-runner-receipt"))
     )
@@ -126,7 +126,7 @@ def _archive_tool():
     result = subprocess.run(
         [path, "--tart-extractor-protocol"],
         capture_output=True,
-        timeout=5,
+        timeout=min(timeout, 5),
         check=False,
     )
     if result.returncode or result.stdout.strip() != b"6":

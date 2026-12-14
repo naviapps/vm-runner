@@ -14,7 +14,7 @@ from functools import partial
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO, Callable
 
-from .archive_paths import MAXIMUM_BYTES, windows_zip_members
+from .archive_paths import MAXIMUM_BYTES
 from .artifacts import TRANSFER_BYTES, copy_with_digest
 from .guest_environment import (
     environment_values,
@@ -72,21 +72,24 @@ class _ValidatedSource:
             self._check()
 
 
-@contextmanager
-def _open_source_zip(snapshot, *, deadline=None):
-    if deadline is not None:
-        _upload_remaining(deadline)
-    with zipfile.ZipFile(snapshot) as archive:
-        windows_zip_members(archive, reserved_roots=SOURCE_RECORDS)
+def _validate_source_zip(snapshot, *, deadline=None):
+    from .local import _archive_tool
+
+    snapshot.seek(0)
+    try:
+        tool = _archive_tool(timeout=_upload_remaining(deadline) if deadline is not None else 5)
+        tool.run(
+            ["--validate-windows-source-zip-v1", *sorted(SOURCE_RECORDS)],
+            stdin=snapshot,
+            timeout=_upload_remaining(deadline) if deadline is not None else 30,
+            failure="Invalid Windows source ZIP",
+        )
         if deadline is not None:
             _upload_remaining(deadline)
-        yield archive
-
-
-def _validate_source_zip(snapshot, *, deadline=None):
-    with _open_source_zip(snapshot, deadline=deadline):
-        pass
-    snapshot.seek(0)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("Source archive preflight exceeded its deadline") from None
+    finally:
+        snapshot.seek(0)
 
 
 @contextmanager
@@ -142,7 +145,8 @@ def prepare_owned_source_archive(payload):
         size, digest = copy_with_digest(stream, None, maximum_bytes=MAXIMUM_BYTES)
         if size != initial.st_size:
             raise ValueError("Owned Windows source archive changed after opening")
-        with _open_source_zip(stream) as archive:
+        _validate_source_zip(stream)
+        with zipfile.ZipFile(stream) as archive:
             check()
             yield archive, _ValidatedSource(stream, size, digest, check)
 

@@ -455,6 +455,9 @@ and tools roots separate and non-nested. Validate the source manifest and depend
 revisions before calling the API. The project's `checks.py` returns nonzero when
 its acceptance criteria fail.
 
+Install the [matching host companion](../README.md#install) and prepare the job's
+source ZIP in a private directory. Open the prepared archive before acquiring a VM lease.
+
 ```sh
 python3 - /absolute/path/to/local.toml windows-11 \
   /absolute/path/to/validated-source.zip /absolute/path/to/results <<'PY'
@@ -462,6 +465,7 @@ import sys
 from pathlib import Path, PureWindowsPath
 from vm_runner.config import load
 from vm_runner.local import execute_job
+from vm_runner.local_windows import prepare_owned_source_archive
 
 config_path, profile_name, archive, output = sys.argv[1:]
 configuration = load(config_path)
@@ -471,7 +475,7 @@ if profile["provider"] != "parallels":
 payload, results = Path(archive), Path(output)
 
 def operation(session):
-    session.upload_archive(payload, timeout=300)
+    session.upload_archive(source, timeout=300)
     python = profile["python"]
     session.execute(
         [python, str(PureWindowsPath(session.guest) / "checks.py"), "--results", session.artifacts],
@@ -484,10 +488,11 @@ def collect(session):
     session.collect_artifacts()
     # Add source-owned artifact/summary assertions here when required.
 
-directory, receipt = execute_job(
-    configuration["host"], profile, results, operation, collect=collect,
-    context={"description": "caller-owned local native acceptance"},
-)
+with prepare_owned_source_archive(payload) as (_, source):
+    directory, receipt = execute_job(
+        configuration["host"], profile, results, operation, collect=collect,
+        context={"description": "caller-owned local native acceptance"},
+    )
 print(directory)
 raise SystemExit(receipt["exitCode"])
 PY
@@ -496,7 +501,7 @@ PY
 Windows session methods:
 
 - `upload_archive(path, timeout=300)` validates a private copy of the caller's ZIP
-  before transfer. When the caller created a fresh ZIP in a private directory for
+  with the Rust host companion before transfer. When the caller created a fresh ZIP in a private directory for
   the job, `vm_runner.local_windows.prepare_owned_source_archive(path)` opens and
   validates it in place. Inside that context, inspect the returned ZIP and pass
   its prepared source to `upload_archive`. The prepared source provides

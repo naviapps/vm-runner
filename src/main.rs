@@ -5,6 +5,7 @@ use receipt::Location;
 use serde_json::Value;
 use std::error::Error;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -232,6 +233,17 @@ fn run() -> Check<()> {
                 return Err("--validate-tart-paths-v1 takes no arguments".into());
             }
             return archive::validate_tart_paths(io::stdin().lock());
+        }
+        Some("--validate-windows-source-zip-v1") => {
+            let reserved = arguments
+                .skip(1)
+                .map(|name| {
+                    name.into_string()
+                        .map_err(|_| "Reserved Windows ZIP name is not UTF-8")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let input = File::from(rustix::io::dup(io::stdin())?);
+            return archive::validate_windows_source_zip(input, &reserved);
         }
         _ => {}
     }

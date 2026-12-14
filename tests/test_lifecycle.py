@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from tests._receipt_fixture import receipt_binary
 from vm_runner.__main__ import launch_agent
 from vm_runner.config import load, match_profile, run_label
 from vm_runner.controller import (
@@ -35,6 +36,7 @@ from vm_runner.vm import StorageUnavailable, TartExecutableError
 
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
