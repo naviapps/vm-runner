@@ -1,6 +1,8 @@
 //! Pack workspace TARs, inspect retained archives, and safely extract Tart artifacts.
 
+pub(super) mod trees;
 pub(super) mod workspace;
+mod writer;
 
 use caseless::Caseless;
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};

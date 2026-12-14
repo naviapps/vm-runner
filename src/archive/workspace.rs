@@ -1,20 +1,18 @@
 //! Write the verified source inventory to the private Tart upload stream.
 
+use super::writer::TarWriter;
 use super::{
-    DIRECTORY_FLAGS, DigestReader, Kind, MAXIMUM_BYTES, Paths, Result, hex_digest, open_directory,
-    open_member, open_member_parent,
+    DIRECTORY_FLAGS, DigestReader, Kind, MAXIMUM_BYTES, Paths, Result, open_directory, open_member,
+    open_member_parent,
 };
 use rustix::fs::{Mode, openat, readlinkat};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use tar::{Builder, EntryType, Header};
 
 const SELECTION_NAME: &str = ".vm-runner-source-files.json";
-const SOURCE_MTIME: u64 = 946_684_800; // 2000-01-01 UTC, representable in ZIP.
 
 #[derive(Deserialize)]
 struct Request {
@@ -34,40 +32,6 @@ struct CapturedMember {
 struct Selection {
     version: u8,
     files: Vec<String>,
-}
-
-struct BoundedWriter<W> {
-    output: W,
-    limit: u64,
-    bytes: u64,
-    digest: Sha256,
-}
-
-impl<W: Write> Write for BoundedWriter<W> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() as u64 > self.limit - self.bytes {
-            return Err(io::Error::other("Source archive exceeds size limit"));
-        }
-        let count = self.output.write(data)?;
-        self.bytes += count as u64;
-        self.digest.update(&data[..count]);
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
-    }
-}
-
-fn header(kind: EntryType, mode: u32, size: u64) -> Header {
-    let mut header = Header::new_ustar();
-    header.set_entry_type(kind);
-    header.set_mode(mode);
-    header.set_size(size);
-    header.set_uid(0);
-    header.set_gid(0);
-    header.set_mtime(SOURCE_MTIME);
-    header
 }
 
 pub(crate) fn write(
@@ -96,20 +60,13 @@ pub(crate) fn write(
     }
 
     let root = open_directory(source)?;
-    let mut archive = Builder::new(BoundedWriter {
-        output,
-        limit,
-        bytes: 0,
-        digest: Sha256::new(),
-    });
-    let mut directory = header(EntryType::Directory, root.metadata()?.mode() & 0o7777, 0);
-    archive.append_data(&mut directory, "source", io::empty())?;
+    let mut archive = TarWriter::new(output, limit);
+    archive.directory("source", root.metadata()?.mode() & 0o7777)?;
     for name in directories {
         let (parent, leaf) = open_member_parent(&root, name)?;
         let mode = openat(&parent, leaf, DIRECTORY_FLAGS, Mode::empty())?;
         let mode = std::fs::File::from(mode).metadata()?.mode() & 0o7777;
-        let mut directory = header(EntryType::Directory, mode, 0);
-        archive.append_data(&mut directory, format!("source/{name}"), io::empty())?;
+        archive.directory(&format!("source/{name}"), mode)?;
     }
 
     for (name, captured) in files {
@@ -120,22 +77,7 @@ pub(crate) fn write(
             if captured.mode != "120000" || target.as_bytes() != actual.as_bytes() {
                 return Err("Source archive link changed".into());
             }
-            let mut link = header(EntryType::Symlink, 0o777, 0);
-            if target.len() <= 100 {
-                link.set_link_name_literal(target.as_bytes())?;
-                archive.append_data(&mut link, archive_path, io::empty())?;
-            } else {
-                // Keep both names in one PAX header for native TAR readers.
-                archive.append_pax_extensions([
-                    ("path", archive_path.as_bytes()),
-                    ("linkpath", target.as_bytes()),
-                ])?;
-                link.set_path("source/pax-link")?;
-                // BSD tar needs a nonempty legacy field before applying linkpath.
-                link.set_link_name_literal(b".")?;
-                link.set_cksum();
-                archive.append(&link, io::empty())?;
-            }
+            archive.link(&archive_path, target.as_bytes())?;
         } else {
             let mode = match captured.mode.as_str() {
                 "100644" => 0o644,
@@ -151,21 +93,18 @@ pub(crate) fn write(
                 return Err("Source archive file metadata changed".into());
             }
             let mut content = DigestReader::new(file, captured.bytes);
-            let mut entry = header(EntryType::Regular, mode, captured.bytes);
-            archive.append_data(&mut entry, archive_path, &mut content)?;
+            archive.file(&archive_path, mode, captured.bytes, &mut content)?;
             if content.finish()? != captured.sha256 {
                 return Err("Source archive file contents changed".into());
             }
         }
     }
 
-    let mut entry = header(EntryType::Regular, 0o600, selection.len() as u64);
-    archive.append_data(
-        &mut entry,
-        format!("source/{SELECTION_NAME}"),
+    archive.file(
+        &format!("source/{SELECTION_NAME}"),
+        0o600,
+        selection.len() as u64,
         selection.as_bytes(),
     )?;
-    let mut writer = archive.into_inner()?;
-    writer.flush()?;
-    Ok((writer.bytes, hex_digest(&writer.digest.finalize())))
+    archive.finish()
 }

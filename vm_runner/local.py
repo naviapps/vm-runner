@@ -7,6 +7,7 @@ never imports a product or treats a successful guest command as product acceptan
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -142,6 +143,35 @@ def validate_tart_paths(members):
         timeout=30,
         failure="Invalid Tart archive member paths",
     )
+
+
+def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3):
+    """Write selected trees and return the exact archive and member identities."""
+    output.flush()
+    descriptor = output.fileno()
+    target = os.fstat(descriptor)
+    if not stat.S_ISREG(target.st_mode) or target.st_size or output.tell():
+        raise ValueError("Tart archive output must be an empty ordinary file")
+    result = _tart_extractor().run(
+        ["--write-tart-trees-v1", str(maximum_bytes)],
+        input=json.dumps({"trees": trees}, ensure_ascii=False).encode(),
+        stdout=output,
+        failure="Tart source archive creation failed",
+    )
+    receipt = json.loads(result.stderr)
+    if (
+        not isinstance(receipt, dict)
+        or type(size := receipt.get("bytes")) is not int
+        or not 0 < size <= maximum_bytes
+        or size != os.fstat(descriptor).st_size
+        or not isinstance(digest := receipt.get("sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or not isinstance(states := receipt.get("trees"), list)
+        or len(states) != len(trees)
+        or any(not isinstance(state, dict) for state in states)
+    ):
+        raise ValueError("Invalid Tart source archive receipt")
+    return receipt
 
 
 def _receipt_error(error, stage):

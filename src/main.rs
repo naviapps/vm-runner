@@ -195,6 +195,24 @@ fn run() -> Check<()> {
             )?;
             return Ok(());
         }
+        Some("--write-tart-trees-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [limit] = args.as_slice() else {
+                return Err("--write-tart-trees-v1 requires MAXIMUM_BYTES".into());
+            };
+            let limit = limit
+                .to_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|limit| *limit > 0)
+                .ok_or("Invalid tree TAR size limit")?;
+            let archive = archive::trees::write(
+                io::stdin().lock(),
+                BufWriter::new(io::stdout().lock()),
+                limit,
+            )?;
+            writeln!(io::stderr().lock(), "{}", serde_json::to_string(&archive)?)?;
+            return Ok(());
+        }
         Some("--validate-tart-paths-v1") => {
             if arguments.count() != 1 {
                 return Err("--validate-tart-paths-v1 takes no arguments".into());

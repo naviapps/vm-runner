@@ -934,6 +934,39 @@ class LocalTests(unittest.TestCase):
                 session.collect_tar(["/usr/bin/tar", "-cf", "-"], root=root)
         session.vm.execute_chunks.assert_not_called()
 
+    def test_tart_writer_seals_selected_trees_and_reports_emitted_bytes(self):
+        source = self.root.resolve()
+        (source / "program").write_bytes(b"captured executable")
+        (source / "program").chmod(0o700)
+        (source / "current").symlink_to("program")
+        (source / "receipt.json").write_bytes(b"{}")
+        with tempfile.TemporaryFile() as target:
+            receipt = local.write_tart_trees(
+                target,
+                [
+                    {"root": str(source), "prefix": "output", "members": ["program", "current"]},
+                    {"root": str(source), "prefix": "", "members": ["receipt.json"]},
+                ],
+            )
+            target.seek(0)
+            data = target.read()
+        self.assertEqual(receipt["bytes"], len(data))
+        self.assertEqual(receipt["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(
+            receipt["trees"],
+            [
+                {
+                    "program": hashlib.sha256(b"captured executable").hexdigest(),
+                    "current": "link:program",
+                },
+                {"receipt.json": hashlib.sha256(b"{}").hexdigest()},
+            ],
+        )
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            self.assertEqual(archive.getmember("output/program").mode, 0o700)
+            self.assertEqual(archive.getmember("output/current").linkname, "program")
+            self.assertEqual(archive.extractfile("receipt.json").read(), b"{}")
+
     def test_tart_collection_requires_the_host_companion_before_creating_the_vm(self):
         legacy = self.root / "legacy-helper"
         legacy.write_text('#!/bin/sh\nprintf "0\\n"\n')
