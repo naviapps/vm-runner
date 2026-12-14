@@ -5,7 +5,7 @@ use receipt::Location;
 use serde_json::Value;
 use std::error::Error;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -157,7 +157,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("3");
+            println!("4");
             return Ok(());
         }
         Some("--extract-tart-v1") => {
@@ -172,20 +172,27 @@ fn run() -> Check<()> {
                 .ok_or("Invalid guest artifact size limit")?;
             return archive::extract_tart(Path::new(archive), Path::new(staging), root, limit);
         }
-        Some("--inspect-tart-workspace-v1") => {
-            let mut args = arguments.skip(1);
-            let limit = args
-                .next()
-                .and_then(|limit| limit.to_str()?.parse::<u64>().ok())
+        Some("--write-tart-workspace-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [source, limit] = args.as_slice() else {
+                return Err("--write-tart-workspace-v1 requires SOURCE MAXIMUM_BYTES".into());
+            };
+            let limit = limit
+                .to_str()
+                .and_then(|value| value.parse::<u64>().ok())
                 .filter(|limit| (1..=archive::MAXIMUM_BYTES).contains(limit))
                 .ok_or("Invalid workspace TAR size limit")?;
-            if args.next().is_some() {
-                return Err("--inspect-tart-workspace-v1 requires MAXIMUM_BYTES".into());
-            }
-            let file = rustix::io::dup(io::stdin())?.into();
-            let summary = archive::inspect_workspace_tar(file, limit)?;
-            serde_json::to_writer(io::stdout().lock(), &summary)?;
-            println!();
+            let (bytes, sha256) = archive::workspace::write(
+                Path::new(source),
+                io::stdin().lock(),
+                BufWriter::new(io::stdout().lock()),
+                limit,
+            )?;
+            writeln!(
+                io::stderr().lock(),
+                "{}",
+                serde_json::json!({ "bytes": bytes, "sha256": sha256 })
+            )?;
             return Ok(());
         }
         Some("--validate-tart-paths-v1") => {

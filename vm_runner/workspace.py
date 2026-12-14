@@ -7,13 +7,11 @@ following them. Each invocation captures new bytes and executes a new job.
 
 import copy
 import hashlib
-import io
 import json
 import os
 import re
 import stat
 import sys
-import tarfile
 import tempfile
 import zipfile
 from contextlib import ExitStack, suppress
@@ -320,8 +318,21 @@ class _HashingWriter:
 
 
 def _payload(source, archive_file, maximum_bytes, files, selection, omitted, tart_extractor):
-    writer = _HashingWriter(archive_file)
-    if tart_extractor is None:
+    if tart_extractor is not None:
+        result = tart_extractor.run(
+            ["--write-tart-workspace-v1", source, str(maximum_bytes)],
+            input=json.dumps(
+                {"files": files, "selection": selection.decode()}, ensure_ascii=False
+            ).encode(),
+            stdout=archive_file,
+            failure="Tart source archive creation failed",
+        )
+        receipt = json.loads(result.stderr)
+        size, digest = receipt["bytes"], receipt["sha256"]
+        if size != os.fstat(archive_file.fileno()).st_size:
+            raise ValueError("Tart source archive size differs from its receipt")
+    else:
+        writer = _HashingWriter(archive_file)
         with zipfile.ZipFile(writer, "w", zipfile.ZIP_DEFLATED) as archive:
             for name in sorted(files.keys() - set(omitted)):
                 archive.write(source / name, name)
@@ -335,41 +346,11 @@ def _payload(source, archive_file, maximum_bytes, files, selection, omitted, tar
                 or archive.read(SOURCE_FILES_NAME) != selection
             ):
                 raise ValueError("Source file selection metadata changed")
-    else:
-        with tarfile.open(fileobj=writer, mode="w|", bufsize=TRANSFER_BYTES) as archive:
-            archive.add(source, arcname="source", recursive=True, filter=_tar_metadata)
-            metadata = tarfile.TarInfo("source/" + SOURCE_FILES_NAME)
-            metadata.size, metadata.mode = len(selection), 0o600
-            archive.addfile(_tar_metadata(metadata), io.BytesIO(selection))
-    size = os.fstat(archive_file.fileno()).st_size
+        size, digest = os.fstat(archive_file.fileno()).st_size, writer.digest.hexdigest()
     if size > maximum_bytes:
         raise ValueError("Source archive exceeds size limit")
-    if tart_extractor is not None:
-        archive_file.seek(0)
-        observed = json.loads(
-            tart_extractor.run(
-                ["--inspect-tart-workspace-v1", str(maximum_bytes)],
-                stdin=archive_file,
-                failure="Tart source archive validation failed",
-            )
-        )
-        if observed["selectionSHA256"] != hashlib.sha256(selection).hexdigest():
-            raise ValueError("Source file selection metadata changed")
-        entries = observed["files"]
-        if entries.keys() != files.keys():
-            raise ValueError("Source archive differs from snapshot")
-        if any(entries[name] != info.get("link") for name, info in files.items()):
-            raise ValueError("Source archive link changed")
     archive_file.seek(0)
-    return size, writer.digest.hexdigest()
-
-
-def _tar_metadata(member):
-    member.uid = member.gid = 0
-    # Use a deterministic ZIP-compatible date (2000-01-01 UTC) for repackaged source.
-    member.mtime = 946684800
-    member.uname = member.gname = ""
-    return member
+    return size, digest
 
 
 def verify_workspace(

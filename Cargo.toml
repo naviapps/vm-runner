@@ -10,7 +10,7 @@ description = "Verify retained VM Runner receipts and artifacts"
 [dependencies]
 caseless = "0.2.2"
 rustix = { version = "1.1.6", features = ["fs"] }
-serde = "1.0.228"
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.1"
 tar = { version = "0.4.46", default-features = false }

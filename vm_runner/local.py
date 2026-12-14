@@ -82,10 +82,10 @@ class _TartExtractor:
         if _extractor_digest(self.path) != self.sha256:
             raise ValueError("Tart artifact extractor changed after preflight")
 
-    def run(self, arguments, *, failure, **options):
+    def run(self, arguments, *, failure, stdout=subprocess.PIPE, **options):
         self.verify()
         result = subprocess.run(
-            [self.path, *arguments], capture_output=True, check=False, **options
+            [self.path, *arguments], stdout=stdout, stderr=subprocess.PIPE, check=False, **options
         )
         self.verify()
         if result.returncode:
@@ -93,7 +93,7 @@ class _TartExtractor:
                 result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
             )
             raise ValueError(diagnostic or failure)
-        return result.stdout
+        return result
 
 
 def _tart_extractor():
@@ -111,7 +111,7 @@ def _tart_extractor():
         timeout=5,
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"3":
+    if result.returncode or result.stdout.strip() != b"4":
         raise ValueError(f"{hint}: incompatible Tart archive protocol")
     extractor.verify()
     return extractor

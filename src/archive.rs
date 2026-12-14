@@ -1,4 +1,6 @@
-//! Inspect workspace TARs and retained archives, and safely extract Tart artifacts.
+//! Pack workspace TARs, inspect retained archives, and safely extract Tart artifacts.
+
+pub(super) mod workspace;
 
 use caseless::Caseless;
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
@@ -49,12 +51,12 @@ pub(super) fn file_identity(metadata: &Metadata) -> impl PartialEq {
     )
 }
 
-fn open_member(root: &File, name: &str) -> io::Result<File> {
+fn open_member_parent<'a>(root: &File, name: &'a str) -> io::Result<(File, &'a str)> {
     let mut parts = name.split('/').peekable();
     let mut parent = root.try_clone()?;
     while let Some(part) = parts.next() {
         if parts.peek().is_none() {
-            return open_file_at(&parent, part);
+            return Ok((parent, part));
         }
         parent = openat(&parent, part, DIRECTORY_FLAGS, Mode::empty())?.into();
     }
@@ -62,6 +64,11 @@ fn open_member(root: &File, name: &str) -> io::Result<File> {
         io::ErrorKind::InvalidInput,
         "missing member name",
     ))
+}
+
+fn open_member(root: &File, name: &str) -> io::Result<File> {
+    let (parent, leaf) = open_member_parent(root, name)?;
+    open_file_at(&parent, leaf)
 }
 
 struct DigestReader<R> {
@@ -236,21 +243,12 @@ fn valid_windows_part(part: &str) -> bool {
         )
 }
 
-enum TartArchive<'a> {
-    Workspace,
-    Artifacts(Option<&'a str>),
-}
-
 fn read_tar<'a, R: Read + 'a>(
     entries: io::Result<tar::Entries<'a, R>>,
-    input: TartArchive<'_>,
+    expected_root: Option<&str>,
     mut consume: impl FnMut(&str, &mut tar::Entry<'_, R>) -> Result<()>,
 ) -> Result<bool> {
     let invalid = |error| Kind::Tar.invalid_archive(error);
-    let (expected_root, source_links) = match input {
-        TartArchive::Workspace => (Some("source"), true),
-        TartArchive::Artifacts(root) => (root, false),
-    };
     let mut root = expected_root.map(str::to_owned);
     let mut seen = false;
     let mut paths = Paths::default();
@@ -258,17 +256,12 @@ fn read_tar<'a, R: Read + 'a>(
         let mut entry = entry.map_err(invalid)?;
         let kind = entry.header().entry_type();
         let directory = kind.is_dir();
-        let ordinary = if source_links {
-            "Tart source members require non-sparse files, directories or symbolic links"
-        } else {
-            "Tart artifact members require ordinary non-sparse files or directories"
-        };
-        if !(directory || kind.is_file() || source_links && kind.is_symlink()) {
+        let ordinary = "Tart artifact members require ordinary non-sparse files or directories";
+        if !(directory || kind.is_file()) {
             return Err(ordinary.into());
         }
         let ambiguous = "Retained Tart archive has duplicate or conflicting PAX metadata";
         let mut pax_name = None;
-        let mut pax_link = None;
         let mut pax_size = false;
         let size = entry.size();
         for field in entry
@@ -280,13 +273,6 @@ fn read_tar<'a, R: Read + 'a>(
             let field = field.map_err(invalid)?;
             match field.key_bytes() {
                 b"path" if pax_name.is_none() => pax_name = Some(field.value_bytes().to_vec()),
-                b"linkpath" if source_links => {
-                    if !kind.is_symlink()
-                        || pax_link.replace(field.value_bytes().to_vec()).is_some()
-                    {
-                        return Err(ambiguous.into());
-                    }
-                }
                 b"size"
                     if !pax_size
                         && field.value().ok().and_then(|value| value.parse().ok())
@@ -303,9 +289,6 @@ fn read_tar<'a, R: Read + 'a>(
         if pax_name
             .as_deref()
             .is_some_and(|path| path != raw_name.as_slice())
-            || pax_link
-                .as_deref()
-                .is_some_and(|path| entry.link_name_bytes().as_deref() != Some(path))
         {
             return Err(ambiguous.into());
         }
@@ -332,65 +315,22 @@ fn read_tar<'a, R: Read + 'a>(
     Ok(seen)
 }
 
-pub(super) fn inspect_workspace_tar(file: File, limit: u64) -> Result<Value> {
-    let mut archive = tar::Archive::new(file);
-    let mut files = serde_json::Map::new();
-    let mut selection = None;
-    let mut expanded = 0u64;
-    read_tar(
-        archive.entries_with_seek(),
-        TartArchive::Workspace,
-        |name, entry| {
-            let size = entry.size();
-            expanded = expanded
-                .checked_add(size)
-                .filter(|total| *total <= limit)
-                .ok_or("Expanded source archive exceeds size limit")?;
-            let kind = entry.header().entry_type();
-            if kind.is_dir() {
-                return Ok(());
-            }
-            let relative = name.strip_prefix("source/").expect("validated source root");
-            if relative == ".vm-runner-source-files.json" {
-                if !kind.is_file() {
-                    return Err("Source file selection metadata changed".into());
-                }
-                selection = Some(DigestReader::new(entry, size).finish()?);
-            } else {
-                let target = entry.link_name_bytes();
-                let target = match target.as_deref() {
-                    Some(target) if kind.is_symlink() => json!(std::str::from_utf8(target)?),
-                    None if kind.is_file() => Value::Null,
-                    _ => return Err("Source archive differs from snapshot".into()),
-                };
-                files.insert(relative.to_owned(), target);
-            }
-            Ok(())
-        },
-    )?;
-    Ok(json!({ "files": files, "selectionSHA256": selection }))
-}
-
 fn tar_member_digests(reader: impl Read, requested: &HashSet<&str>) -> Result<Digests> {
     let mut archive = tar::Archive::new(reader);
     let mut found = Digests::new();
-    read_tar(
-        archive.entries(),
-        TartArchive::Artifacts(None),
-        |name, entry| {
-            if requested.contains(name) {
-                if entry.header().entry_type().is_dir() {
-                    return Err("Expected a regular Tart artifact member".into());
-                }
-                let size = entry.size();
-                let digest = DigestReader::new(entry, size)
-                    .finish()
-                    .map_err(|error| Kind::Tar.invalid_archive(error))?;
-                found.insert(name.to_owned(), (size, digest));
+    read_tar(archive.entries(), None, |name, entry| {
+        if requested.contains(name) {
+            if entry.header().entry_type().is_dir() {
+                return Err("Expected a regular Tart artifact member".into());
             }
-            Ok(())
-        },
-    )?;
+            let size = entry.size();
+            let digest = DigestReader::new(entry, size)
+                .finish()
+                .map_err(|error| Kind::Tar.invalid_archive(error))?;
+            found.insert(name.to_owned(), (size, digest));
+        }
+        Ok(())
+    })?;
     Ok(found)
 }
 
@@ -415,8 +355,7 @@ pub(super) fn extract_tart(source: &Path, staging: &Path, root: &str, limit: u64
     let root_directory: File = openat(&stage, root, DIRECTORY_FLAGS, Mode::empty())?.into();
     let mut expanded = 0u64;
     let mut archive = tar::Archive::new(BufReader::new(&file));
-    let input = TartArchive::Artifacts(Some(root));
-    let seen = read_tar(archive.entries(), input, |name, entry| {
+    let seen = read_tar(archive.entries(), Some(root), |name, entry| {
         let size = entry.size();
         expanded = expanded
             .checked_add(size)

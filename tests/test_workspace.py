@@ -565,15 +565,6 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_source_file_manifest_archive_tampering_precedes_vm_construction(self):
         changed = b'{"version":1,"files":[]}\n'
-        addfile = tarfile.TarFile.addfile
-
-        def replace_tar(archive, member, fileobj=None):
-            if member.name == "source/.vm-runner-source-files.json":
-                member = copy.copy(member)
-                member.size = len(changed)
-                fileobj = io.BytesIO(changed)
-            return addfile(archive, member, fileobj)
-
         writestr = zipfile.ZipFile.writestr
 
         def replace_zip(archive, member, data, *args, **kwargs):
@@ -582,7 +573,7 @@ class WorkspaceTests(unittest.TestCase):
             return writestr(archive, member, data, *args, **kwargs)
 
         for profile, target, replacement in (
-            ("macos", "tarfile.TarFile.addfile", replace_tar),
+            ("macos", "vm_runner.workspace._source_files_manifest", lambda *_: changed),
             ("windows", "zipfile.ZipFile.writestr", replace_zip),
         ):
             with (
@@ -595,22 +586,19 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.events, [])
 
     def test_tart_source_archive_rejects_ambiguous_directory_names_before_vm_construction(self):
-        addfile = tarfile.TarFile.addfile
+        capture = workspace._verified_capture
         for names in (("Report", "report"), ("caf\u00e9", "cafe\u0301")):
 
-            def add_aliased_directories(archive, member, fileobj=None):
-                addfile(archive, member, fileobj)
-                # Construct the names in the TAR so a case-insensitive or
-                # normalization-insensitive host filesystem cannot merge them.
-                if member.name == "source":
-                    for name in names:
-                        alias = tarfile.TarInfo(f"source/{name}")
-                        alias.type = tarfile.DIRTYPE
-                        addfile(archive, alias)
+            def add_aliased_names(*args):
+                result = capture(*args)
+                # Check the inventory even on filesystems that merge alias spellings.
+                for name in names:
+                    result["files"][f"{name}/fixture.txt"] = result["files"]["tracked.txt"]
+                return result
 
             with (
                 self.subTest(names=names),
-                patch.object(tarfile.TarFile, "addfile", add_aliased_directories),
+                patch.object(workspace, "_verified_capture", add_aliased_names),
                 self.assertRaisesRegex(ValueError, "archive has ambiguous member names"),
             ):
                 self.verify()
@@ -1290,11 +1278,12 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_tart_preserves_tracked_framework_link_topology_and_link_hashes(self):
         root, links = self.framework()
-        # A non-ASCII target longer than the legacy link field uses a PAX record.
+        # The first symlink needs both long non-ASCII fields in the native TAR.
         target = "resource-" + "検" * 40
+        long_link = "0-link-" + "先" * 40
         (root / target).write_bytes(b"long link target")
-        (root / "LongLink").symlink_to(target)
-        links["LongLink"] = target
+        (root / long_link).symlink_to(target)
+        links[long_link] = target
         self.git("add", "Artifacts")
         self.git("commit", "-qm", "tracked long framework link")
         with patch.object(workspace, "_check_links", wraps=workspace._check_links) as check_links:
@@ -1314,29 +1303,58 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(
                     record["sha256"], hashlib.sha256(("symlink:" + target).encode()).hexdigest()
                 )
-            destination = self.root / "extracted"
-            destination.mkdir()
-            archive.extractall(destination, filter="data")
+        destination = self.root / "extracted"
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                local.TART_SOURCE_SETUP,
+                "fixture",
+                destination,
+                json.dumps({"lease": receipt["lease"]}),
+                "tar",
+            ],
+            input=self.uploads[0],
+            check=True,
+        )
         copied = destination / "source/Artifacts/F.framework"
         for name, target in links.items():
             self.assertEqual(os.readlink(copied / name), target)
         self.assertEqual((copied / "Headers/f.h").read_bytes(), (root / "Headers/f.h").read_bytes())
         self.assertEqual((copied / "F").read_bytes(), (root / "F").read_bytes())
-        self.assertEqual((copied / "LongLink").read_bytes(), b"long link target")
+        self.assertEqual((copied / long_link).read_bytes(), b"long link target")
 
     def test_tart_rejects_changed_archive_link_before_vm_construction(self):
         self.framework()
-        addfile = tarfile.TarFile.addfile
+        capture = workspace._verified_capture
 
-        def replace_link(archive, member, fileobj=None):
-            if member.name == "source/Artifacts/F.framework/F":
-                member = copy.copy(member)
-                member.linkname = "Versions/Current/Headers/f.h"
-            return addfile(archive, member, fileobj)
+        def replace_link(root, staged, maximum_bytes):
+            result = capture(root, staged, maximum_bytes)
+            path = staged / "Artifacts/F.framework/F"
+            path.unlink()
+            path.symlink_to("Versions/Current/Headers/f.h")
+            return result
 
         with (
-            patch.object(tarfile.TarFile, "addfile", replace_link),
+            patch.object(workspace, "_verified_capture", replace_link),
             self.assertRaisesRegex(ValueError, "Source archive link changed"),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_tart_rejects_changed_staged_file_bytes_before_vm_construction(self):
+        capture = workspace._verified_capture
+
+        def replace_bytes(root, staged, maximum_bytes):
+            result = capture(root, staged, maximum_bytes)
+            path = staged / "tracked.txt"
+            path.write_bytes(b"x" * path.stat().st_size)
+            return result
+
+        with (
+            patch.object(workspace, "_verified_capture", replace_bytes),
+            self.assertRaisesRegex(ValueError, "Source archive file contents changed"),
         ):
             self.verify()
         self.execution.assert_not_called()
