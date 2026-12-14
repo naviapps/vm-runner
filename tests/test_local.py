@@ -114,19 +114,33 @@ class LocalTests(unittest.TestCase):
         _, receipt = self.run_job(lambda session: None)
         self.assertEqual(receipt["exitCode"], 0)
 
-    def test_local_clone_source_can_run_without_a_registry_image(self):
+    def test_local_prepared_base_can_run_without_a_registry_image(self):
         del self.profile["image"]
         operation = Mock()
         with self.assertRaisesRegex(ValueError, "immutable digest"):
             self.run_job(operation)
         self.assertFalse(self.events)
         self.assertFalse((self.root / "results").exists())
-        source = {"name": "vm-built-from-ipsw", "identity": {"fixture": True}}
+        self.profile.update(
+            os_major=26,
+            tools_root="/fixture/tools",
+            prepared_base={
+                "name": "vm-built-from-ipsw",
+                "manifest_sha256": "a" * 64,
+                "identity": {
+                    "path": "/fixture/storage/vms/vm-built-from-ipsw",
+                    "device": 1,
+                    "inode": 1,
+                    "ecid": "fixture-ecid",
+                    "macAddress": "fixture-mac",
+                },
+            },
+        )
         self.provider = Mock(wraps=self.provider)
-        _, receipt = self.run_job(operation, clone_source=source)
+        _, receipt = self.run_job(operation)
         self.assertEqual(receipt["exitCode"], 0)
-        self.assertNotIn("image", receipt["vmProfile"])
-        self.assertEqual(self.provider.call_args.kwargs["clone_source"], source)
+        self.assertEqual(receipt["vmProfile"], self.profile)
+        self.assertEqual(self.provider.call_args.args[1], self.profile)
         operation.assert_called_once()
 
     def test_private_canonical_receipt_precedes_provider_construction_and_export(self):

@@ -232,9 +232,13 @@ manifest fails the job. The guest is always a separate clone.
 For a custom vendor-derived base, install and verify the project's tools in
 the owned guest, remove setup inputs and call `session.vm.publish_clone` while
 it is still running. Publication syncs guest writes and observes a clean guest
-shutdown before cloning. Boot a new clone to verify native tools and the
-manifest before adopting the returned name and identity. Keep project outputs
-in their developer workspace.
+shutdown before cloning. Enroll the returned name and identity in a candidate
+profile with the manifest digest, then verify the native tools on a fresh clone
+before adopting that profile. Keep project outputs in their developer workspace.
+
+If a Python caller supplied `clone_source`, enroll the stopped clone with its
+published name and identity, `tools_root` and the manifest digest as above.
+Pass that prepared profile to `execute_job`.
 
 For Windows, follow the [baseline setup](OPERATIONS.md#windows-arm64) and
 [baseline publication procedure](#publish-a-windows-baseline). Source-only caches
@@ -273,9 +277,8 @@ credentials, and enables no host folder, clipboard, audio or USB sharing.
 
 For Tart, `collect_tart_directory(session, root, exclude=())` collects one
 top-level guest directory. Use `session.collect_tar` when the caller supplies
-the archive command. `session.vm.publish_clone` can retain a stopped, identified
-source-only cache. Set `profile["provider"] = "parallels"` for the Windows session
-methods described below.
+the archive command. Set `profile["provider"] = "parallels"` for the Windows
+session methods described below.
 Tart's `session.upload_archive(path, timeout=120)` creates the private guest
 directory, streams the tar to the guest extractor, and writes the lease marker in
 one command. Leave the guest workspace's top-level `lease.json` available for
@@ -284,10 +287,9 @@ An optional `prepare(session)` executes under the host lease before VM creation;
 returning `False` permits reuse of a caller-validated cache without booting a VM.
 Pass `guest_offline=True` to `execute_job` to apply the same Tart Ethernet isolation
 to a fresh local boot. Reusing a result does not create a new offline boot record.
-Prepared clone sources carry only a VM name and disk identity. Dependency graphs,
-source manifests, test commands, assertions, linkage and release acceptance belong
-to the caller. Actions retains its GitHub registration/conclusion/cancellation
-policy above the same generic Tart lifecycle.
+Dependency graphs, source manifests, test commands, assertions, linkage and
+release acceptance belong to the caller. Actions retains its GitHub
+registration/conclusion/cancellation policy above the same generic Tart lifecycle.
 
 Each local job has a UUID, private result directory, `vm.log` and durable
 `lease.json`. Caller-specific selections and source records live in `context`;

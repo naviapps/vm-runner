@@ -1122,7 +1122,6 @@ class WindowsJobTests(unittest.TestCase):
         self.assertEqual(receipt["exitCode"], 0)
         self.assertEqual(json.loads((directory / "lease.json").read_text()), receipt)
         self.factory.assert_called_once()
-        self.assertNotIn("clone_source", self.factory.call_args.kwargs)
         self.vm.install_runner.assert_not_called()
         self.vm.launch_runner.assert_not_called()
 

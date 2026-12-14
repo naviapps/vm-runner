@@ -320,10 +320,10 @@ class VMTests(unittest.TestCase):
         self.assertFalse(any(event[0] == "delete" for event in self.events))
 
     def test_prepared_clone_requires_the_exact_identity_and_stopped_machine(self):
-        self.vm.create()
-        source = {"name": self.vm.name, "identity": self.vm.identity()}
+        profile = self.prepared_profile(os_major=26)
+        source = profile["prepared_base"]
+        del profile["image"], source["image"]
         receipt = {"name": "vm-from-cache"}
-        profile = {key: self.profile[key] for key in ("cpu", "memory")}
         vm = TartVM(
             self.host,
             profile,
@@ -331,7 +331,6 @@ class VMTests(unittest.TestCase):
             Mock(),
             io.BytesIO(),
             runtime=self.runtime,
-            clone_source=source,
         )
         source["identity"] = dict(source["identity"], ecid="changed")
         with self.assertRaisesRegex(RuntimeError, "identity changed"):
@@ -342,7 +341,7 @@ class VMTests(unittest.TestCase):
         source["identity"] = self.vm.identity()
         self.running = True
         with self.assertRaisesRegex(RuntimeError, "remain stopped"):
-            vm.verify_clone(source)
+            vm.verify_clone()
         self.running = False
         vm.create()
         vm.cleanup()
@@ -420,20 +419,7 @@ class VMTests(unittest.TestCase):
         self.assertEqual(prepared.receipt["vmIdentity"]["device"], self.root.stat().st_dev)
         source["identity"]["inode"] += 1
         with self.assertRaisesRegex(RuntimeError, "Prepared VM identity changed"):
-            prepared.verify_clone(source)
-        source["identity"]["inode"] -= 1
-        caller_owned = TartVM(
-            self.host,
-            self.profile,
-            {"name": "caller-owned"},
-            self.save,
-            io.BytesIO(),
-            runtime=self.runtime,
-            clone_source=source,
-        )
-        with self.assertRaisesRegex(RuntimeError, "Prepared VM identity changed"):
-            caller_owned.create()
-        self.assertFalse(caller_owned.receipt.get("cloneAttempted"))
+            prepared.verify_clone()
         prepared.receipt["vmIdentity"]["device"] += 1
         with self.assertRaisesRegex(RuntimeError, "VM identity changed"):
             prepared.cleanup()

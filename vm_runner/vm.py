@@ -77,8 +77,8 @@ def _absolute_path(value):
     return path.is_absolute() and ".." not in path.parts
 
 
-def validate_tart_source(profile, clone_source=None):
-    """Validate vendor provenance, a configured prepared base, or a caller-owned clone."""
+def validate_tart_source(profile):
+    """Validate a pinned vendor image or a configured prepared base."""
     image = profile.get("image")
     prepared = profile.get("prepared_base")
     tools_root = profile.get("tools_root")
@@ -88,8 +88,6 @@ def validate_tart_source(profile, clone_source=None):
     if "tools_root" in profile and not _absolute_path(tools_root):
         raise ValueError("macOS tools_root must be absolute")
     if prepared is not None:
-        if clone_source is not None:
-            raise ValueError("A caller-owned clone cannot override a configured prepared base")
         if not isinstance(prepared, dict):
             raise ValueError("Prepared base must be a mapping")
         vm_name(prepared.get("name"))
@@ -121,7 +119,7 @@ def validate_tart_source(profile, clone_source=None):
             raise ValueError(
                 "Prepared bases require tools_root, exact disk identity and tool manifest"
             )
-    if "image" not in profile and (prepared is not None or clone_source is not None):
+    if "image" not in profile and prepared is not None:
         return None
     if not isinstance(image, str) or not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", image):
         raise ValueError("VM images require an immutable digest or a verified prepared base")
@@ -220,20 +218,6 @@ def require_tart_volume(host):
     return device
 
 
-def verify_clone_source(host, source, *, configured=False):
-    name = vm_name(source["name"])
-    device = require_tart_volume(host) if configured else None
-    actual = fingerprint(Path(host["tart_home"]) / "vms" / name)
-    expected = source["identity"]
-    # Device numbers are assigned by the host at mount time. Only a configured
-    # base on the UUID-verified volume may accept a different device number.
-    if device is not None and actual["device"] == device:
-        expected = expected | {"device": device}
-    if actual != expected or (device is not None and actual["device"] != device):
-        raise RuntimeError("Prepared VM identity changed")
-    return name
-
-
 class _EthernetSink:
     """Keep Tart's only Ethernet peer local, consuming frames without replying."""
 
@@ -275,7 +259,7 @@ class _EthernetSink:
 
 
 class TartVM:
-    def __init__(self, host, profile, receipt, save, log, *, runtime=None, clone_source=None):
+    def __init__(self, host, profile, receipt, save, log, *, runtime=None):
         self.host, self.profile, self.receipt = host, profile, receipt
         self.save, self.log, self.process = save, log, None
         self._offline_supported = False
@@ -286,8 +270,7 @@ class TartVM:
         self.directory = Path(host["tart_home"]) / "vms" / self.name
         self.prepared_base = profile.get("prepared_base")
         if self.prepared_base is not None:
-            validate_tart_source(profile, clone_source)
-        self.clone_source = self.prepared_base if clone_source is None else clone_source
+            validate_tart_source(profile)
         # Management and release credentials never enter the VM process environment.
         self.env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
         self.env.update(TART_HOME=host["tart_home"], TART_NO_AUTO_PRUNE="1")
@@ -320,8 +303,16 @@ class TartVM:
             ).stdout
         )
 
-    def verify_clone(self, source):
-        name = verify_clone_source(self.host, source, configured=source is self.prepared_base)
+    def verify_clone(self):
+        name = vm_name(self.prepared_base["name"])
+        device = require_tart_volume(self.host)
+        actual = fingerprint(self.directory.parent / name)
+        expected = self.prepared_base["identity"]
+        # Device numbers can change when the UUID-verified volume is remounted.
+        if device is not None and actual["device"] == device:
+            expected = expected | {"device": device}
+        if actual != expected or (device is not None and actual["device"] != device):
+            raise RuntimeError("Prepared VM identity changed")
         if any(vm["Name"] == name and vm["Running"] for vm in self.inventory()):
             raise RuntimeError("Prepared VM must remain stopped")
         return name
@@ -330,15 +321,13 @@ class TartVM:
         require_native_tart(self.host["tart"])
         if self.directory.exists() or self.directory.is_symlink():
             raise RuntimeError("Clone destination already exists")
-        image = validate_tart_source(
-            self.profile, self.clone_source if self.prepared_base is None else None
-        )
+        image = validate_tart_source(self.profile)
         existing = self.inventory()
         if any(vm["Running"] for vm in existing):
             raise RuntimeError("An existing VM is running in this storage; leave it to its owner")
-        if self.clone_source is not None:
-            image = self.verify_clone(self.clone_source)
-            self.receipt["cloneSource"] = self.clone_source
+        if self.prepared_base is not None:
+            image = self.verify_clone()
+            self.receipt["cloneSource"] = self.prepared_base
         self.receipt["tartVersion"] = self.run(
             "--version", capture_output=True, text=True
         ).stdout.strip()

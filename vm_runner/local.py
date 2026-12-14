@@ -278,7 +278,6 @@ def execute_job(
     prepare=None,
     context=None,
     prefix="vm-job-",
-    clone_source=None,
     provider_factory=None,
     guest_offline=False,
     digest_owner_identity=False,
@@ -288,7 +287,6 @@ def execute_job(
     prepare runs under the lease before any VM operation; returning False reuses a
     caller-validated retained result. collect runs after success, failure or signal
     once upload completed. Cleanup always runs, including checkpoint failures.
-    An explicit, identity-bound clone_source can replace the registry image input.
     guest_offline uses Tart's discard-only Ethernet attachment for a fresh boot.
     digest_owner_identity preserves exact owner matching without persisting its argv.
     """
@@ -304,10 +302,8 @@ def execute_job(
         from .local_windows import WindowsSession, validate
 
         validate(host, profile)
-        if clone_source is not None:
-            raise ValueError("Prepared Tart clones cannot be used with Parallels")
     else:
-        validate_tart_source(profile, clone_source)
+        validate_tart_source(profile)
         validate_tart_resources(profile)
     with Lease(host["state"]), interruptible("VM execution"):
         recover_local(host)
@@ -357,11 +353,10 @@ def execute_job(
                 session = None
                 try:
                     factory = provider_factory or (Parallels if provider == "parallels" else TartVM)
+                    vm = factory(host, profile, receipt, save, log)
                     if provider == "parallels":
-                        vm = factory(host, profile, receipt, save, log)
                         session = WindowsSession(result, receipt, save, vm, log)
                     else:
-                        vm = factory(host, profile, receipt, save, log, clone_source=clone_source)
                         session = Session(result, receipt, save, vm, log)
                     if prepare is None or prepare(session) is not False:
                         receipt["state"] = "creating"
