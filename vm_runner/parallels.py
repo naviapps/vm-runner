@@ -745,10 +745,7 @@ class Parallels:
         self.save()
         return baseline
 
-    def install_runner(self, path, digest, log):
-        content = Path(path).read_bytes()
-        if hashlib.sha256(content).hexdigest() != digest:
-            raise RuntimeError("Runner archive differs from its configured checksum")
+    def install_runner(self, source, digest, log):
         checks = RUNNER_PATH_CHECK + "$h=" + quote(digest) + ";"
         cache_hit = False
         if cache_root := self.profile.get("runner_cache"):
@@ -765,7 +762,7 @@ class Parallels:
             if cache_state not in (b"hit", b"missing"):
                 raise RuntimeError("Unexpected runner cache inspection result")
             cache_hit = cache_state == b"hit"
-        payload = b"" if cache_hit else base64.b64encode(content)
+        payload = b"" if cache_hit else base64.b64encode(source.read())
         directory = str(PureWindowsPath(self.profile["work_root"]) / self.name)
         archive = directory + "\\runner.zip"
         completion = directory + "\\runner.sha256"

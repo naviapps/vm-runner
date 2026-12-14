@@ -54,17 +54,42 @@ class LifecycleTests(unittest.TestCase):
         path.write_bytes(b"corrupt cache")
         return path
 
+    @contextmanager
+    def runner_archive_fixture(self, config, platform):
+        with tempfile.TemporaryFile() as stream:
+            info = os.fstat(stream.fileno())
+            yield stream, config["runner"][platform]["sha256"], (info.st_size, info.st_mtime_ns)
+
     def test_corrupt_runner_cache_is_replaced_by_the_verified_download(self):
         content = b"pinned runner archive"
         path = self.corrupt_runner_cache(content)
         with patch(
             "vm_runner.controller.urllib.request.urlopen", return_value=io.BytesIO(content)
         ) as fetch:
-            self.assertEqual(archive(self.config, "windows"), path)
-            self.assertEqual(path.read_bytes(), content)
-            self.assertEqual(archive(self.config, "windows"), path)
+            for _ in range(2):
+                with archive(self.config, "windows") as (stream, digest, _):
+                    self.assertEqual(digest, hashlib.sha256(content).hexdigest())
+                    self.assertEqual(stream.tell(), 0)
+                    self.assertEqual(stream.read(), content)
+                    self.assertEqual(path.read_bytes(), content)
+                self.assertTrue(stream.closed)
         fetch.assert_called_once()
         self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_verified_open_runner_archive_survives_path_replacement(self):
+        content = b"pinned runner archive"
+        path = self.corrupt_runner_cache(content)
+        path.write_bytes(content)
+        with archive(self.config, "windows") as (stream, digest, version):
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(b"replacement archive")
+            replacement.replace(path)
+            info = os.fstat(stream.fileno())
+            self.assertEqual((info.st_size, info.st_mtime_ns), version)
+            self.assertEqual(stream.read(), content)
+            self.assertEqual(digest, hashlib.sha256(content).hexdigest())
+        self.assertTrue(stream.closed)
+        self.assertEqual(path.read_bytes(), b"replacement archive")
 
     def test_unsuccessful_runner_download_preserves_the_corrupt_cache(self):
         path = self.corrupt_runner_cache(b"pinned runner archive")
@@ -87,8 +112,8 @@ class LifecycleTests(unittest.TestCase):
                     "vm_runner.controller.urllib.request.urlopen", return_value=response
                 ) as fetch,
             ):
-                with self.assertRaisesRegex(error, message):
-                    archive(self.config, "windows")
+                with self.assertRaisesRegex(error, message), archive(self.config, "windows"):
+                    self.fail("Unverified runner archive reached the worker")
                 fetch.assert_called_once()
                 self.assertEqual(path.read_bytes(), b"corrupt cache")
                 self.assertEqual(list(path.parent.iterdir()), [path])
@@ -430,12 +455,15 @@ macAddress = "00:00:00:00:00:01"
             github.request.return_value = {"status": "queued"}
             with (
                 self.subTest(outcome=outcome),
-                patch("vm_runner.controller.virtual_machine") as provider,
+                patch(
+                    "vm_runner.controller.virtual_machine",
+                    return_value=Mock(runner_platform="macos"),
+                ) as provider,
                 patch(
                     "vm_runner.controller.prepare_sources",
                     return_value=nullcontext((None, [], None)),
                 ),
-                patch("vm_runner.controller.archive"),
+                patch("vm_runner.controller.archive", side_effect=self.runner_archive_fixture),
                 patch(
                     "vm_runner.controller.require_worker_resources",
                     side_effect=[None, error],
@@ -1439,7 +1467,7 @@ macAddress = "00:00:00:00:00:01"
             patch(
                 "vm_runner.controller.prepare_sources", return_value=nullcontext((None, [], None))
             ),
-            patch("vm_runner.controller.archive", return_value="runner.zip"),
+            patch("vm_runner.controller.archive", side_effect=self.runner_archive_fixture),
         ):
             with self.assertRaisesRegex(RuntimeError, "artifact failed"):
                 run_job(self.config, repository, run, job, "macos-26", github)
@@ -1481,7 +1509,7 @@ macAddress = "00:00:00:00:00:01"
             patch(
                 "vm_runner.controller.prepare_sources", return_value=nullcontext((None, [], None))
             ),
-            patch("vm_runner.controller.archive", return_value="runner.zip"),
+            patch("vm_runner.controller.archive", side_effect=self.runner_archive_fixture),
             patch("vm_runner.controller.process_identity", return_value="host-identity"),
             patch("vm_runner.controller.time.monotonic", side_effect=lambda: clock[0]),
             patch("vm_runner.controller.time.sleep", side_effect=sleep),
@@ -1495,6 +1523,32 @@ macAddress = "00:00:00:00:00:01"
             self.addCleanup(item.stop)
         args = (self.config, repository, run, job, "macos-26", github)
         return args, vm, process, github, events, clock
+
+    def test_runner_archive_modified_during_boot_is_closed_and_not_installed(self):
+        args, vm, _, github, _, _ = self.runner_fixture(guest=True)
+        github.request.return_value = {"status": "queued"}
+        content = b"pinned runner archive"
+        path = self.corrupt_runner_cache(content)
+        path.write_bytes(content)
+        streams = []
+
+        @contextmanager
+        def captured_archive(config, platform):
+            with archive(config, platform) as observed:
+                streams.append(observed[0])
+                yield observed
+
+        vm.start.side_effect = lambda: path.write_bytes(b"truncated")
+        with (
+            patch("vm_runner.controller.archive", side_effect=captured_archive),
+            self.assertRaisesRegex(RuntimeError, "Verified runner archive changed"),
+        ):
+            run_job(*args)
+        self.assertEqual(len(streams), 1)
+        self.assertTrue(streams[0].closed)
+        vm.install_runner.assert_not_called()
+        vm.cleanup.assert_called_once()
+        github.jit.assert_not_called()
 
     def test_candidate_assigned_during_vm_setup_does_not_register_or_cancel(self):
         args, vm, _, github, events, _ = self.runner_fixture()

@@ -1,6 +1,5 @@
 """GitHub Actions runner installation on the shared owned Tart lifecycle."""
 
-import hashlib
 import json
 import re
 import shlex
@@ -113,44 +112,39 @@ class Tart(TartVM):
             )
         return {"osVersion": version, "architecture": architecture, "uid": int(uid)}
 
-    def install_runner(self, path, digest, log):
+    def install_runner(self, source, digest, log):
         directory = "/tmp/" + self.name
         tools = self.profile.get("tools_root")
         cache = f"{tools}/runner-cache/{digest}.tar.gz" if tools else ""
 
-        with Path(path).open("rb") as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != digest:
-                raise RuntimeError("Runner archive differs from its configured checksum")
+        # Keep the combined budget of the former mkdir, cache probe, copy
+        # or upload, checksum and extraction commands.
+        deadline = self.runtime.monotonic() + (5 if cache else 4) * DEFAULT_COMMAND_TIMEOUT
 
-            # Keep the combined budget of the former mkdir, cache probe, copy
-            # or upload, checksum and extraction commands.
-            deadline = self.runtime.monotonic() + (5 if cache else 4) * DEFAULT_COMMAND_TIMEOUT
+        def install(cache_path, mode, **options):
+            remaining = deadline - self.runtime.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Tart runner installation exceeded its deadline")
+            return self.execute(
+                "/bin/sh",
+                "-c",
+                INSTALL_RUNNER,
+                "ci",
+                directory,
+                digest,
+                cache_path,
+                mode,
+                stdout=subprocess.PIPE,
+                stderr=log,
+                text=True,
+                timeout=remaining,
+                **options,
+            ).stdout.strip()
 
-            def install(cache_path, mode, **options):
-                remaining = deadline - self.runtime.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Tart runner installation exceeded its deadline")
-                return self.execute(
-                    "/bin/sh",
-                    "-c",
-                    INSTALL_RUNNER,
-                    "ci",
-                    directory,
-                    digest,
-                    cache_path,
-                    mode,
-                    stdout=subprocess.PIPE,
-                    stderr=log,
-                    text=True,
-                    timeout=remaining,
-                    **options,
-                ).stdout.strip()
-
-            outcome = install(cache, "create") if cache else "missing"
-            cached = outcome == "installed"
-            if outcome == "missing":
-                source.seek(0)
-                outcome = install("", "upload" if cache else "create", stdin=source)
+        outcome = install(cache, "create") if cache else "missing"
+        cached = outcome == "installed"
+        if outcome == "missing":
+            outcome = install("", "upload" if cache else "create", stdin=source)
 
         if outcome == "checksum-mismatch":
             raise RuntimeError("Guest runner archive checksum mismatch")

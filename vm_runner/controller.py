@@ -9,7 +9,7 @@ import tempfile
 import time
 import urllib.request
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .artifacts import copy_with_digest
@@ -41,29 +41,43 @@ from .vm import (
 )
 
 
+def _archive_version(stream):
+    info = os.fstat(stream.fileno())
+    return info.st_size, info.st_mtime_ns
+
+
+@contextmanager
 def archive(config, platform):
+    """Keep the verified runner archive open until the job finishes transferring it."""
     asset = config["runner"][platform]
     digest = asset["sha256"]
     directory = Path(config["host"]["state"]) / "downloads"
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / (digest + (".zip" if platform == "windows" else ".tar.gz"))
     try:
-        with path.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() == digest:
-                return path
+        stream = path.open("rb", buffering=0)
     except FileNotFoundError:
         pass
+    else:
+        with stream:
+            version = _archive_version(stream)
+            if (
+                hashlib.file_digest(stream, "sha256").hexdigest() == digest
+                and _archive_version(stream) == version
+            ):
+                stream.seek(0)
+                yield stream, digest, version
+                return
     with tempfile.TemporaryDirectory(prefix=".runner-", dir=directory) as staging:
         temporary = Path(staging) / path.name
-        with (
-            urllib.request.urlopen(asset["url"], timeout=60) as source,
-            temporary.open("wb") as target,
-        ):
-            _, actual = copy_with_digest(source, target)
-        if actual != digest:
-            raise RuntimeError("Official runner archive checksum mismatch")
-        temporary.replace(path)
-    return path
+        with temporary.open("x+b", buffering=0) as stream:
+            with urllib.request.urlopen(asset["url"], timeout=60) as source:
+                _, actual = copy_with_digest(source, stream)
+            if actual != digest:
+                raise RuntimeError("Official runner archive checksum mismatch")
+            stream.seek(0)
+            temporary.replace(path)
+            yield stream, digest, _archive_version(stream)
 
 
 def virtual_machine(host, profile, receipt, save, log):
@@ -402,14 +416,14 @@ def run_job(config, repository, run, job, profile, github):
     with (
         (directory / "vm.log").open("wb") as log,
         (directory / "runner.log").open("wb") as runner_log,
-        ExitStack() as sources_scope,
+        ExitStack() as inputs,
     ):
         vm = virtual_machine(config["host"], config["profiles"][profile], receipt, save, log)
         try:
             if not still_queued():
                 return directory
             with phase(receipt, "sources"):
-                source_archive, sources, snapshot = sources_scope.enter_context(
+                source_archive, sources, snapshot = inputs.enter_context(
                     prepare_sources(
                         config,
                         repository,
@@ -422,7 +436,9 @@ def run_job(config, repository, run, job, profile, github):
             receipt["gitSources"] = sources
             save()
             with phase(receipt, "runner-archive"):
-                path = archive(config, vm.runner_platform)
+                runner_archive, runner_digest, runner_version = inputs.enter_context(
+                    archive(config, vm.runner_platform)
+                )
             with phase(receipt, "create"):
                 require_worker_resources(config, profile)
                 vm.create()
@@ -433,9 +449,9 @@ def run_job(config, repository, run, job, profile, github):
             with phase(receipt, "inspect-guest"):
                 receipt["guest"] = vm.info()
             with phase(receipt, "install-runner"):
-                destination = vm.install_runner(
-                    path, config["runner"][vm.runner_platform]["sha256"], log
-                )
+                if _archive_version(runner_archive) != runner_version:
+                    raise RuntimeError("Verified runner archive changed before installation")
+                destination = vm.install_runner(runner_archive, runner_digest, log)
             if source_archive is not None:
                 options = {}
                 if snapshot is None:
@@ -448,7 +464,7 @@ def run_job(config, repository, run, job, profile, github):
                     vm.install_sources(destination, source_archive, digest, log, **options)
                 receipt["sourceArchiveSHA256"] = digest
                 save()
-            sources_scope.close()
+            inputs.close()
             # Recheck cancellation and repository identity immediately before registration.
             github.verify_repository(repository, config["repositories"][repository])
             if not still_queued():

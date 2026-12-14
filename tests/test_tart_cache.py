@@ -54,7 +54,8 @@ class RunnerCacheTests(unittest.TestCase):
         self.vm.execute = execute
 
     def install(self):
-        return self.vm.install_runner(self.path, self.digest, self.log)
+        with self.path.open("rb", buffering=0) as source:
+            return self.vm.install_runner(source, self.digest, self.log)
 
     def check_guest_archive(self, *, cached):
         self.assertEqual(self.receipt["runnerArchiveCacheHit"], cached)
@@ -66,7 +67,11 @@ class RunnerCacheTests(unittest.TestCase):
 
     def test_cached_install_uses_one_owned_command_without_upload(self):
         self.cache.write_bytes(self.path.read_bytes())
-        self.assertEqual(self.install(), "/tmp/" + self.vm.name)
+        with self.path.open("rb", buffering=0) as source:
+            self.assertEqual(
+                self.vm.install_runner(source, self.digest, self.log), "/tmp/" + self.vm.name
+            )
+            self.assertEqual(source.tell(), 0)
         self.check_guest_archive(cached=True)
         self.assertEqual([upload for upload, _ in self.calls], [False])
 
@@ -82,7 +87,7 @@ class RunnerCacheTests(unittest.TestCase):
         self.check_guest_archive(cached=False)
         self.assertEqual([upload for upload, _ in self.calls], [True])
 
-    def test_changed_host_or_guest_bytes_never_extract(self):
+    def test_changed_guest_cache_never_extracts(self):
         self.cache.write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "Guest runner archive checksum mismatch"):
             self.install()
@@ -90,11 +95,13 @@ class RunnerCacheTests(unittest.TestCase):
         self.assertFalse((self.guest / "run.sh").exists())
         self.assertNotIn("runnerArchiveCacheHit", self.receipt)
 
+    def test_changed_host_bytes_fail_the_guest_check_before_extraction(self):
         self.path.write_bytes(b"changed")
-        self.calls.clear()
-        with self.assertRaisesRegex(RuntimeError, "configured checksum"):
+        with self.assertRaisesRegex(RuntimeError, "Guest runner archive checksum mismatch"):
             self.install()
-        self.assertEqual(self.calls, [])
+        self.assertEqual([upload for upload, _ in self.calls], [False, True])
+        self.assertFalse((self.guest / "run.sh").exists())
+        self.assertNotIn("runnerArchiveCacheHit", self.receipt)
 
     def test_linked_cache_is_rejected_without_falling_back_to_upload(self):
         self.cache.symlink_to(self.path)
