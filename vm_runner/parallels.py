@@ -919,7 +919,12 @@ class Parallels:
     def install_sources(self, directory, archive, digest, log, *, verified_archive=None):
         # Keep the proven local upload protocol and its independent lease, but
         # share this provider and its single stop/restore boundary.
-        from .local_windows import WindowsSession, _source_snapshot
+        from .local_windows import (
+            WindowsSession,
+            _source_snapshot,
+            _validate_source_zip,
+            _ValidatedSource,
+        )
 
         if not (git := self.profile.get("git")):
             raise ValueError("Windows profile git is required to install offline Git sources")
@@ -931,16 +936,22 @@ class Parallels:
             raise RuntimeError("Source setup requires its exact unused runner directory")
         # A direct workspace can hand over an already verified, unlinked archive.
         source = (
-            _source_snapshot(archive) if verified_archive is None else nullcontext(verified_archive)
+            _source_snapshot(archive, expected_digest=digest)
+            if verified_archive is None
+            else nullcontext(verified_archive)
         )
-        with source as (snapshot, size, checksum):
+        with source as prepared:
+            snapshot, size, checksum = prepared
             if checksum != digest:
                 raise RuntimeError("Source archive differs from its configured checksum")
+            if not isinstance(prepared, _ValidatedSource):
+                _validate_source_zip(snapshot)
+                prepared = _ValidatedSource(snapshot, size, checksum)
             transfer = {"name": "vm-runner-" + str(uuid.uuid4()), "lease": str(uuid.uuid4())}
             self.receipt["sourceTransfer"] = transfer
             self.save()
             session = WindowsSession(Path(archive).parent, transfer, self.save, self, log)
-            session._upload_snapshot(snapshot, size, checksum)
+            session._upload_snapshot(prepared)
 
         value = {
             "action": "sources",

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import guest_inspection, sealed_policy
 from vm_runner import windows_local_guest, windows_runner_guest
+from vm_runner.local_windows import _ValidatedSource
 from vm_runner.parallels import (
     STOP_OBSERVATION_SECONDS,
     STOP_PROBE_SECONDS,
@@ -731,7 +732,7 @@ class ParallelsTests(unittest.TestCase):
 
         def save():
             # The initial receipt is saved after the configured digest check,
-            # before ZIP validation or any guest work.
+            # before any guest work.
             if set(self.receipt["sourceTransfer"]) == {"name", "lease"}:
                 self.vm.powershell.assert_not_called()
                 archive.write_bytes(b"replacement after verification")
@@ -753,18 +754,34 @@ class ParallelsTests(unittest.TestCase):
             packed.writestr("lease.json", b"owned by the workspace")
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
 
-        with self.assertRaisesRegex(ValueError, "ownership record"):
-            self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+        with (
+            archive.open("rb") as stream,
+            self.assertRaisesRegex(ValueError, "ownership record"),
+        ):
+            self.vm.install_sources(
+                self.runner_directory,
+                archive,
+                digest,
+                io.BytesIO(),
+                verified_archive=(stream, archive.stat().st_size, digest),
+            )
 
         self.vm.powershell.assert_not_called()
-        self.assertEqual(set(self.receipt["sourceTransfer"]), {"name", "lease"})
+        self.assertNotIn("sourceTransfer", self.receipt)
 
     def test_direct_offline_sources_upload_the_unlinked_verified_archive(self):
         archive, digest = self.source_archive()
         accepted = archive.read_bytes()
         with (
             archive.open("rb") as stream,
-            patch("vm_runner.local_windows._source_snapshot") as snapshot,
+            patch(
+                "vm_runner.local_windows._source_snapshot",
+                side_effect=AssertionError("Offline source ZIP is already private"),
+            ),
+            patch(
+                "vm_runner.local_windows._validate_source_zip",
+                side_effect=AssertionError("Offline source ZIP is already validated"),
+            ),
         ):
             archive.unlink()
             self.vm.install_sources(
@@ -772,9 +789,8 @@ class ParallelsTests(unittest.TestCase):
                 archive,
                 digest,
                 io.BytesIO(),
-                verified_archive=(stream, len(accepted), digest),
+                verified_archive=_ValidatedSource(stream, len(accepted), digest),
             )
-            snapshot.assert_not_called()
         chunks = [value for action, value, _ in self.source_calls if action == "chunk"]
         self.assertEqual(b"".join(base64.b64decode(chunk["data"]) for chunk in chunks), accepted)
         transfer = self.receipt["sourceTransfer"]

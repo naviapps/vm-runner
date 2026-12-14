@@ -30,9 +30,11 @@ from .guest_environment import (
     windows_path,
     windows_profile_environment,
 )
+from .local_windows import _ValidatedSource
 from .sources import _offline_git, validate_archive
 from .tart import Tart
 from .vm import DEFAULT_JOB_TIMEOUT
+from .windows_guest_files import SOURCE_RECORDS
 from .workspace_source import (
     MAXIMUM_SOURCE_FILES_BYTES,
     SOURCE_FILES_NAME,
@@ -327,7 +329,7 @@ def _payload(source, archive_file, maximum_bytes, files, selection, omitted, tar
             metadata.external_attr = (stat.S_IFREG | 0o600) << 16
             archive.writestr(metadata, selection, compress_type=zipfile.ZIP_DEFLATED)
         with zipfile.ZipFile(archive_file) as archive:
-            windows_zip_members(archive, limit=maximum_bytes)
+            windows_zip_members(archive, limit=maximum_bytes, reserved_roots=SOURCE_RECORDS)
             if (
                 archive.getinfo(SOURCE_FILES_NAME).file_size != len(selection)
                 or archive.read(SOURCE_FILES_NAME) != selection
@@ -557,7 +559,9 @@ def verify_workspace(
                 # until upload finishes without staging a second archive.
                 stream = resources.enter_context(source_archive.open("rb"))
                 source_archive.unlink()
-                source_options["verified_archive"] = (stream, verified["bytes"], verified["sha256"])
+                source_options["verified_archive"] = _ValidatedSource(
+                    stream, verified["bytes"], verified["sha256"]
+                )
 
         def prepare(session):
             # Exclusive publication cannot replace diagnostics from an earlier run.
@@ -575,7 +579,7 @@ def verify_workspace(
 
         def operation(session):
             if windows:
-                session._upload_snapshot(archive, payload_size, payload_hash)
+                session._upload_snapshot(_ValidatedSource(archive, payload_size, payload_hash))
             else:
                 session._prepare_workspace(archive)
             directory = session.work if windows else session.guest

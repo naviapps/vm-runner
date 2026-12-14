@@ -1204,6 +1204,13 @@ class WorkspaceTests(unittest.TestCase):
         }
         with (
             patch.object(workspace, "_payload", wraps=workspace._payload) as build_payload,
+            patch.object(
+                workspace, "windows_zip_members", wraps=workspace.windows_zip_members
+            ) as preflight,
+            patch(
+                "vm_runner.local_windows._validate_source_zip",
+                side_effect=AssertionError("Workspace ZIP is already validated"),
+            ),
             patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as file_digest,
             patch(
                 "vm_runner.local_windows._source_snapshot",
@@ -1221,6 +1228,7 @@ class WorkspaceTests(unittest.TestCase):
                 on_job_ready=check_archive_unlinked,
             )
         payload = build_payload.call_args.args[1]
+        preflight.assert_called_once()
         self.assertFalse(any(call.args[0] is payload for call in file_digest.call_args_list))
         spec, options = self.argv[0]
         self.assertEqual(spec["argv"][0], r"C:\Tools\python\python.exe")
@@ -1252,6 +1260,13 @@ class WorkspaceTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(self.uploads[0])) as archive:
             self.assertEqual(archive.read("tracked.txt"), b"committed bytes\n")
             self.assertFalse(any(name.startswith("source/") for name in archive.namelist()))
+
+    def test_windows_rejects_workspace_ownership_names_before_vm_construction(self):
+        (self.source / "LEASE.JSON").write_text("reserved root")
+        with self.assertRaisesRegex(ValueError, "workspace ownership record"):
+            self.verify(profile="windows")
+        self.execution.assert_not_called()
+        self.assertEqual(self.events, [])
 
     def framework(self):
         root = self.source / "Artifacts/F.framework"

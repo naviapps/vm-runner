@@ -56,16 +56,16 @@ the baseline.
 
 ## Source transfer
 
-Local uploads and Actions private Git sources use `WindowsSession.upload_archive`
-with the same ZIP checks. The archive and declared expanded contents each have a
-64 MiB limit. The transport accepts regular files and directories, rejecting
-path escapes, links, duplicates, reserved ownership names and Windows aliases,
-including conflicting implicit directory names. It freezes the archive and sends
-immutable chunks of up to 8 MiB in one upload deadline. An exclusive claim writes
-each range directly to the guest ZIP and publishes a completion marker after
-syncing the bytes. A retry checks the recorded range against the same bytes.
-Extraction claims the ZIP once and requires every range to be complete. It checks
-the SHA-256 and byte count before writing to the workspace.
+Local and Actions source uploads send the same private ZIP bytes validated by
+host preflight. The archive and declared expanded contents each have a 64 MiB
+limit. The transport accepts regular files and directories, rejecting path
+escapes, links, duplicates, reserved ownership names and Windows aliases,
+including conflicting implicit directory names. The host sends chunks of up to
+8 MiB in one upload deadline. An exclusive claim writes each range directly to
+the guest ZIP and publishes a completion marker after syncing the bytes. A retry
+checks the recorded range against the same bytes. Extraction claims the ZIP
+once and requires every range to be complete. The guest independently checks
+the SHA-256, byte count and ZIP members before writing to the workspace.
 
 Workspace initialization permits at most three creation submissions. After
 exit 255, read-only inspection can acknowledge a complete empty workspace or

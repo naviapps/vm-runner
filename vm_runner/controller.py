@@ -458,7 +458,7 @@ def run_job(config, repository, run, job, profile, github):
                     with source_archive.open("rb") as stream:
                         digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 else:
-                    digest = snapshot[2]
+                    digest = snapshot.sha256
                     options["verified_archive"] = snapshot
                 with phase(receipt, "install-sources"):
                     vm.install_sources(destination, source_archive, digest, log, **options)

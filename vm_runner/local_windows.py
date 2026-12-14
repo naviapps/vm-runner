@@ -10,6 +10,7 @@ import zipfile
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path, PureWindowsPath
+from typing import BinaryIO, NamedTuple
 
 from .archive_paths import MAXIMUM_BYTES, windows_zip_members
 from .artifacts import TRANSFER_BYTES, copy_with_digest
@@ -53,17 +54,37 @@ def _upload_remaining(deadline):
     return value
 
 
+class _ValidatedSource(NamedTuple):
+    """Private ZIP bytes that already passed the host path and size checks."""
+
+    stream: BinaryIO
+    size: int
+    sha256: str
+
+
+def _validate_source_zip(snapshot, *, deadline=None):
+    if deadline is not None:
+        _upload_remaining(deadline)
+    with zipfile.ZipFile(snapshot) as archive:
+        windows_zip_members(archive, reserved_roots=SOURCE_RECORDS)
+    if deadline is not None:
+        _upload_remaining(deadline)
+    snapshot.seek(0)
+
+
 @contextmanager
-def _source_snapshot(payload, *, deadline=None):
-    """Freeze the host bytes once, independently of the caller's source path."""
+def _source_snapshot(payload, *, deadline=None, expected_digest=None):
+    """Freeze and validate the bytes before acquiring guest workspace ownership."""
     after_chunk = partial(_upload_remaining, deadline) if deadline is not None else None
     with tempfile.TemporaryFile() as snapshot:
         with Path(payload).open("rb") as source:
             size, digest = copy_with_digest(
                 source, snapshot, maximum_bytes=MAXIMUM_BYTES, after_chunk=after_chunk
             )
-        snapshot.seek(0)
-        yield snapshot, size, digest
+        if expected_digest is not None and digest != expected_digest:
+            raise RuntimeError("Source archive differs from its configured checksum")
+        _validate_source_zip(snapshot, deadline=deadline)
+        yield _ValidatedSource(snapshot, size, digest)
 
 
 def validate(host, profile):
@@ -265,20 +286,18 @@ class WindowsSession:
         if not 0 < timeout <= 86400:
             raise ValueError("Upload timeout must be between 0 and 86400 seconds")
         deadline = time.monotonic() + timeout
-        with _source_snapshot(payload, deadline=deadline) as (snapshot, size, digest):
-            self._upload_snapshot(snapshot, size, digest, deadline=deadline)
+        with _source_snapshot(payload, deadline=deadline) as source:
+            self._upload_snapshot(source, deadline=deadline)
 
-    def _upload_snapshot(self, snapshot, size, digest, *, deadline=None):
-        """Validate and send the same owned bytes that supplied size and digest."""
+    def _upload_snapshot(self, source, *, deadline=None):
+        """Send an already validated private source ZIP."""
+        snapshot, size, digest = source
         if deadline is None:
             deadline = time.monotonic() + SOURCE_UPLOAD_TIMEOUT
 
         def remaining():
             return _upload_remaining(deadline)
 
-        remaining()
-        with zipfile.ZipFile(snapshot) as archive:
-            windows_zip_members(archive, reserved_roots=SOURCE_RECORDS)
         remaining()
         self.receipt["sourceArchive"] = {"bytes": size, "sha256": digest, "complete": False}
         self.save()
