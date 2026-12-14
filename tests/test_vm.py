@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from vm_runner.tart import Tart
-from vm_runner.vm import Runtime, TartExecutableError, TartVM, fingerprint
+from vm_runner.vm import Runtime, TartExecutableError, TartSourceArchive, TartVM, fingerprint
 
 
 class VMTests(unittest.TestCase):
@@ -165,7 +165,7 @@ class VMTests(unittest.TestCase):
         self.assertFalse(any(event[0] in ("delete", "stop") for event in self.events))
         self.assertTrue(self.vm.directory.exists())
 
-    def launch_offline(self):
+    def launch_offline(self, source_share=None):
         self.tart_run_help = "OPTIONS:\n  --net-fd <file descriptor>\n"
         launch = self.runtime.popen
 
@@ -185,8 +185,57 @@ class VMTests(unittest.TestCase):
         self.runtime.popen = inspect
         self.vm.require_guest_offline()
         self.vm.create()
-        self.vm.start(guest_offline=True)
+        self.vm.start(guest_offline=True, source_share=source_share)
         return self.vm._ethernet
+
+    def test_archive_share_is_read_only_and_keeps_the_offline_attachment(self):
+        source = self.root / "single archive"
+        source.mkdir(mode=0o700)
+        payload = source / "source.tar"
+        payload.write_bytes(b"sealed fixture")
+        payload.chmod(0o400)
+
+        mount = self.root / "empty share"
+        mount.mkdir(mode=0o700)
+        archive = TartSourceArchive(payload, "a" * 64)
+        self.launch_offline(mount)
+        (run,) = [arguments for arguments in self.events if arguments[:2] == ("run", self.vm.name)]
+        self.assertEqual(
+            [part for part in run if part.startswith("--dir")],
+            [f"--dir=vm-runner-input:{mount}:ro"],
+        )
+        self.assertTrue(run[-1].startswith("--net-fd="))
+        self.assertEqual(list(mount.iterdir()), [])
+        with archive.publish_in(mount):
+            self.assertTrue((mount / payload.name).samefile(payload))
+        self.assertEqual(list(mount.iterdir()), [])
+        archive.verify()
+        self.vm.cleanup()
+
+    def test_archive_share_rejects_unsealed_and_replaced_source(self):
+        source = self.root / "input"
+        source.mkdir(mode=0o700)
+        payload = source / "source.tar"
+        payload.write_bytes(b"old bytes")
+        with self.assertRaisesRegex(ValueError, "sealed archive"):
+            TartSourceArchive(payload, "a" * 64)
+        payload.chmod(0o400)
+        with (source / "outside").open("x"):
+            with self.assertRaisesRegex(ValueError, "sealed archive"):
+                TartSourceArchive(payload, "a" * 64)
+        (source / "outside").unlink()
+        archive = TartSourceArchive(payload, "a" * 64)
+        payload.unlink()
+        payload.write_bytes(b"new bytes")
+        payload.chmod(0o400)
+        mount = self.root / "empty share"
+        mount.mkdir(mode=0o700)
+        with (
+            self.assertRaisesRegex(ValueError, "changed after validation"),
+            archive.publish_in(mount),
+        ):
+            self.fail("Replaced archive was published")
+        self.assertEqual(list(mount.iterdir()), [])
 
     @unittest.skipUnless(os.name == "posix", "Tart uses Unix datagram sockets")
     def test_offline_ethernet_inherits_only_device_fd_and_keeps_guest_agent(self):

@@ -73,8 +73,10 @@ class LocalTests(unittest.TestCase):
                 if not test.offline_supported:
                     raise ValueError("Guest offline mode requires Tart run --net-fd")
 
-            def start(self, *, guest_offline=False):
+            def start(self, *, guest_offline=False, source_share=None):
                 test.events.append("start-offline" if guest_offline else "start")
+                if source_share is not None:
+                    test.assertEqual(list(source_share.iterdir()), [])
 
             def execute(self, *command, **options):
                 test.events.append(tuple(command))
@@ -408,6 +410,90 @@ class LocalTests(unittest.TestCase):
         self.assertEqual(setup(empty, b"", kind="empty"), 0)
         self.assertEqual(list(empty.iterdir()), [empty / "lease.json"])
         self.assertEqual((empty / "lease.json").read_text(), marker)
+
+    def test_shared_source_is_verified_before_extraction(self):
+        marker = json.dumps({"lease": "owned"})
+        source = self.root / "shared.tar"
+        data = archive_bytes([("source.txt", b"exact source", tarfile.REGTYPE)])
+        source.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+
+        def prepare(destination, size, checksum):
+            return subprocess.run(
+                [
+                    "/bin/sh",
+                    "-c",
+                    local.TART_SOURCE_SETUP,
+                    "fixture",
+                    destination,
+                    marker,
+                    "shared-tar",
+                    source,
+                    str(size),
+                    checksum,
+                ],
+                capture_output=True,
+                check=False,
+            )
+
+        for name, size, checksum in (
+            ("bad-size", len(data) - 1, digest),
+            ("bad-hash", len(data), "0" * 64),
+        ):
+            with self.subTest(name=name):
+                workspace = self.root / name
+                self.assertEqual(prepare(workspace, size, checksum).returncode, 68)
+                self.assertEqual(list(workspace.iterdir()), [])
+
+        workspace = self.root / "good"
+        result = prepare(workspace, len(data), digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((workspace / "source.txt").read_bytes(), b"exact source")
+        self.assertEqual((workspace / "lease.json").read_text(), marker)
+
+    def test_shared_source_is_visible_only_during_owned_transfer(self):
+        private = self.root / "archive"
+        private.mkdir(mode=0o700)
+        payload = private / "input.tar"
+        payload.write_bytes(archive_bytes())
+        payload.chmod(0o400)
+        archive = local.TartSourceArchive(payload, hashlib.sha256(payload.read_bytes()).hexdigest())
+        observed_mounts = []
+
+        def operation(session):
+            share = session.tart_source_share
+            self.assertEqual(list(share.iterdir()), [])
+            observed_mounts.append(share)
+
+            def execute(*command, **options):
+                self.assertNotIn("stdin", options)
+                self.assertEqual(
+                    command[-4:],
+                    (
+                        "shared-tar",
+                        "/Volumes/My Shared Files/vm-runner-input/input.tar",
+                        str(archive.size),
+                        archive.sha256,
+                    ),
+                )
+                self.assertTrue((share / payload.name).samefile(payload))
+
+            session.vm.execute = execute
+            session.upload_archive(payload)
+            self.assertEqual(list(share.iterdir()), [])
+
+        _, receipt = self.run_job(operation, tart_source_archive=archive)
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertEqual(
+            receipt["tartSourceArchive"],
+            {
+                "bytes": archive.size,
+                "sha256": archive.sha256,
+                "transport": "read-only-directory",
+            },
+        )
+        self.assertEqual(len(observed_mounts), 1)
+        self.assertFalse(observed_mounts[0].exists())
 
     def test_archive_upload_rejects_invalid_timeout_before_guest_commands(self):
         session = local.Session(self.root, {"name": "fixture"}, Mock(), Mock(), io.BytesIO())

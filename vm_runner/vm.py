@@ -6,9 +6,11 @@ import plistlib
 import re
 import selectors
 import socket
+import stat
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from xml.parsers.expat import ExpatError
@@ -21,6 +23,7 @@ from .state import process_identity
 DEFAULT_BOOT_TIMEOUT = 300
 DEFAULT_COMMAND_TIMEOUT = 120
 DEFAULT_JOB_TIMEOUT = 3600
+TART_SOURCE_SHARE = "vm-runner-input"
 _VOLUME_ROOT = Path("/Volumes")
 _MACH_O_MAGICS = {
     b"\xfe\xed\xfa\xce",
@@ -45,6 +48,91 @@ class Runtime:
 
 class TartExecutableError(ValueError):
     """The configured Tart path cannot be used to launch an owned VM."""
+
+
+def _private_directory(path):
+    entry = path.lstat()
+    if (
+        not stat.S_ISDIR(entry.st_mode)
+        or entry.st_uid != os.getuid()
+        or stat.S_IMODE(entry.st_mode) != 0o700
+    ):
+        raise ValueError("Tart source sharing requires a private owned directory")
+    return entry
+
+
+def _empty_source_share(path):
+    _private_directory(path)
+    if not path.is_absolute() or ":" in str(path) or list(path.iterdir()):
+        raise ValueError("Tart source sharing requires an empty private directory")
+
+
+@dataclass(frozen=True)
+class TartSourceArchive:
+    """A sealed file already captured in a caller-owned, single-file directory."""
+
+    path: Path
+    sha256: str
+    size: int = field(init=False)
+    _identity: tuple = field(init=False, repr=False)
+
+    def __post_init__(self):
+        path = Path(self.path)
+        path = path.parent.resolve(strict=True) / path.name
+        if ":" in str(path) or not re.fullmatch(r"[a-f0-9]{64}", self.sha256):
+            raise ValueError("Invalid Tart source archive path or SHA-256")
+        object.__setattr__(self, "path", path)
+        directory, archive = self._stat()
+        object.__setattr__(self, "size", archive.st_size)
+        object.__setattr__(self, "_identity", self._fingerprint(directory, archive))
+
+    def _stat(self):
+        directory = _private_directory(self.path.parent)
+        archive = self.path.lstat()
+        if (
+            not stat.S_ISREG(archive.st_mode)
+            or archive.st_uid != os.getuid()
+            or stat.S_IMODE(archive.st_mode) != 0o400
+            or archive.st_nlink != 1
+            or archive.st_size <= 0
+            or list(self.path.parent.iterdir()) != [self.path]
+        ):
+            raise ValueError("Tart requires one sealed archive in a private owned directory")
+        return directory, archive
+
+    @staticmethod
+    def _fingerprint(*entries):
+        # Giving the sealed inode a second name changes ctime without changing its bytes.
+        return tuple(
+            (
+                entry.st_dev,
+                entry.st_ino,
+                entry.st_uid,
+                entry.st_mode,
+                entry.st_size,
+                entry.st_mtime_ns,
+            )
+            for entry in entries
+        )
+
+    def verify(self):
+        if self._fingerprint(*self._stat()) != self._identity:
+            raise ValueError("Tart source archive or private directory changed after validation")
+
+    @contextmanager
+    def publish_in(self, directory):
+        self.verify()
+        _empty_source_share(directory)
+        link = directory / self.path.name
+        os.link(self.path, link, follow_symlinks=False)
+        try:
+            linked = link.lstat()
+            if linked.st_nlink != 2 or self._fingerprint(linked) != self._identity[1:]:
+                raise ValueError("Shared Tart archive does not match the sealed file")
+            yield
+        finally:
+            link.unlink()
+        self.verify()
 
 
 def require_native_tart(executable):
@@ -419,7 +507,7 @@ class TartVM:
                 raise ValueError("Guest offline mode requires Tart run --net-fd")
             self._offline_supported = True
 
-    def start(self, *, guest_offline=False):
+    def start(self, *, guest_offline=False, source_share=None):
         require_native_tart(self.host["tart"])
         self.verify()
         self.verified_prepared_manifest_sha256 = None
@@ -432,6 +520,10 @@ class TartVM:
             "--no-clipboard",
             "--no-usb-accessories",
         )
+        if source_share is not None:
+            source_share = Path(source_share)
+            _empty_source_share(source_share)
+            argv.append(f"--dir={TART_SOURCE_SHARE}:{source_share}:ro")
         options = dict(env=self.env, stdout=self.log, stderr=self.log)
         sink = None
         if guest_offline:

@@ -274,8 +274,8 @@ when the requested results directory is unavailable.
 For a caller-validated archive, pass an `operation(session)` and optional
 `collect(session)` to `execute_job`. Pass literal guest argv to `session.execute`,
 using `session.guest` for the workspace and `session.lease` for the lease. The
-transport starts no login shell, forwards no host management or release
-credentials, and enables no host folder, clipboard, audio or USB sharing.
+transport starts no login shell and forwards no host management or release
+credentials. Clipboard, audio, USB and host directory shares are off by default.
 
 For Tart, `collect_tart_directory(session, root, exclude=())` collects one
 top-level guest directory. Use `session.collect_tar` when the caller supplies
@@ -288,6 +288,13 @@ Tart's `session.upload_archive(path, timeout=120)` creates the private guest
 directory, streams the tar to the guest extractor, and writes the lease marker in
 one command. Leave the guest workspace's top-level `lease.json` available for
 VM Runner. Pass a `timeout` of 1 to 86400 seconds to bound the entire upload.
+For larger Tart payloads, pass `tart_source_archive=TartSourceArchive(path, sha256)`
+to `execute_job` and use the same path in `session.upload_archive`. Prepare an
+ordinary archive with mode `0400` as the only file in a disposable directory
+with mode `0700`, both owned by the caller. The guest starts with an empty
+read-only mount. The upload exposes only the sealed file, copies it into private
+guest scratch, and checks the copied size and SHA-256 before extraction. The
+archive is withdrawn after transfer and the mount ends with the VM lease.
 An optional `prepare(session)` executes under the host lease before VM creation;
 returning `False` permits reuse of a caller-validated cache without booting a VM.
 Pass `guest_offline=True` to `execute_job` to apply the same Tart Ethernet isolation

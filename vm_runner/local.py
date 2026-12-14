@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +38,8 @@ from .state import (
 )
 from .vm import (
     DEFAULT_COMMAND_TIMEOUT,
+    TART_SOURCE_SHARE,
+    TartSourceArchive,
     TartVM,
     validate_tart_resources,
     validate_tart_source,
@@ -49,6 +51,21 @@ TART_SOURCE_SETUP = """
 /bin/mkdir -m 700 "$1" || exit 73
 if [ "$3" = tar ]; then
     /usr/bin/tar -xf - -C "$1" || exit 66
+elif [ "$3" = shared-tar ]; then
+    input=$4
+    [ -f "$input" ] && [ ! -L "$input" ] || exit 67
+    bytes=$(/usr/bin/wc -c < "$input") || exit 67
+    [ "$bytes" -eq "$5" ] || exit 68
+    staged=$(/usr/bin/mktemp -d /tmp/vm-runner-source.XXXXXXXX) || exit 67
+    trap '/bin/rm -f "$staged/archive"; /bin/rmdir "$staged"' EXIT
+    (umask 077; /bin/cat "$input" > "$staged/archive") || exit 67
+    bytes=$(/usr/bin/wc -c < "$staged/archive") || exit 67
+    [ "$bytes" -eq "$5" ] || exit 68
+    exec 3< "$staged/archive" 4< "$staged/archive" || exit 67
+    /bin/rm "$staged/archive" || exit 67
+    digest=$(/usr/bin/shasum -a 256 <&3) || exit 67
+    [ "${digest%% *}" = "$6" ] || exit 68
+    /usr/bin/tar -xf - -C "$1" <&4 || exit 66
 fi
 (umask 077; set -C; printf '%s' "$2" > "$1/lease.json") || exit 74
 """
@@ -148,6 +165,8 @@ class Session:
     log: object
     uploaded: bool = False
     tart_extractor: _TartExtractor | None = None
+    tart_source_archive: TartSourceArchive | None = None
+    tart_source_share: Path | None = None
 
     @property
     def lease(self):
@@ -164,12 +183,28 @@ class Session:
 
     def upload_archive(self, payload, *, timeout=DEFAULT_COMMAND_TIMEOUT):
         _check_upload_timeout(timeout)
-        with Path(payload).open("rb") as source:
-            self._prepare_workspace(source, timeout=timeout)
+        if self.tart_source_archive is not None:
+            archive = self.tart_source_archive
+            if Path(payload).resolve(strict=True) != archive.path:
+                raise ValueError("Requested Tart archive does not match the mounted source")
+            self._prepare_workspace(timeout=timeout, shared=archive)
+        else:
+            with Path(payload).open("rb") as source:
+                self._prepare_workspace(source, timeout=timeout)
 
-    def _prepare_workspace(self, source=None, *, timeout=DEFAULT_COMMAND_TIMEOUT):
+    def _prepare_workspace(self, source=None, *, timeout=DEFAULT_COMMAND_TIMEOUT, shared=None):
         options = {} if source is None else {"stdin": source}
-        with phase(self.receipt, "source-transfer"):
+        arguments = ["empty" if source is None else "tar"]
+        publish = nullcontext()
+        if shared is not None:
+            publish = shared.publish_in(self.tart_source_share)
+            arguments = [
+                "shared-tar",
+                f"/Volumes/My Shared Files/{TART_SOURCE_SHARE}/{shared.path.name}",
+                str(shared.size),
+                shared.sha256,
+            ]
+        with phase(self.receipt, "source-transfer"), publish:
             try:
                 self.execute(
                     [
@@ -179,16 +214,25 @@ class Session:
                         "vm-execution",
                         self.guest,
                         json.dumps({"lease": self.lease}),
-                        "empty" if source is None else "tar",
+                        *arguments,
                     ],
                     timeout=timeout,
                     **options,
                 )
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                stage = {73: "source-directory", 74: "source-marker"}.get(
-                    getattr(error, "returncode", None), "source-transfer"
-                )
+                stage = {
+                    67: "source-read",
+                    68: "source-identity",
+                    73: "source-directory",
+                    74: "source-marker",
+                }.get(getattr(error, "returncode", None), "source-transfer")
                 raise RuntimeError(_receipt_error(error, stage)) from error
+        if shared is not None:
+            self.receipt["tartSourceArchive"] = {
+                "bytes": shared.size,
+                "sha256": shared.sha256,
+                "transport": "read-only-directory",
+            }
         self.uploaded = True
 
     def collect_tar(self, command, *, root="results", maximum_bytes=16 * 1024**3, timeout=300):
@@ -358,6 +402,7 @@ def execute_job(
     provider_factory=None,
     guest_offline=False,
     digest_owner_identity=False,
+    tart_source_archive=None,
     _prepared_tart_extractor=None,
 ):
     """Execute one caller-defined operation under the same lease used by Actions.
@@ -367,6 +412,7 @@ def execute_job(
     once upload completed. Cleanup always runs, including checkpoint failures.
     guest_offline uses Tart's discard-only Ethernet attachment for a fresh boot.
     digest_owner_identity preserves exact owner matching without persisting its argv.
+    tart_source_archive mounts one verified read-only source file on a fresh Tart guest.
     """
     provider = profile.get("provider", "tart")
     if provider not in ("tart", "parallels"):
@@ -375,6 +421,10 @@ def execute_job(
         raise ValueError("Guest offline mode requires an explicit boolean and Tart")
     if type(digest_owner_identity) is not bool or digest_owner_identity and provider != "tart":
         raise ValueError("Digesting the owner identity requires an explicit boolean and Tart")
+    if tart_source_archive is not None and (
+        provider != "tart" or not isinstance(tart_source_archive, TartSourceArchive)
+    ):
+        raise ValueError("A read-only source mount requires a sealed TartSourceArchive")
     settings = local_host_settings(host, provider)
     tart_extractor = None
     if provider == "parallels":
@@ -426,7 +476,10 @@ def execute_job(
         journal = directory / ACTIVE_LOCAL_RECEIPT
         save = lambda: write_json(journal, receipt)
         # Open private diagnostics before publishing the only recovery receipt.
-        with tempfile.TemporaryDirectory(dir=output, prefix=".vm-runner-") as staging:
+        with (
+            tempfile.TemporaryDirectory(dir=output, prefix=".vm-runner-") as staging,
+            ExitStack() as scratch,
+        ):
             result = Path(staging) / name
             result.mkdir(mode=0o700)
             with (directory / "vm.log").open("xb") as log:
@@ -441,7 +494,13 @@ def execute_job(
                         session = WindowsSession(result, receipt, save, vm, log)
                     else:
                         session = Session(
-                            result, receipt, save, vm, log, tart_extractor=tart_extractor
+                            result,
+                            receipt,
+                            save,
+                            vm,
+                            log,
+                            tart_extractor=tart_extractor,
+                            tart_source_archive=tart_source_archive,
                         )
                     if prepare is None or prepare(session) is not False:
                         receipt["state"] = "creating"
@@ -449,14 +508,26 @@ def execute_job(
                         with phase(receipt, "create"):
                             if guest_offline:
                                 vm.require_guest_offline()
+                            if tart_source_archive is not None:
+                                tart_source_archive.verify()
                             vm.create()
                         receipt["state"] = "booting"
                         save()
                         with phase(receipt, "boot"):
+                            start_options = {}
                             if guest_offline:
-                                vm.start(guest_offline=True)
-                            else:
-                                vm.start()
+                                start_options["guest_offline"] = True
+                            if tart_source_archive is not None:
+                                session.tart_source_share = Path(
+                                    scratch.enter_context(
+                                        tempfile.TemporaryDirectory(
+                                            dir=tart_source_archive.path.parent.parent,
+                                            prefix=".vm-runner-input-",
+                                        )
+                                    )
+                                )
+                                start_options["source_share"] = session.tart_source_share
+                            vm.start(**start_options)
                         if provider == "parallels":
                             with phase(receipt, "inspect-guest"):
                                 receipt["guest"] = vm.info()
