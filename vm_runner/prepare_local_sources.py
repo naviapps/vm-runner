@@ -8,8 +8,9 @@ from pathlib import Path
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
 from .git_pack import export_git_pack
 from .sources import (
+    _archive_manifest,
     _offline_git,
-    _verify_archive,
+    _verify_pack_bytes,
     _write_archive,
     pinned_sources,
     read_pins,
@@ -22,17 +23,24 @@ def _pack_repository(local, source, destination):
         timeout=300,
         error="Cannot export the pinned local commit for " + source["url"],
     )
-    export_git_pack(git, local.as_uri(), destination, source["revision"])
+    return export_git_pack(
+        git, local.as_uri(), destination, source["revision"], capture_sha256=True
+    )
 
 
 def _pack(expected, local_repositories, pending, *, maximum_bytes):
+    verified = {}
+
     def packs():
         for index, (url, source) in enumerate(sorted(expected.items())):
             path = pending.parent / f"{index}.pack"
-            _pack_repository(local_repositories[url], source, path)
+            verified[url] = _pack_repository(local_repositories[url], source, path)
             yield source, path, zipfile.ZipInfo(path.name)
 
-    _write_archive(pending, packs(), remaining=maximum_bytes)
+    manifest = _write_archive(pending, packs(), remaining=maximum_bytes)
+    if any(item["sha256"] != verified[item["url"]] for item in manifest):
+        raise ValueError("Source pack changed after Git verification")
+    return manifest
 
 
 def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=MAXIMUM_BYTES):
@@ -53,10 +61,17 @@ def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=M
     if local.keys() != expected.keys():
         raise ValueError("Local repositories must match the source manifest exactly")
     with staged_output(output, prefix=".local-sources-") as pending:
-        _pack(expected, local, pending, maximum_bytes=maximum_bytes)
+        verified = _pack(expected, local, pending, maximum_bytes=maximum_bytes)
         with pending.open("rb") as stream:
             size, digest = copy_with_digest(stream, None, maximum_bytes=maximum_bytes)
-        manifest = _verify_archive(pending, expected, maximum_bytes=maximum_bytes)
+        # Re-read the private archive and bind its bytes to the packs already
+        # verified by Git. Imported archives still require their own restores.
+        with zipfile.ZipFile(pending) as packed:
+            manifest = _archive_manifest(packed, expected, maximum_bytes)
+            if manifest != verified:
+                raise ValueError("Source archive manifest differs from the verified packs")
+            for item in manifest:
+                _verify_pack_bytes(packed, item)
         if read_pins(workspace, source_manifest) != pins:
             raise ValueError("Workspace pins changed while preparing offline sources")
         pending.chmod(0o600)

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
 from vm_runner.git_pack import restore_git_pack
-from vm_runner.prepare_local_sources import _pack, main, prepare
+from vm_runner.prepare_local_sources import _pack, _pack_repository, main, prepare
 from vm_runner.sources import _offline_git, validate_archive
 
 
@@ -119,9 +119,11 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
     def test_prepare_returns_a_receipt_for_the_published_archive(self):
         repositories = {self.tooling_url: self.source}
-        receipt = prepare(
-            self.workspace, repositories, self.output, source_manifest=self.source_manifest
-        )
+        with patch("vm_runner.sources.restore_git_pack") as restore:
+            receipt = prepare(
+                self.workspace, repositories, self.output, source_manifest=self.source_manifest
+            )
+        restore.assert_not_called()
         content = self.output.read_bytes()
         with zipfile.ZipFile(self.output) as packed:
             self.assertEqual(receipt["manifest"], json.loads(packed.read("manifest.json")))
@@ -213,9 +215,10 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
     def test_rejects_a_pending_archive_whose_members_differ_from_its_manifest(self):
         def add_member(expected, repositories, pending, *, maximum_bytes):
-            _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
+            verified = _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
             with zipfile.ZipFile(pending, "a") as packed:
                 packed.writestr("unlisted.pack", b"unlisted content")
+            return verified
 
         with (
             patch("vm_runner.prepare_local_sources._pack", side_effect=add_member),
@@ -226,6 +229,62 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertIn("Source archive members differ from its manifest", stderr.getvalue())
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
+
+    def test_rejects_a_pack_changed_between_git_verification_and_archiving(self):
+        def change_pack(repository, source, path):
+            digest = _pack_repository(repository, source, path)
+            content = path.read_bytes()
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(b"!" + content[1:])
+            replacement.replace(path)
+            return digest
+
+        with (
+            patch("vm_runner.prepare_local_sources._pack_repository", side_effect=change_pack),
+            self.assertRaisesRegex(ValueError, "Source pack changed after Git verification"),
+        ):
+            prepare(
+                self.workspace,
+                {self.tooling_url: self.source},
+                self.output,
+                source_manifest=self.source_manifest,
+            )
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_same_size_archive_corruption_with_or_without_rewritten_manifest(self):
+        for rewrite in (False, True):
+            expected_error = "manifest differs" if rewrite else "pack checksum changed"
+
+            def change_archive(expected, repositories, pending, *, maximum_bytes):
+                verified = _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
+                size = pending.stat().st_size
+                with zipfile.ZipFile(pending) as packed:
+                    members = {entry.filename: entry for entry in packed.infolist()}
+                    content = packed.read("0.pack")
+                    manifest = packed.read("manifest.json")
+                changed = b"!" + content[1:]
+                if rewrite:
+                    manifest = json.dumps(
+                        [verified[0] | {"sha256": hashlib.sha256(changed).hexdigest()}]
+                    ).encode()
+                with zipfile.ZipFile(pending, "w") as packed:
+                    packed.writestr(members["0.pack"], changed)
+                    packed.writestr(members["manifest.json"], manifest)
+                self.assertEqual(pending.stat().st_size, size)
+                return verified
+
+            with (
+                self.subTest(rewrite=rewrite),
+                patch("vm_runner.prepare_local_sources._pack", side_effect=change_archive),
+                self.assertRaisesRegex(ValueError, expected_error),
+            ):
+                prepare(
+                    self.workspace,
+                    {self.tooling_url: self.source},
+                    self.output,
+                    source_manifest=self.source_manifest,
+                )
+            self.assertFalse(self.output.exists())
 
     def test_linked_manifest_directory_is_refused_before_export(self):
         outside = self.root / "unrelated-dependencies"
@@ -284,10 +343,11 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
     def test_manifest_drift_leaves_no_output(self):
         def change_manifest(expected, repositories, pending, *, maximum_bytes):
-            _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
+            verified = _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
             self.pin.write_text(
                 json.dumps({"https://forge.example.test/team/updated.git": self.revision})
             )
+            return verified
 
         with (
             contextlib.redirect_stderr(io.StringIO()) as stderr,
@@ -297,6 +357,28 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             main(self.arguments(f"{self.tooling_url}={self.source}"))
         self.assertIn("Workspace pins changed", stderr.getvalue())
         self.assertFalse(self.output.exists())
+
+    def test_published_pack_keeps_its_fixed_commit_when_dependency_head_moves(self):
+        previous_head = self.git(self.source, "rev-parse", "HEAD")
+
+        def advance_head(expected, repositories, pending, *, maximum_bytes):
+            verified = _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
+            self.git(self.source, "commit", "--allow-empty", "-qm", "Advance dependency HEAD")
+            return verified
+
+        with patch("vm_runner.prepare_local_sources._pack", side_effect=advance_head):
+            receipt = prepare(
+                self.workspace,
+                {self.tooling_url: self.source},
+                self.output,
+                source_manifest=self.source_manifest,
+            )
+        self.assertNotEqual(self.git(self.source, "rev-parse", "HEAD"), previous_head)
+        with zipfile.ZipFile(self.output) as packed:
+            (source,) = receipt["manifest"]
+            mirror = self.restore_mirror(packed, source)
+        self.assertEqual(self.git(mirror, "rev-list", "--all"), self.revision + "\n")
+        self.assertEqual(self.git(mirror, "show", "HEAD:payload.txt"), "pinned bytes")
 
     def test_requires_explicit_pinned_mappings_and_never_replaces_existing_output(self):
         mapping = f"{self.tooling_url}={self.source}"

@@ -276,31 +276,49 @@ def validate_archive(
     return {"sha256": digest, "bytes": size, "manifest": manifest}
 
 
+def _archive_manifest(packed, expected, maximum_bytes):
+    members = source_members(packed, limit=maximum_bytes)
+    if (
+        "manifest.json" not in packed.namelist()
+        or packed.getinfo("manifest.json").file_size > 16384
+    ):
+        raise ValueError("Source archive requires a bounded manifest")
+    manifest = json.loads(packed.read("manifest.json"))
+    if not isinstance(manifest, list) or not manifest:
+        raise ValueError("Source manifest must be a nonempty list")
+    seen = set()
+    payloads = set()
+    for index, item in enumerate(manifest):
+        payloads.add(source_artifact(item, index))
+        url = item["url"]
+        identity = {key: item[key] for key in ("repository", "revision", "url")}
+        if url in seen or expected.get(url) != identity:
+            raise ValueError("Source manifest differs from captured pins")
+        seen.add(url)
+    if seen != expected.keys():
+        raise ValueError("Source archive omits captured pins")
+    if {member.filename for member in members} != {"manifest.json", *payloads}:
+        raise ValueError("Source archive members differ from its manifest")
+    return manifest
+
+
+def _verify_pack_bytes(packed, item, output=None):
+    member = packed.getinfo(item["pack"])
+    with packed.open(member) as stream:
+        size, digest = copy_with_digest(
+            stream,
+            output,
+            maximum_bytes=member.file_size,
+            overflow_message="Source pack exceeds its declared size",
+        )
+    if size != member.file_size or digest != item["sha256"]:
+        raise ValueError("Source pack checksum changed")
+
+
 def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
     """Verify every Git source in a ZIP already held in private staging."""
     with zipfile.ZipFile(archive) as packed:
-        members = source_members(packed, limit=maximum_bytes)
-        if (
-            "manifest.json" not in packed.namelist()
-            or packed.getinfo("manifest.json").file_size > 16384
-        ):
-            raise ValueError("Source archive requires a bounded manifest")
-        manifest = json.loads(packed.read("manifest.json"))
-        if not isinstance(manifest, list) or not manifest:
-            raise ValueError("Source manifest must be a nonempty list")
-        seen = set()
-        payloads = []
-        for index, item in enumerate(manifest):
-            payloads.append(source_artifact(item, index))
-            url = item["url"]
-            identity = {key: item[key] for key in ("repository", "revision", "url")}
-            if url in seen or expected.get(url) != identity:
-                raise ValueError("Source manifest differs from captured pins")
-            seen.add(url)
-        if seen != expected.keys():
-            raise ValueError("Source archive omits captured pins")
-        if {member.filename for member in members} != {"manifest.json", *payloads}:
-            raise ValueError("Source archive members differ from its manifest")
+        manifest = _archive_manifest(packed, expected, maximum_bytes)
         git = _offline_git(
             "-c",
             "protocol.allow=never",
@@ -308,23 +326,15 @@ def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
             timeout=30,
             error="Offline source pack verification failed",
         )
-        for item, name in zip(manifest, payloads):
+        for item in manifest:
             # Release each source's scratch before importing the next one.
             with tempfile.TemporaryDirectory(
                 prefix="source-check-", dir=archive.parent
             ) as temporary:
                 staging = Path(temporary)
-                payload = staging / name
-                member = packed.getinfo(name)
-                with packed.open(member) as stream, payload.open("xb") as output:
-                    size, digest = copy_with_digest(
-                        stream,
-                        output,
-                        maximum_bytes=member.file_size,
-                        overflow_message="Source pack exceeds its declared size",
-                    )
-                if size != member.file_size or digest != item["sha256"]:
-                    raise ValueError("Source pack checksum changed")
+                payload = staging / item["pack"]
+                with payload.open("xb") as output:
+                    _verify_pack_bytes(packed, item, output)
                 with payload.open("rb") as stream:
                     restore_git_pack(git, stream, staging / "verify.git", item["revision"])
     return manifest
