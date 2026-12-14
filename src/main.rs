@@ -157,20 +157,33 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("5");
+            println!("6");
             return Ok(());
         }
-        Some("--extract-tart-v1") => {
+        Some("--collect-tart-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [archive, staging, root, limit] = args.as_slice() else {
-                return Err("--extract-tart-v1 requires ARCHIVE STAGING ROOT MAXIMUM_BYTES".into());
+            let [staging, root, limit] = args.as_slice() else {
+                return Err("--collect-tart-v1 requires STAGING ROOT MAXIMUM_BYTES".into());
             };
             let root = root.to_str().ok_or("Guest artifact root is not UTF-8")?;
             let limit = limit
                 .to_str()
-                .and_then(|limit| limit.parse().ok())
+                .and_then(|limit| limit.parse::<u64>().ok())
+                .filter(|limit| *limit > 0)
                 .ok_or("Invalid guest artifact size limit")?;
-            return archive::extract_tart(Path::new(archive), Path::new(staging), root, limit);
+            let (bytes, sha256) = archive::collect_tart(
+                io::stdin().lock(),
+                BufWriter::new(io::stdout().lock()),
+                Path::new(staging),
+                root,
+                limit,
+            )?;
+            writeln!(
+                io::stderr().lock(),
+                "{}",
+                serde_json::json!({ "bytes": bytes, "sha256": sha256 })
+            )?;
+            return Ok(());
         }
         Some("--write-workspace-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();

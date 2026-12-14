@@ -15,11 +15,11 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from .artifacts import copy_with_digest, staged_output, synced_artifact_output
+from .artifacts import staged_output, synced_artifact_output
 from .parallels import Parallels
 from .state import (
     ACTIVE_LOCAL_RECEIPT,
@@ -129,7 +129,7 @@ def _archive_tool():
         timeout=5,
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"5":
+    if result.returncode or result.stdout.strip() != b"6":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper
@@ -292,20 +292,30 @@ class Session:
                 with staged_output(retained, prefix=".guest-results-") as pending:
                     with (
                         synced_artifact_output(pending, permissions=0o600) as output,
-                        closing(
-                            self.vm.execute_chunks(*command, timeout=timeout, stderr=self.log)
-                        ) as chunks,
+                        self.vm.execute_stream(*command, timeout=timeout, stderr=self.log) as (
+                            process,
+                            remaining,
+                        ),
                     ):
-                        received, digest = copy_with_digest(
-                            chunks,
-                            output,
-                            maximum_bytes=maximum_bytes,
-                            overflow_message="Guest artifact archive exceeds size limit",
+                        result = extractor.run(
+                            ["--collect-tart-v1", staging, root, str(maximum_bytes)],
+                            stdin=process.stdout,
+                            stdout=output,
+                            timeout=remaining(),
+                            failure="Guest artifact collection failed",
                         )
-                    extractor.run(
-                        ["--extract-tart-v1", pending, staging, root, str(maximum_bytes)],
-                        failure="Guest artifact extraction failed",
-                    )
+                        archive = json.loads(result.stderr)
+                        received, digest = archive["bytes"], archive["sha256"]
+                        if (
+                            type(received) is not int
+                            or not 0 < received <= maximum_bytes
+                            or received != os.fstat(output.fileno()).st_size
+                            or not isinstance(digest, str)
+                            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                        ):
+                            raise ValueError(
+                                "Guest artifact TAR differs from its collection receipt"
+                            )
                     verified_archive = pending.lstat()
                 _publish_directory(extracted, destination)
             except BaseException:

@@ -472,31 +472,47 @@ class TartVM:
             **kwargs,
         )
 
-    def execute_chunks(self, *command, timeout=DEFAULT_COMMAND_TIMEOUT, stderr=subprocess.DEVNULL):
-        """Yield bounded binary output; callers must close the iterator on early rejection."""
+    @contextmanager
+    def execute_stream(self, *command, timeout=DEFAULT_COMMAND_TIMEOUT, stderr=subprocess.DEVNULL):
+        """Expose binary stdout and its remaining deadline, then require successful exit."""
         argv = self.command(*self._execution_arguments(command))
         deadline = self.runtime.monotonic() + timeout
+
+        def remaining():
+            seconds = deadline - self.runtime.monotonic()
+            if seconds <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return seconds
+
         with self.runtime.popen(
             argv, env=self.env, stdout=subprocess.PIPE, stderr=stderr
         ) as process:
             try:
-                with selectors.DefaultSelector() as reader:
-                    descriptor = process.stdout.fileno()
-                    reader.register(descriptor, selectors.EVENT_READ)
-                    while True:
-                        remaining = deadline - self.runtime.monotonic()
-                        if remaining <= 0 or not reader.select(remaining):
-                            raise subprocess.TimeoutExpired(argv, timeout)
-                        chunk = os.read(descriptor, TRANSFER_BYTES)
-                        if not chunk:
-                            break
-                        yield chunk
-                status = process.wait(timeout=max(0, deadline - self.runtime.monotonic()))
+                yield process, remaining
+                status = process.wait(timeout=remaining())
                 if status:
                     raise subprocess.CalledProcessError(status, argv)
+            except subprocess.TimeoutExpired:
+                raise subprocess.TimeoutExpired(argv, timeout) from None
             finally:
                 if process.poll() is None:
                     process.kill()
+
+    def execute_chunks(self, *command, timeout=DEFAULT_COMMAND_TIMEOUT, stderr=subprocess.DEVNULL):
+        """Yield bounded binary output; callers must close the iterator on early rejection."""
+        with (
+            self.execute_stream(*command, timeout=timeout, stderr=stderr) as (process, remaining),
+            selectors.DefaultSelector() as reader,
+        ):
+            descriptor = process.stdout.fileno()
+            reader.register(descriptor, selectors.EVENT_READ)
+            while True:
+                if not reader.select(remaining()):
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                chunk = os.read(descriptor, TRANSFER_BYTES)
+                if not chunk:
+                    break
+                yield chunk
 
     def require_guest_offline(self):
         """Check the actual Tart CLI capability without cloning or booting a VM."""

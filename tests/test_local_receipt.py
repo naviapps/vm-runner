@@ -105,17 +105,27 @@ class LocalReceiptTests(unittest.TestCase):
         self.write_receipt(backend="parallels", artifactArchive=descriptor)
         return descriptor
 
-    def test_extract_tart_uses_the_same_exact_members_and_private_modes(self):
-        packed = self.directory / "guest.tar"
-        with tarfile.open(packed, "w", format=tarfile.PAX_FORMAT) as archive:
+    def test_collect_tart_retains_exact_bytes_and_extracts_with_private_modes(self):
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as archive:
             member = tarfile.TarInfo("artifacts/build/run.sh")
             member.mode = 0o4777
             member.size = len(data := b"#!/bin/sh\n")
             archive.addfile(member, io.BytesIO(data))
-        result = self.run_receipt(
-            "--extract-tart-v1", packed, self.directory, "artifacts", str(packed.stat().st_size)
+        packed = raw.getvalue()
+        result = subprocess.run(
+            [self.binary, "--collect-tart-v1", self.directory, "artifacts", str(len(packed))],
+            input=packed,
+            capture_output=True,
+            timeout=10,
+            check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, packed)
+        self.assertEqual(
+            json.loads(result.stderr),
+            {"bytes": len(packed), "sha256": hashlib.sha256(packed).hexdigest()},
+        )
         extracted = self.directory / member.name
         self.assertEqual(extracted.read_bytes(), data)
         self.assertEqual(extracted.stat().st_mode & 0o7777, 0o700)

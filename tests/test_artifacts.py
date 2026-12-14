@@ -3,6 +3,7 @@ import io
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -10,6 +11,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from tests._receipt_fixture import receipt_binary
+from vm_runner import local
 from vm_runner.artifacts import MAXIMUM_BYTES, copy_with_digest, store_chunks
 from vm_runner.tart import Tart
 from vm_runner.vm import Runtime
@@ -197,6 +200,61 @@ class TartArtifactTransferTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "process ownership changed"):
             list(self.vm.execute_chunks("/bin/cat", "archive"))
         self.assertEqual(self.processes, [])
+
+    def test_local_tar_waits_for_the_stream_exit_and_retains_all_bytes(self):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as packed:
+            member = tarfile.TarInfo("results/output")
+            member.size = 7
+            packed.addfile(member, io.BytesIO(b"fixture"))
+        data = archive.getvalue() + b"retained suffix" * 4096
+        companion = receipt_binary()
+        session = local.Session(
+            directory=self.root,
+            receipt={},
+            save=Mock(),
+            vm=self.vm,
+            log=self.vm.log,
+            tart_extractor=local._ArchiveTool(
+                companion, hashlib.sha256(companion.read_bytes()).hexdigest()
+            ),
+        )
+        retained = self.root / "guest-results.tar"
+        results = self.root / "results"
+        cases = (
+            ("truncated", data[:513], 0, 0, ValueError),
+            ("failed exit", data, 7, 0, subprocess.CalledProcessError),
+            ("timeout after TAR end", data, 0, 30, subprocess.TimeoutExpired),
+            ("success", data, 0, 0, None),
+        )
+        for name, payload, status, pause, failure in cases:
+            code = (
+                "import sys, time; "
+                f"sys.stdout.buffer.write({payload!r}); sys.stdout.flush(); "
+                f"time.sleep({pause}); raise SystemExit({status})"
+            )
+            command = [sys.executable, "-c", code]
+            with self.subTest(name=name):
+                if failure:
+                    with self.assertRaises(failure):
+                        session.collect_tar(command, timeout=0.5 if pause else 5)
+                    self.assertFalse(retained.exists())
+                    self.assertFalse(results.exists())
+                    self.assertNotIn("artifactArchive", session.receipt)
+                    self.assertFalse(list(self.root.glob(".guest-*")))
+                else:
+                    self.assertEqual(session.collect_tar(command, timeout=5), results)
+                    self.assertEqual(retained.read_bytes(), data)
+                    self.assertEqual((results / "output").read_bytes(), b"fixture")
+                    self.assertEqual(
+                        session.receipt["artifactArchive"],
+                        {
+                            "file": retained.name,
+                            "bytes": len(data),
+                            "sha256": hashlib.sha256(data).hexdigest(),
+                        },
+                    )
+                self.assertIsNotNone(self.processes[-1].poll())
 
 
 class RetainedArtifactTests(unittest.TestCase):

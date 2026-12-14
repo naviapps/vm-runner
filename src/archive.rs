@@ -11,10 +11,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
-use std::io::{self, BufReader, Read, Take};
+use std::io::{self, BufReader, Read, Take, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use unicode_normalization::UnicodeNormalization;
+use writer::ArchiveStream;
 use zip::ZipArchive;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -363,27 +364,47 @@ fn tar_member_digests(reader: impl Read, requested: &HashSet<&str>) -> Result<Di
     Ok(found)
 }
 
-// The caller owns the private staging directory and publishes the result only
-// after this returns successfully and the guest transport has closed.
-pub(super) fn extract_tart(source: &Path, staging: &Path, root: &str, limit: u64) -> Result<()> {
+struct RetainedTar<R, W> {
+    input: R,
+    output: ArchiveStream<W>,
+}
+
+impl<R: Read, W: Write> Read for RetainedTar<R, W> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let size = self.input.read(buffer)?;
+        self.output.write_all(&buffer[..size])?;
+        Ok(size)
+    }
+}
+
+// The caller owns staging and only publishes after this succeeds and Tart exits cleanly.
+pub(super) fn collect_tart(
+    input: impl Read,
+    output: impl Write,
+    staging: &Path,
+    root: &str,
+    limit: u64,
+) -> Result<(u64, String)> {
     if exact_parts(root)?.count() != 1 {
         return Err("Guest artifact root must be a single path component".into());
     }
-    let file: File = open(
-        source,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?
-    .into();
-    let before = file.metadata()?;
-    if !before.is_file() || before.len() > limit {
-        return Err("Expected an ordinary guest artifact TAR within the size limit".into());
-    }
+    let retained = RetainedTar {
+        input,
+        output: ArchiveStream::new(output, limit, "Guest artifact archive exceeds size limit"),
+    };
+    let mut stream = BufReader::with_capacity(64 * 1024, retained);
+    extract_tart_contents(&mut stream, staging, root, limit)?;
+    // The TAR reader stops at the end marker. Retain and hash the full transport.
+    io::copy(&mut stream, &mut io::sink())?;
+    stream.into_inner().output.finish()
+}
+
+fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u64) -> Result<()> {
     let stage = open_directory(staging)?;
     mkdirat(&stage, root, Mode::RWXU)?;
     let root_directory: File = openat(&stage, root, DIRECTORY_FLAGS, Mode::empty())?.into();
     let mut expanded = 0u64;
-    let mut archive = tar::Archive::new(BufReader::new(&file));
+    let mut archive = tar::Archive::new(input);
     let seen = read_tar(archive.entries(), Some(root), |name, entry| {
         let size = entry.size();
         expanded = expanded
@@ -417,9 +438,6 @@ pub(super) fn extract_tart(source: &Path, staging: &Path, root: &str, limit: u64
     })?;
     if !seen {
         return Err("Guest artifact root must be a directory".into());
-    }
-    if file_identity(&file.metadata()?) != file_identity(&before) {
-        return Err("Guest artifact TAR changed while reading".into());
     }
     Ok(())
 }

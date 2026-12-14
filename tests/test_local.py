@@ -12,6 +12,7 @@ import unittest
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tests._receipt_fixture import receipt_binary
@@ -35,6 +36,14 @@ def archive_bytes(entries=None):
             member.size = len(data) if kind == tarfile.REGTYPE else 0
             archive.addfile(member, io.BytesIO(data) if kind == tarfile.REGTYPE else None)
     return output.getvalue()
+
+
+@contextmanager
+def archive_stream(data, timeout):
+    with tempfile.TemporaryFile() as source:
+        source.write(data)
+        source.seek(0)
+        yield SimpleNamespace(stdout=source), lambda: timeout
 
 
 class LocalTests(unittest.TestCase):
@@ -81,11 +90,12 @@ class LocalTests(unittest.TestCase):
             def execute(self, *command, **options):
                 test.events.append(tuple(command))
 
-            def execute_chunks(self, *command, **options):
+            @contextmanager
+            def execute_stream(self, *command, timeout, stderr):
                 test.events.append(tuple(command))
-                if command[:2] == ("/usr/bin/tar", "-cf"):
-                    for offset in range(0, len(test.output), 4096):
-                        yield test.output[offset : offset + 4096]
+                test.assertEqual(command[:2], ("/usr/bin/tar", "-cf"))
+                with archive_stream(test.output, timeout) as stream:
+                    yield stream
 
             def cleanup(self):
                 test.events.append("cleanup")
@@ -855,11 +865,13 @@ class LocalTests(unittest.TestCase):
                     (session.directory / "guest-results.tar").write_bytes(b"retained archive")
                 else:
 
-                    def transfer(*command, **options):
-                        yield b"partial transport"
-                        raise subprocess.TimeoutExpired(command, 1)
+                    @contextmanager
+                    def transfer(*command, timeout, stderr):
+                        with archive_stream(self.output, timeout) as stream:
+                            yield stream
+                            raise subprocess.TimeoutExpired(command, timeout)
 
-                    session.vm.execute_chunks = transfer
+                    session.vm.execute_stream = transfer
                 session.collect_tar(["/usr/bin/tar", "-cf", "-"])
 
             with self.subTest(collision=collision):
@@ -877,7 +889,7 @@ class LocalTests(unittest.TestCase):
 
     def test_tar_byte_limit_stops_transfer_before_writing_excess(self):
         limit = 1024 * 1024
-        prefix = b"x" * limit
+        prefix = self.output.ljust(limit, b"\0")
         observed = []
 
         def operation(session):
@@ -888,30 +900,25 @@ class LocalTests(unittest.TestCase):
                 (staged,) = session.directory.glob(".guest-results-*/pending")
                 observed.append(staged.stat().st_size)
 
-            def unbounded_transfer(*command, stdout, **options):
-                stdout.write(prefix + b"!")
-                stdout.flush()
-                observe()
-
+            @contextmanager
             def bounded_transfer(*command, stderr, timeout):
                 self.assertEqual(command, ("/usr/bin/tar", "-cf", "-"))
                 self.assertEqual(timeout, 2)
                 self.assertIs(stderr, session.log)
-                try:
-                    yield prefix
-                    yield b"!"
-                    self.fail("Read more output after reaching the byte limit")
-                finally:
-                    observe()
+                with archive_stream(prefix + b"!", timeout) as stream:
+                    try:
+                        yield stream
+                    finally:
+                        observe()
 
-            session.vm.execute = unbounded_transfer
-            session.vm.execute_chunks = bounded_transfer
+            session.vm.execute_stream = bounded_transfer
             session.collect_tar(["/usr/bin/tar", "-cf", "-"], maximum_bytes=limit, timeout=2)
 
         directory, receipt = self.run_job(operation, collect=collect)
         self.assertEqual(receipt["exitCode"], 1)
         self.assertEqual(receipt["artifactError"], "Guest artifact archive exceeds size limit")
-        self.assertEqual(observed, [limit])
+        self.assertEqual(len(observed), 1)
+        self.assertTrue(0 < observed[0] <= limit)
         self.assertFalse((directory / "results").exists())
         self.assertFalse((directory / "guest-results.tar").exists())
         self.assertFalse(list(directory.glob(".guest-*")))
@@ -932,7 +939,7 @@ class LocalTests(unittest.TestCase):
         for root, diagnostic in cases:
             with self.subTest(root=root), self.assertRaisesRegex(ValueError, diagnostic):
                 session.collect_tar(["/usr/bin/tar", "-cf", "-"], root=root)
-        session.vm.execute_chunks.assert_not_called()
+        session.vm.execute_stream.assert_not_called()
 
     def test_tart_writer_seals_selected_trees_and_reports_emitted_bytes(self):
         source = self.root.resolve()
@@ -1022,11 +1029,15 @@ class LocalTests(unittest.TestCase):
             with self.subTest(collision=collision):
 
                 def collect(session):
-                    def transfer(*command, **options):
-                        yield self.output
-                        (session.directory / collision).write_bytes(b"retained by another writer")
+                    @contextmanager
+                    def transfer(*command, timeout, stderr):
+                        with archive_stream(self.output, timeout) as stream:
+                            yield stream
+                            (session.directory / collision).write_bytes(
+                                b"retained by another writer"
+                            )
 
-                    session.vm.execute_chunks = transfer
+                    session.vm.execute_stream = transfer
                     session.collect_tar(["/usr/bin/tar", "-cf", "-"])
 
                 directory, receipt = self.run_job(operation, collect=collect)

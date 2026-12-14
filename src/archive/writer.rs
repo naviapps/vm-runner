@@ -8,24 +8,26 @@ use zip::write::{SimpleFileOptions, StreamWriter};
 
 const SOURCE_MTIME: u64 = 946_684_800; // 2000-01-01 UTC, representable in ZIP.
 
-struct ArchiveStream<W> {
+pub(super) struct ArchiveStream<W> {
     output: W,
     limit: u64,
+    limit_error: &'static str,
     bytes: u64,
     digest: Sha256,
 }
 
 impl<W: Write> ArchiveStream<W> {
-    fn new(output: W, limit: u64) -> Self {
+    pub(super) fn new(output: W, limit: u64, limit_error: &'static str) -> Self {
         Self {
             output,
             limit,
+            limit_error,
             bytes: 0,
             digest: Sha256::new(),
         }
     }
 
-    fn finish(mut self) -> Result<(u64, String)> {
+    pub(super) fn finish(mut self) -> Result<(u64, String)> {
         self.flush()?;
         Ok((self.bytes, hex_digest(&self.digest.finalize())))
     }
@@ -34,7 +36,7 @@ impl<W: Write> ArchiveStream<W> {
 impl<W: Write> Write for ArchiveStream<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if data.len() as u64 > self.limit - self.bytes {
-            return Err(io::Error::other("Source archive exceeds size limit"));
+            return Err(io::Error::other(self.limit_error));
         }
         let count = self.output.write(data)?;
         self.bytes += count as u64;
@@ -62,7 +64,11 @@ pub(super) struct TarWriter<W: Write>(Builder<ArchiveStream<W>>);
 
 impl<W: Write> TarWriter<W> {
     pub(super) fn new(output: W, limit: u64) -> Self {
-        Self(Builder::new(ArchiveStream::new(output, limit)))
+        Self(Builder::new(ArchiveStream::new(
+            output,
+            limit,
+            "Source archive exceeds size limit",
+        )))
     }
 
     pub(super) fn directory(&mut self, path: &str, mode: u32) -> io::Result<()> {
@@ -111,7 +117,9 @@ pub(super) struct ZipWriter<W: Write>(zip::ZipWriter<StreamWriter<ArchiveStream<
 impl<W: Write> ZipWriter<W> {
     pub(super) fn new(output: W, limit: u64) -> Self {
         Self(zip::ZipWriter::new_stream(ArchiveStream::new(
-            output, limit,
+            output,
+            limit,
+            "Source archive exceeds size limit",
         )))
     }
 

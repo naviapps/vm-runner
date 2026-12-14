@@ -13,7 +13,9 @@ import tempfile
 import unittest
 import uuid
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests._git_fixtures import export_pack
@@ -148,14 +150,16 @@ class WorkspaceTests(unittest.TestCase):
                         raise test.failure
                 return subprocess.CompletedProcess(command, 0)
 
-            def execute_chunks(self, *command, **options):
+            @contextmanager
+            def execute_stream(self, *command, timeout, stderr):
                 test.assertEqual(command[:2], ("/usr/bin/tar", "-cf"))
-                output = io.BytesIO()
-                with tarfile.open(fileobj=output, mode="w") as archive:
-                    member = tarfile.TarInfo("artifacts/result.txt")
-                    member.size = 7
-                    archive.addfile(member, io.BytesIO(b"fixture"))
-                yield output.getvalue()
+                with tempfile.TemporaryFile() as output:
+                    with tarfile.open(fileobj=output, mode="w") as archive:
+                        member = tarfile.TarInfo("artifacts/result.txt")
+                        member.size = 7
+                        archive.addfile(member, io.BytesIO(b"fixture"))
+                    output.seek(0)
+                    yield SimpleNamespace(stdout=output), lambda: timeout
 
             def powershell(self, script, **options):
                 if script.startswith("$OutputEncoding="):
