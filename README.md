@@ -40,9 +40,21 @@ Verify the installation.
 ```
 
 Use the executable's absolute path or activate the environment for the examples
-below. Installation is separate from [host and worker setup](docs/OPERATIONS.md#host-setup).
-For offline receipt and artifact verification, install
-[`vm-runner-receipt`](docs/LOCAL-VERIFICATION.md#read-one-local-receipt) with Cargo.
+below. Follow [host and worker setup](docs/OPERATIONS.md#host-setup) for provider tools.
+
+Local Tart artifact collection and offline receipt verification use the Rust
+companion `vm-runner-receipt`. Build it from the same reviewed VM Runner commit
+as the Python installation. To install it beside the host interpreter, run from
+that checkout:
+
+```sh
+mise exec -- cargo install --locked --path . --root "$vm_runner_environment"
+```
+
+On an offline execution host, place the corresponding verified host executable
+in the Python environment's `bin` directory. Set `VM_RUNNER_RECEIPT_BIN` to an
+absolute path when running VM Runner from a checkout or otherwise using a helper
+outside that environment. The companion runs on the host.
 
 ## Run an independent project
 
@@ -97,6 +109,8 @@ mise exec -- uv build --out-dir "$vm_runner_source/dist" "$vm_runner_source"
 ```
 
 Use a checked wheel in a [versioned controller environment](docs/CONTROLLER-RELEASE.md#stage-and-identify-the-release).
+Use `cargo build --locked --release` from the same reviewed source for the
+host companion. Retain the executable's SHA-256 with the wheel and source revision.
 The [manual lifecycle check](docs/OPERATIONS.md#native-lifecycle-check) exercises a dedicated worker.
 
 `vm_runner/` contains the runtime, guest helpers and [configuration template](vm_runner/config.example.toml).

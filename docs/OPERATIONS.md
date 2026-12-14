@@ -13,12 +13,13 @@ Install [VM Runner](../README.md#install) for normal operation. Use the
 [development checks](../README.md#develop-vm-runner) when working from a checkout.
 Install only the host tools for the jobs you will run:
 
-| Use                                          | Host tools                                 |
-| -------------------------------------------- | ------------------------------------------ |
-| Checkout and checks                          | Git and `mise` for Python and check tools. |
-| Actions management and private source export | Authenticated `gh`.                        |
-| macOS workers                                | Native Tart on Apple Silicon.              |
-| Windows workers                              | Parallels Desktop and `prlctl`.            |
+| Use                                          | Host tools                                   |
+| -------------------------------------------- | -------------------------------------------- |
+| Checkout and checks                          | Git and `mise` for Python and check tools.   |
+| Actions management and private source export | Authenticated `gh`.                          |
+| macOS workers                                | Native Tart on Apple Silicon.                |
+| Local Tart artifact collection               | [`vm-runner-receipt`](../README.md#install). |
+| Windows workers                              | Parallels Desktop and `prlctl`.              |
 
 Set `host.tart` to the native [Tart executable](https://github.com/openai/tart/releases/tag/2.41.1).
 This release supports guest-agent execution and offline guest networking.

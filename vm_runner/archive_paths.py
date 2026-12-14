@@ -106,22 +106,3 @@ def windows_zip_members(archive, limit=MAXIMUM_BYTES, *, reserved_roots=()):
     if reserved_roots and any(key.partition("/")[0] in reserved_roots for key in paths):
         raise ValueError("Source archive collides with a workspace ownership record")
     return members
-
-
-def tart_artifact_members(archive, *, root):
-    """Validate Tart artifact entries before host extraction."""
-    label = "Guest artifact archive"
-    paths = TarPathTree(label=label)
-    for member in archive:
-        parts = posix_parts(member.name)
-        directory = member.isdir()
-        if not (directory or member.isfile() and not member.issparse()):
-            raise ValueError(
-                "Tart artifact members require ordinary non-sparse files or directories"
-            )
-        if parts[0] != root:
-            raise ValueError(f"{label} has an unsafe or duplicate member")
-        if not directory and len(parts) == 1:
-            raise ValueError(f"{label} root must be a directory")
-        paths._add_parts(parts, directory)
-        yield member, parts

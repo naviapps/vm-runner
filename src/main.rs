@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::error::Error;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
@@ -151,8 +151,31 @@ fn inspect(location: Location, options: Options) -> Check<Value> {
 }
 
 fn run() -> Check<()> {
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    match arguments.peek().and_then(|argument| argument.to_str()) {
+        Some("--tart-extractor-protocol") => {
+            if arguments.count() != 1 {
+                return Err("--tart-extractor-protocol takes no arguments".into());
+            }
+            println!("1");
+            return Ok(());
+        }
+        Some("--extract-tart-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [archive, staging, root, limit] = args.as_slice() else {
+                return Err("--extract-tart-v1 requires ARCHIVE STAGING ROOT MAXIMUM_BYTES".into());
+            };
+            let root = root.to_str().ok_or("Guest artifact root is not UTF-8")?;
+            let limit = limit
+                .to_str()
+                .and_then(|limit| limit.parse().ok())
+                .ok_or("Invalid guest artifact size limit")?;
+            return archive::extract_tart(Path::new(archive), Path::new(staging), root, limit);
+        }
+        _ => {}
+    }
     let mut output = io::stdout().lock();
-    if let Some((location, options)) = parse(std::env::args_os().skip(1))? {
+    if let Some((location, options)) = parse(arguments)? {
         serde_json::to_writer_pretty(&mut output, &inspect(location, options)?)?;
         writeln!(output)?;
     } else {

@@ -4,21 +4,20 @@ Callers own payload validation, command selection and result acceptance. This mo
 never imports a product or treats a successful guest command as product acceptance.
 """
 
+import hashlib
 import json
 import os
 import shutil
 import stat
 import subprocess
-import tarfile
+import sys
 import tempfile
 import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from .archive_paths import TarPathTree as TarPathTree
-from .archive_paths import tart_artifact_members
 from .artifacts import copy_with_digest, staged_output, synced_artifact_output
 from .parallels import Parallels
 from .state import (
@@ -66,6 +65,60 @@ def _check_artifact_root(root):
         raise ValueError("Artifact root collides with an execution record")
 
 
+def _extractor_digest(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Expected an ordinary Tart artifact extractor executable")
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+@dataclass(frozen=True)
+class _TartExtractor:
+    path: Path
+    sha256: str
+
+    def verify(self):
+        if _extractor_digest(self.path) != self.sha256:
+            raise ValueError("Tart artifact extractor changed after preflight")
+
+
+def _tart_extractor():
+    path = Path(
+        os.environ.get("VM_RUNNER_RECEIPT_BIN", Path(sys.executable).with_name("vm-runner-receipt"))
+    )
+    hint = "Install the matching host vm-runner-receipt or set VM_RUNNER_RECEIPT_BIN"
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(hint)
+    path = path.resolve(strict=True)
+    extractor = _TartExtractor(path, _extractor_digest(path))
+    result = subprocess.run(
+        [path, "--tart-extractor-protocol"],
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    if result.returncode or result.stdout.strip() != b"1":
+        raise ValueError(f"{hint}: incompatible Tart extraction protocol")
+    extractor.verify()
+    return extractor
+
+
+def _extract_tart(extractor, pending, staging, root, maximum_bytes):
+    extractor.verify()
+    result = subprocess.run(
+        [extractor.path, "--extract-tart-v1", pending, staging, root, str(maximum_bytes)],
+        capture_output=True,
+        check=False,
+    )
+    extractor.verify()
+    if result.returncode:
+        diagnostic = (
+            result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
+        )
+        raise ValueError(diagnostic or "Guest artifact extraction failed")
+
+
 def _receipt_error(error, stage):
     # Subprocess exceptions render the full argv, which can include environment
     # assignments and inline guest programs. The receipt only needs the outcome.
@@ -86,6 +139,7 @@ class Session:
     vm: object
     log: object
     uploaded: bool = False
+    tart_extractor: _TartExtractor | None = None
 
     @property
     def lease(self):
@@ -131,6 +185,8 @@ class Session:
 
     def collect_tar(self, command, *, root="results", maximum_bytes=16 * 1024**3, timeout=300):
         _check_artifact_root(root)
+        if type(maximum_bytes) is not int or not 1 <= maximum_bytes < 2**64:
+            raise ValueError("Artifact size limit must be a positive uint64")
         destination = self.directory / root
         retained = self.directory / "guest-results.tar"
         if (
@@ -140,35 +196,40 @@ class Session:
             or retained.is_symlink()
         ):
             raise FileExistsError("Guest artifact destination already exists")
-        with staged_output(retained, prefix=".guest-results-") as pending:
-            with (
-                synced_artifact_output(pending, permissions=0o600) as output,
-                closing(
-                    self.vm.execute_chunks(*command, timeout=timeout, stderr=self.log)
-                ) as chunks,
-            ):
-                received, digest = copy_with_digest(
-                    chunks,
-                    output,
-                    maximum_bytes=maximum_bytes,
-                    overflow_message="Guest artifact archive exceeds size limit",
-                )
-            with tarfile.open(pending) as archive:
-                members = [member for member, _ in tart_artifact_members(archive, root=root)]
-                if sum(member.size for member in members) > maximum_bytes:
-                    raise ValueError("Expanded guest artifacts exceed size limit")
-                with tempfile.TemporaryDirectory(
-                    dir=self.directory, prefix=".guest-extract-"
-                ) as staging:
-                    archive.extractall(staging, members=members, filter="data")
-                    if not (Path(staging) / root).is_dir():
-                        raise ValueError("Guest artifact root must be a directory")
-                    os.rename(Path(staging) / root, destination)
+        extractor = self.tart_extractor or _tart_extractor()
+        with tempfile.TemporaryDirectory(dir=self.directory, prefix=".guest-extract-") as staging:
+            extracted = Path(staging) / root
+            verified_archive = None
+            try:
+                with staged_output(retained, prefix=".guest-results-") as pending:
+                    with (
+                        synced_artifact_output(pending, permissions=0o600) as output,
+                        closing(
+                            self.vm.execute_chunks(*command, timeout=timeout, stderr=self.log)
+                        ) as chunks,
+                    ):
+                        received, digest = copy_with_digest(
+                            chunks,
+                            output,
+                            maximum_bytes=maximum_bytes,
+                            overflow_message="Guest artifact archive exceeds size limit",
+                        )
+                    _extract_tart(extractor, pending, staging, root, maximum_bytes)
+                    verified_archive = pending.lstat()
+                _publish_directory(extracted, destination)
+            except BaseException:
+                # A completed rename makes both outputs available as verified diagnostics.
+                if verified_archive is not None and extracted.exists():
+                    with suppress(FileNotFoundError):
+                        if os.path.samestat(retained.lstat(), verified_archive):
+                            retained.unlink()
+                raise
         self.receipt["artifactArchive"] = {
             "file": retained.name,
             "sha256": digest,
             "bytes": received,
         }
+        self.receipt["artifactExtractorSHA256"] = extractor.sha256
         return destination
 
 
@@ -253,11 +314,17 @@ def _publish_local_result(job, result, destination):
         info = entry.lstat()
         if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
             raise ValueError("Unsafe local result entry: " + str(entry.relative_to(result)))
+    _publish_directory(result, destination)
+    sync_directory(destination.parent)
+
+
+def _publish_directory(result, destination):
+    """Move a staged directory into a new destination reserved by this process."""
     destination.mkdir(mode=0o700)
     reserved = destination.stat()
     try:
         result.rename(destination)
-    except OSError:
+    except BaseException:
         try:
             current = destination.lstat()
             if (current.st_dev, current.st_ino) == (reserved.st_dev, reserved.st_ino):
@@ -265,7 +332,6 @@ def _publish_local_result(job, result, destination):
         except OSError:
             pass
         raise
-    sync_directory(destination.parent)
 
 
 def execute_job(
@@ -298,6 +364,7 @@ def execute_job(
     if type(digest_owner_identity) is not bool or digest_owner_identity and provider != "tart":
         raise ValueError("Digesting the owner identity requires an explicit boolean and Tart")
     settings = local_host_settings(host, provider)
+    tart_extractor = None
     if provider == "parallels":
         from .local_windows import WindowsSession, validate
 
@@ -305,6 +372,8 @@ def execute_job(
     else:
         validate_tart_source(profile)
         validate_tart_resources(profile)
+        if collect is not None:
+            tart_extractor = _tart_extractor()
     with Lease(host["state"]), interruptible("VM execution"):
         recover_local(host)
         require_finished_actions(host["state"])
@@ -357,7 +426,9 @@ def execute_job(
                     if provider == "parallels":
                         session = WindowsSession(result, receipt, save, vm, log)
                     else:
-                        session = Session(result, receipt, save, vm, log)
+                        session = Session(
+                            result, receipt, save, vm, log, tart_extractor=tart_extractor
+                        )
                     if prepare is None or prepare(session) is not False:
                         receipt["state"] = "creating"
                         save()

@@ -12,8 +12,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-BINARY = "vm-runner-receipt"
+from tests._receipt_fixture import receipt_binary
+
 LEASE = "00000000-0000-4000-8000-000000000001"
 OTHER_COMMIT = "1" * 40
 WORKSPACE = "2" * 40
@@ -24,22 +24,7 @@ DIGEST = "3" * 64
 class LocalReceiptTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        installed = os.environ.get("VM_RUNNER_RECEIPT_BIN")
-        if installed:
-            cls.binary = Path(installed).resolve(strict=True)
-            return
-        messages = subprocess.check_output(
-            ["cargo", "build", "--locked", "--bin", BINARY, "--message-format=json"],
-            cwd=ROOT,
-            text=True,
-        )
-        [cls.binary] = [
-            message["executable"]
-            for line in messages.splitlines()
-            if (message := json.loads(line)).get("reason") == "compiler-artifact"
-            and message.get("executable")
-            and message["target"]["name"] == BINARY
-        ]
+        cls.binary = receipt_binary()
 
     def setUp(self):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -119,6 +104,22 @@ class LocalReceiptTests(unittest.TestCase):
         }
         self.write_receipt(backend="parallels", artifactArchive=descriptor)
         return descriptor
+
+    def test_extract_tart_uses_the_same_exact_members_and_private_modes(self):
+        packed = self.directory / "guest.tar"
+        with tarfile.open(packed, "w", format=tarfile.PAX_FORMAT) as archive:
+            member = tarfile.TarInfo("artifacts/build/run.sh")
+            member.mode = 0o4777
+            member.size = len(data := b"#!/bin/sh\n")
+            archive.addfile(member, io.BytesIO(data))
+        result = self.run_receipt(
+            "--extract-tart-v1", packed, self.directory, "artifacts", str(packed.stat().st_size)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        extracted = self.directory / member.name
+        self.assertEqual(extracted.read_bytes(), data)
+        self.assertEqual(extracted.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(extracted.parent.stat().st_mode & 0o777, 0o700)
 
     def test_tart_member_verification_binds_multiple_existing_files_and_raw_tail(self):
         files = {"artifacts/summary.json": b"{}", "artifacts/logs/unit.log": b"passed"}

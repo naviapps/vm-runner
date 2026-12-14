@@ -10,10 +10,13 @@ import tarfile
 import tempfile
 import unittest
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from tests._receipt_fixture import receipt_binary
 from vm_runner import local, state
+from vm_runner.archive_paths import TarPathTree
 from vm_runner.parallels import Parallels
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, write_json
 from vm_runner.vm import Runtime, TartVM
@@ -37,7 +40,7 @@ def archive_bytes(entries=None):
 
 class TarPathTreeTests(unittest.TestCase):
     def test_accepts_distinct_roots_and_explicit_directories_after_their_children(self):
-        paths = local.TarPathTree(label="Source archive")
+        paths = TarPathTree(label="Source archive")
         self.assertEqual(paths.add("app/Folder/file", directory=False), ("app", "Folder", "file"))
         self.assertEqual(paths.add("app/Folder", directory=True), ("app", "Folder"))
         self.assertEqual(paths.add("app", directory=True), ("app",))
@@ -47,6 +50,12 @@ class TarPathTreeTests(unittest.TestCase):
 
 
 class LocalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.enterClassContext(
+            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())})
+        )
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -457,6 +466,11 @@ class LocalTests(unittest.TestCase):
                 "sha256": hashlib.sha256(retained).hexdigest(),
             },
         )
+        with receipt_binary().open("rb") as helper:
+            self.assertEqual(
+                receipt["artifactExtractorSHA256"],
+                hashlib.file_digest(helper, "sha256").hexdigest(),
+            )
         self.assertEqual(self.events[-1], "cleanup")
         self.assertFalse(list(directory.glob(".guest-*")))
 
@@ -718,24 +732,15 @@ class LocalTests(unittest.TestCase):
             self.output = archive_bytes(
                 [(first, b"first", tarfile.REGTYPE), (second, b"second", tarfile.REGTYPE)]
             )
-            with (
-                self.subTest(first=first, second=second),
-                patch.object(
-                    tarfile.TarFile,
-                    "extractall",
-                    autospec=True,
-                    side_effect=tarfile.TarFile.extractall,
-                ) as extract,
-            ):
+            with self.subTest(first=first, second=second):
                 directory, receipt = self.run_job(
                     operation,
                     collect=lambda session: session.collect_tar(["/usr/bin/tar", "-cf", "-"]),
                 )
                 self.assertEqual(receipt["exitCode"], 1)
                 self.assertEqual(
-                    receipt["artifactError"], "Guest artifact archive has ambiguous member names"
+                    receipt["artifactError"], "Retained Tart archive has ambiguous member names"
                 )
-                extract.assert_not_called()
                 self.assertNotIn("artifactArchive", receipt)
                 self.assertFalse((directory / "results").exists())
                 self.assertFalse((directory / "guest-results.tar").exists())
@@ -854,6 +859,89 @@ class LocalTests(unittest.TestCase):
             with self.subTest(root=root), self.assertRaisesRegex(ValueError, diagnostic):
                 session.collect_tar(["/usr/bin/tar", "-cf", "-"], root=root)
         session.vm.execute_chunks.assert_not_called()
+
+    def test_tart_collection_requires_the_host_companion_before_creating_the_vm(self):
+        legacy = self.root / "legacy-helper"
+        legacy.write_text('#!/bin/sh\nprintf "0\\n"\n')
+        legacy.chmod(0o700)
+        for helper in (self.root / "missing-helper", legacy):
+            with (
+                self.subTest(helper=helper.name),
+                patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(helper)}),
+                self.assertRaisesRegex(ValueError, "VM_RUNNER_RECEIPT_BIN"),
+            ):
+                self.run_job(Mock(), collect=Mock())
+        self.assertFalse(self.events)
+        self.assertFalse((self.root / "results").exists())
+
+    def test_tart_collection_rejects_extractor_changed_after_preflight(self):
+        original = Path(os.environ["VM_RUNNER_RECEIPT_BIN"])
+        helper = self.root / "vm-runner-receipt"
+        shutil.copy2(original, helper)
+
+        def operation(session):
+            session.uploaded = True
+            with helper.open("ab") as stream:
+                stream.write(b"replaced fixture bytes")
+
+        with patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(helper)}):
+            directory, receipt = self.run_job(
+                operation, collect=lambda session: session.collect_tar(["/usr/bin/tar", "-cf", "-"])
+            )
+        self.assertEqual(
+            receipt["artifactError"], "Tart artifact extractor changed after preflight"
+        )
+        self.assertNotIn("artifactExtractorSHA256", receipt)
+        self.assertFalse((directory / "guest-results.tar").exists())
+        self.assertFalse((directory / "results").exists())
+
+    def test_late_artifact_collisions_keep_existing_results_and_do_not_publish_partial_output(self):
+        def operation(session):
+            session.uploaded = True
+
+        for collision in ("guest-results.tar", "results"):
+            with self.subTest(collision=collision):
+
+                def collect(session):
+                    def transfer(*command, **options):
+                        yield self.output
+                        (session.directory / collision).write_bytes(b"retained by another writer")
+
+                    session.vm.execute_chunks = transfer
+                    session.collect_tar(["/usr/bin/tar", "-cf", "-"])
+
+                directory, receipt = self.run_job(operation, collect=collect)
+                self.assertEqual(receipt["exitCode"], 1)
+                self.assertNotIn("artifactArchive", receipt)
+                self.assertEqual(
+                    (directory / collision).read_bytes(), b"retained by another writer"
+                )
+                other = "results" if collision == "guest-results.tar" else "guest-results.tar"
+                self.assertFalse((directory / other).exists())
+                self.assertFalse(list(directory.glob(".guest-*")))
+
+    def test_collection_interrupted_after_linking_archive_rolls_back_incomplete_publication(self):
+        def operation(session):
+            session.uploaded = True
+
+        staged_output = local.staged_output
+
+        @contextmanager
+        def interrupt_after_linking(path, **options):
+            with staged_output(path, **options) as pending:
+                yield pending
+            self.assertTrue(path.is_file())
+            raise state.ExecutionInterrupted("interrupted before publication")
+
+        with patch.object(local, "staged_output", interrupt_after_linking):
+            directory, receipt = self.run_job(
+                operation, collect=lambda session: session.collect_tar(["/usr/bin/tar", "-cf", "-"])
+            )
+        self.assertEqual(receipt["artifactError"], "interrupted before publication")
+        self.assertNotIn("artifactArchive", receipt)
+        self.assertFalse((directory / "guest-results.tar").exists())
+        self.assertFalse((directory / "results").exists())
+        self.assertFalse(list(directory.glob(".guest-*")))
 
     def test_invalid_profile_or_host_is_rejected_before_provider_construction(self):
         for key, value in (("image", "mutable:latest"), ("cpu", 0), ("memory", 1)):

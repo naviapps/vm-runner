@@ -1,7 +1,8 @@
-//! Read retained archives and verify selected extracted files without following links.
+//! Extract Tart artifacts and inspect retained archives without following links.
 
 use caseless::Caseless;
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+use rustix::io::Errno;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -221,11 +222,15 @@ fn valid_windows_part(part: &str) -> bool {
         )
 }
 
-fn tar_member_digests(reader: impl Read, requested: &HashSet<&str>) -> Result<Digests> {
+fn read_tar<R: Read>(
+    reader: R,
+    expected_root: Option<&str>,
+    mut consume: impl FnMut(&str, &mut tar::Entry<'_, R>) -> Result<()>,
+) -> Result<bool> {
     let mut archive = tar::Archive::new(reader);
     let invalid = |error| Kind::Tar.invalid_archive(error);
-    let mut found = Digests::new();
-    let mut root = None::<String>;
+    let mut root = expected_root.map(str::to_owned);
+    let mut seen = false;
     let mut paths = Paths::default();
     for entry in archive.entries().map_err(invalid)? {
         let mut entry = entry.map_err(invalid)?;
@@ -260,10 +265,10 @@ fn tar_member_digests(reader: impl Read, requested: &HashSet<&str>) -> Result<Di
                 _ => {}
             }
         }
-        let raw_name = entry.path_bytes();
+        let raw_name = entry.path_bytes().into_owned();
         if pax_name
             .as_deref()
-            .is_some_and(|path| path != raw_name.as_ref())
+            .is_some_and(|path| path != raw_name.as_slice())
         {
             return Err(ambiguous.into());
         }
@@ -284,16 +289,88 @@ fn tar_member_digests(reader: impl Read, requested: &HashSet<&str>) -> Result<Di
             return Err("Retained Tart archive root must be a directory".into());
         }
         paths.add(name, directory, Kind::Tar)?;
+        consume(name, &mut entry)?;
+        seen = true;
+    }
+    Ok(seen)
+}
+
+fn tar_member_digests(reader: impl Read, requested: &HashSet<&str>) -> Result<Digests> {
+    let mut found = Digests::new();
+    read_tar(reader, None, |name, entry| {
         if requested.contains(name) {
-            if directory {
+            if entry.header().entry_type().is_dir() {
                 return Err("Expected a regular Tart artifact member".into());
             }
-            let name = name.to_owned();
-            let digest = DigestReader::new(entry, size).finish().map_err(invalid)?;
-            found.insert(name, (size, digest));
+            let size = entry.size();
+            let digest = DigestReader::new(entry, size)
+                .finish()
+                .map_err(|error| Kind::Tar.invalid_archive(error))?;
+            found.insert(name.to_owned(), (size, digest));
         }
-    }
+        Ok(())
+    })?;
     Ok(found)
+}
+
+// The caller owns the private staging directory and publishes the result only
+// after this returns successfully and the guest transport has closed.
+pub(super) fn extract_tart(source: &Path, staging: &Path, root: &str, limit: u64) -> Result<()> {
+    if exact_parts(root)?.count() != 1 {
+        return Err("Guest artifact root must be a single path component".into());
+    }
+    let file: File = open(
+        source,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into();
+    let before = file.metadata()?;
+    if !before.is_file() || before.len() > limit {
+        return Err("Expected an ordinary guest artifact TAR within the size limit".into());
+    }
+    let stage = open_directory(staging)?;
+    mkdirat(&stage, root, Mode::RWXU)?;
+    let root_directory: File = openat(&stage, root, DIRECTORY_FLAGS, Mode::empty())?.into();
+    let mut expanded = 0u64;
+    let seen = read_tar(BufReader::new(&file), Some(root), |name, entry| {
+        let size = entry.size();
+        expanded = expanded
+            .checked_add(size)
+            .filter(|total| *total <= limit)
+            .ok_or("Expanded guest artifacts exceed size limit")?;
+        let directory = entry.header().entry_type().is_dir();
+        let mut parent = root_directory.try_clone()?;
+        let mut portions = name.split('/').skip(1).peekable();
+        while let Some(part) = portions.next() {
+            if directory || portions.peek().is_some() {
+                match mkdirat(&parent, part, Mode::RWXU) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                parent = openat(&parent, part, DIRECTORY_FLAGS, Mode::empty())?.into();
+                continue;
+            }
+            let mode = if entry.header().mode()? & 0o100 != 0 {
+                Mode::RWXU
+            } else {
+                Mode::RUSR | Mode::WUSR
+            };
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+            let mut output: File = openat(&parent, part, flags, mode)?.into();
+            if io::copy(entry, &mut output)? != size {
+                return Err("Guest artifact TAR member is truncated".into());
+            }
+        }
+        Ok(())
+    })?;
+    if !seen {
+        return Err("Guest artifact root must be a directory".into());
+    }
+    if file_identity(&file.metadata()?) != file_identity(&before) {
+        return Err("Guest artifact TAR changed while reading".into());
+    }
+    Ok(())
 }
 
 fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) -> Result<Digests> {

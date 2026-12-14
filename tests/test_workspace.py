@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 from tests._git_fixtures import export_pack
 from tests._git_fixtures import git as fixture_git
+from tests._receipt_fixture import receipt_binary
 from vm_runner import local, workspace, workspace_snapshot
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, LeaseBusy
 
@@ -25,6 +26,9 @@ from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, LeaseBusy
 class WorkspaceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.enterClassContext(
+            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())})
+        )
         root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         source = root / "repository"
         source.mkdir()

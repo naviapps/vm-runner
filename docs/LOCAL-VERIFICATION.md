@@ -277,8 +277,11 @@ credentials, and enables no host folder, clipboard, audio or USB sharing.
 
 For Tart, `collect_tart_directory(session, root, exclude=())` collects one
 top-level guest directory. Use `session.collect_tar` when the caller supplies
-the archive command. Set `profile["provider"] = "parallels"` for the Windows
-session methods described below.
+an uncompressed TAR command. Install the [Rust companion](../README.md#install)
+on the host before calling `execute_job` with a Tart collection callback.
+`VM_RUNNER_RECEIPT_BIN` selects an absolute executable path for wrappers that
+import VM Runner from a checkout. Set `profile["provider"] = "parallels"` for
+the Windows session methods described below.
 Tart's `session.upload_archive(path, timeout=120)` creates the private guest
 directory, streams the tar to the guest extractor, and writes the lease marker in
 one command. Leave the guest workspace's top-level `lease.json` available for
@@ -294,7 +297,9 @@ registration/conclusion/cancellation policy above the same generic Tart lifecycl
 Each local job has a UUID, private result directory, `vm.log` and durable
 `lease.json`. Caller-specific selections and source records live in `context`;
 ownership, VM identity, execution/cleanup outcomes and artifact hashes live in the
-execution record. A zero execution exit code means the caller's operation and
+execution record. Successful Tart collection records the host executable digest
+as `artifactExtractorSHA256`. It checks the digest at preflight and around
+extraction. A zero execution exit code means the caller's operation and
 collection completed; callers must assert their own result contract. Source/test
 acceptance is never inferred from cleanup success.
 
@@ -310,7 +315,9 @@ After an uploaded operation fails or receives SIGINT/SIGTERM, collection is
 attempted before cleanup. Tart collection has a separate 300-second deadline, checks raw
 and expanded sizes before extraction (16 GiB by default), and accepts only regular
 files/directories below the selected root. It refuses links, traversal, duplicate
-members and existing destinations. Failed/partial transfers and staging trees are
+members and existing destinations. Extracted files use private permissions and
+retain the owner's executable bit. Guest ownership and timestamps are discarded.
+Failed/partial transfers and staging trees are
 removed; complete checksummed archives and extracted diagnostics remain private.
 Collection and checkpoint failures cannot bypass VM cleanup. Unknown clone outcomes,
 changed disk/process identities and failed cleanup remain explicit in the receipt
@@ -319,8 +326,8 @@ for owner inspection. No automatic wildcard recovery or cache pruning is perform
 ### Read one local receipt
 
 Install the standalone Rust verifier on macOS or Linux from the reviewed VM
-Runner checkout. The controller wheel and guest helpers retain their existing
-Python installation.
+Runner checkout. For live Tart collection, install it into the host environment
+as described in the [installation guide](../README.md#install).
 
 ```sh
 mise exec -- cargo install --locked --path .
