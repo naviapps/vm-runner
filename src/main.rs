@@ -157,7 +157,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("2");
+            println!("3");
             return Ok(());
         }
         Some("--extract-tart-v1") => {
@@ -187,6 +187,12 @@ fn run() -> Check<()> {
             serde_json::to_writer(io::stdout().lock(), &summary)?;
             println!();
             return Ok(());
+        }
+        Some("--validate-tart-paths-v1") => {
+            if arguments.count() != 1 {
+                return Err("--validate-tart-paths-v1 takes no arguments".into());
+            }
+            return archive::validate_tart_paths(io::stdin().lock());
         }
         _ => {}
     }

@@ -210,6 +210,20 @@ impl Paths {
     }
 }
 
+pub(super) fn validate_tart_paths(input: impl Read) -> Result<()> {
+    let mut bytes = Vec::new();
+    input.take(MAXIMUM_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAXIMUM_BYTES {
+        return Err("Tart member path inventory exceeds size limit".into());
+    }
+    let entries: Vec<(String, bool)> = serde_json::from_slice(&bytes)?;
+    let mut paths = Paths::default();
+    for (name, directory) in entries {
+        paths.add(&name, directory, Kind::Tar)?;
+    }
+    Ok(())
+}
+
 fn valid_windows_part(part: &str) -> bool {
     if part.ends_with(['.', ' ']) || part.chars().any(|ch| ch < ' ' || "<>:\"|?*".contains(ch)) {
         return false;

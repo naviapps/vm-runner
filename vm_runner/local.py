@@ -111,10 +111,20 @@ def _tart_extractor():
         timeout=5,
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"2":
+    if result.returncode or result.stdout.strip() != b"3":
         raise ValueError(f"{hint}: incompatible Tart archive protocol")
     extractor.verify()
     return extractor
+
+
+def validate_tart_paths(members):
+    """Validate an iterable of (member path, is directory) pairs with the host tool."""
+    _tart_extractor().run(
+        ["--validate-tart-paths-v1"],
+        input=json.dumps(list(members), ensure_ascii=False).encode(),
+        timeout=30,
+        failure="Invalid Tart archive member paths",
+    )
 
 
 def _receipt_error(error, stage):
