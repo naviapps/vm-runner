@@ -1,15 +1,11 @@
 # VM Runner
 
-Run a project's commands inside an isolated macOS or Windows VM, then collect its
-results and restore or discard the worker. VM Runner runs on an Apple Silicon Mac using
-Tart or a dedicated Parallels machine. It needs Python 3.11.4 or later and has no
-Python runtime dependencies.
-
-Local verification takes any Git workspace and explicit command. GitHub Actions
-integration registers a one-job worker for an enrolled repository and workflow;
-GitHub owns the queue, logs and conclusions. Each project owns its build commands,
-tests and dependency policy. VM Runner owns source transport, execution ownership,
-isolation, artifact collection and cleanup.
+Run a project's explicit commands in a Tart macOS VM or a dedicated Parallels
+Windows VM on Apple Silicon. VM Runner handles source transport, isolation,
+artifact collection and cleanup. GitHub Actions can use one-job workers for
+enrolled workflows, with GitHub owning the queue and conclusions. Each project
+owns its build, test and dependency policy. The runtime requires Python 3.11.4
+or later and uses the standard library.
 
 ## Install
 
@@ -43,16 +39,13 @@ Verify the installation.
 "$vm_runner_environment/bin/vm-runner" --help
 ```
 
-The examples below use `vm-runner` from that environment's `bin/` directory. You
-can use its absolute path or activate the environment for an interactive shell.
-Installation does not create a VM, register a runner or install a background
-service. Tart, Parallels CLI and GitHub CLI are used by their selected integrations.
+Use the executable's absolute path or activate the environment for the examples
+below. Installation is separate from [host and worker setup](docs/OPERATIONS.md#host-setup).
 
 ## Run an independent project
 
-[Configure and probe a profile](docs/OPERATIONS.md#configuration-and-first-probe),
-then run the project's command in that profile. The guest needs the tools
-required by the command, and ordinary verification uses the installed CLI:
+[Configure and probe a profile](docs/OPERATIONS.md#configuration-and-first-probe)
+with the tools required by the guest command.
 
 ```sh
 vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
@@ -63,12 +56,10 @@ vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
 Local execution needs no GitHub API call, push or runner registration. For a complete
 example with no private dependencies, use the [independent project check](examples/minimal/README.md).
 
-- [Local verification](docs/LOCAL-VERIFICATION.md): source capture, explicit commands and results.
-- [Host and controller operation](docs/OPERATIONS.md): VM profiles, shared execution state and enrolled Actions workers.
-- [Controller releases](docs/CONTROLLER-RELEASE.md): switch an idle host and roll back.
-- Prepare a guest for [macOS ARM64](docs/OPERATIONS.md#macos-arm64) or [Windows ARM64](docs/OPERATIONS.md#windows-arm64).
-
-For GitHub Actions integration, see [workflow eligibility](docs/OPERATIONS.md#workflow-eligibility).
+- [Local verification](docs/LOCAL-VERIFICATION.md) covers source capture and results.
+- [Operations](docs/OPERATIONS.md) covers [macOS](docs/OPERATIONS.md#macos-arm64),
+  [Windows](docs/OPERATIONS.md#windows-arm64) and [Actions enrollment](docs/OPERATIONS.md#workflow-eligibility).
+- [Controller releases](docs/CONTROLLER-RELEASE.md) covers idle switches and rollback.
 
 ## Develop VM Runner
 
@@ -90,19 +81,14 @@ mise trust mise.toml
 mise run check
 ```
 
-These tasks use pinned public tools. Neither test path requires a controller
-configuration, private tooling checkout or VM. The package gate builds an
-sdist and its wheel, installs the wheel in a temporary environment and invokes
-the installed CLI outside the checkout. Keep host configuration and VM data
-outside a development checkout. For base builds or controller deployment, check
-out the reviewed revision with `git switch --detach FULL_COMMIT_SHA`.
-
-`mise run lint` runs source checks, `mise run format` formats owned files, and
-`mise run check-package` repeats the installed-CLI check. Use
-`mise run check-minimum-python` to exercise Python 3.11. CI uses
-`mise run check-supported-python` to run the suite on both interpreters and
-installs the same wheel in two fresh environments. Use a checked wheel in a
-[versioned controller environment](docs/CONTROLLER-RELEASE.md#stage-and-identify-the-release).
+The checks use pinned public tools and run independently of controller settings,
+private checkouts and VMs. Keep host configuration and VM data outside the checkout.
+`mise run check-package` builds an sdist and its wheel, then tests the installed CLI
+outside the checkout. `mise run check-minimum-python` checks Python 3.11, and
+[CI](.github/workflows/check.yml) runs `mise run check-supported-python` on both
+interpreters with the same wheel. Use `mise run lint` for source checks and
+`mise run format` to format owned files. For a base build or controller deployment,
+use `git switch --detach FULL_COMMIT_SHA` with the reviewed revision.
 
 ### Build distributions
 
@@ -115,25 +101,14 @@ git archive "$vm_runner_revision" | tar -xf - -C "$vm_runner_source"
 mise exec -- uv build --out-dir "$vm_runner_source/dist" "$vm_runner_source"
 ```
 
-This builds the source distribution and then the wheel from it. Both contain the
-CLI and its runtime files. Run the development checks in a source checkout.
+Use a checked wheel in a [versioned controller environment](docs/CONTROLLER-RELEASE.md#stage-and-identify-the-release).
+The [manual lifecycle check](docs/OPERATIONS.md#native-lifecycle-check) exercises a dedicated worker.
 
-[GitHub-hosted CI](.github/workflows/check.yml) runs source and clean-install
-checks without starting a user-managed VM. The
-[manual lifecycle workflow](docs/OPERATIONS.md#native-lifecycle-check)
-uses a dedicated worker to observe guest execution and cleanup.
-
-The source layout keeps the boundaries explicit:
-
-- `vm_runner/`: standard-library runtime and bundled guest helpers.
-- `vm_runner/config.example.toml`: the canonical bundled host, repository and guest-profile example.
-- `tests/`: ownership, transport, failure and recovery behavior.
-- `examples/`: independent consumer projects.
-- `tools/`: source checks and maintainer operations.
-
-Guest commands use the `VM_RUNNER_*` environment variables described in
-[local verification](docs/LOCAL-VERIFICATION.md#verify-the-captured-source) and
-[controller operation](docs/OPERATIONS.md).
+`vm_runner/` contains the runtime, guest helpers and [configuration template](vm_runner/config.example.toml).
+`tests/` exercises ownership and recovery, `examples/` contains independent consumers,
+and `tools/` contains source checks and maintainer operations.
+See [local verification](docs/LOCAL-VERIFICATION.md#verify-the-captured-source)
+for the `VM_RUNNER_*` variables passed to guest commands.
 
 ## License
 

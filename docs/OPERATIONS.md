@@ -1,12 +1,9 @@
 # Host and controller operation
 
-Use the installed `vm-runner` command for normal operation. Commands under
-`tools/` run from a reviewed source checkout.
-
-Use this guide to prepare profiles for local jobs as well as Actions. The
-[local verification guide](LOCAL-VERIFICATION.md) owns source capture, commands
-and result inspection; [controller releases](CONTROLLER-RELEASE.md) owns
-launchd installation, switches and rollback.
+Use the installed `vm-runner` for local jobs and Actions. Maintainer commands under
+`tools/` use a reviewed checkout. See [local verification](LOCAL-VERIFICATION.md)
+for source capture and results, and [controller releases](CONTROLLER-RELEASE.md)
+for launchd installation, switches and rollback.
 
 ## Host setup
 
@@ -177,11 +174,10 @@ observing the new disk identity.
    not move controller state as part of the VM storage change. If state must be
    moved separately, recover outstanding jobs and stop the idle controller,
    then move its state intact and update every configuration that uses it.
-3. Verify real self-hosted jobs for the enabled macOS profiles and representative
-   consumers. Check the GitHub results against the controller receipts: source
-   commit, profile, clone source and the candidate controller fingerprint.
-   Confirm clone cleanup and runner deregistration. A local probe or successful
-   UI test alone does not establish that Actions no longer use the old store.
+3. [Verify the switched release](CONTROLLER-RELEASE.md#verify-and-roll-back)
+   with self-hosted jobs for the affected profiles and consumers. Ensure each
+   receipt's clone source identifies the candidate inventory. Local probes and
+   UI tests provide separate evidence.
 4. Retire the old Tart inventory only after macOS CI works without it. Check
    the live configuration, process and outstanding recovery records for old
    storage references. Stop or finish all jobs that can still use that inventory,
@@ -299,10 +295,8 @@ lease while idle.
 
 For a new installation, set `host.launch_agent_label` to use your own launchd
 identity. Omitting it uses `com.naviapps.vm-runner`. Keep the same label when
-switching an existing controller. Use the label and live plist path from
-[release staging](CONTROLLER-RELEASE.md#stage-and-identify-the-release) to inspect
-the service with `launchctl print "gui/$(id -u)/$launch_label"` and stop it while
-idle with `launchctl bootout "gui/$(id -u)" "$live_plist"`.
+switching an existing controller. Follow the [idle switch procedure](CONTROLLER-RELEASE.md#switch-an-idle-host)
+for service inspection and shutdown.
 launchd opens `~/Library/Logs/vm-runner/controller.log` before Python can receive
 volume access, so the log stays in the user Library even when VMs are on an external disk.
 Stop the agent before manual `probe`, `recover` or `serve --once` operations.
@@ -328,24 +322,18 @@ added by this controller. Retain or remove local logs under the owner's retentio
 Repositories can explicitly enable local artifact collection. A workflow writes
 its native results/packages below `VM_RUNNER_ARTIFACTS_DIR`; after GitHub reports a terminal
 job result, the controller retains a checksummed ZIP beside the local receipt before
-restoring the guest. Only a complete archive is published; an existing destination,
-including a symbolic link, is never replaced. Transfers are limited to 64 MiB. The host never extracts or
-executes those guest outputs. This is local retention, not a GitHub artifact upload
-or proof that a particular packaged runtime passed acceptance.
-Windows collection uses the executable configured as `python`;
-it supports long paths and hidden files, rejects links and transfers bounded chunks.
-The ZIP clamps modification times to its supported date range while leaving the
-original files untouched.
-Windows collection also applies the 64 MiB limit to the total uncompressed inputs
-before hashing or creating the ZIP. Keep build caches outside the artifact directory.
-The owner file reserves the source root. Windows fingerprints the source bytes
-while writing the entries and records the result in the ZIP comment. It also
-hashes the ZIP as it writes it, including its final directory, within the archive
-size limit. Before reusing a completed archive after a lost transport response,
-Windows retention verifies ownership, current source bytes and ZIP entries.
-Bounded transport retries never repeat
-runner startup or native OS effects. The [local Windows API reference](LOCAL-VERIFICATION.md#local-windows-arm64-acceptance)
-describes its workspace, upload and collection recovery rules.
+restoring the guest. The host enforces a 64 MiB transfer limit, treats the ZIP as
+opaque and publishes only a complete archive at a fresh path. Symlinks also reserve
+the destination. Project acceptance verifies the retained output separately.
+
+Windows collection uses the configured `python`, supports long paths and hidden
+files, rejects links and transfers bounded chunks. It clamps timestamps in the ZIP
+while preserving the originals and checks the 64 MiB uncompressed limit before packing.
+Keep build caches outside the artifact directory. The owner file reserves the
+source root. The ZIP comment records the source fingerprint, and the archive
+hash covers all bytes including the final directory. A retry after a lost response
+reuses only a completed ZIP with matching ownership, source bytes and entries.
+
 The receipt preserves GitHub's terminal conclusion even if artifact retention fails;
 the overall controller outcome and VM cleanup are recorded separately. The Tart
 collector reports an invalid artifact root or failed size probe as a collection

@@ -39,11 +39,9 @@ termination.
 
 ## Local native commands
 
+Exit 255 or a transport timeout can leave a native command's outcome unknown.
 The [local Windows API](LOCAL-VERIFICATION.md#local-windows-arm64-acceptance)
-submits `execute` once and waits for its result over the same transport. Exit
-255 or a transport timeout can leave the guest command's outcome unknown. The
-receipt records the invocation failure. A collection callback can retain
-available output before the runner restores the stopped baseline.
+describes single execution, receipt diagnostics and collection before baseline restoration.
 
 When a long-running command needs to survive a lost launch response, the caller
 can supervise it inside one `execute_job` operation. Give the guest launcher an

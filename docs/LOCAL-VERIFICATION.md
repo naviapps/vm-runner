@@ -1,21 +1,18 @@
 # Local verification
 
-Install [VM Runner](../README.md#install), activate its environment, and configure the
-host and its profiles using the [operations guide](OPERATIONS.md) first. The
-installed `vm-runner` command and `python3 -m vm_runner` work outside a source checkout.
-The Python module examples below use that same environment. Only maintainer
-commands under `tools/` require a VM Runner checkout.
+[Install VM Runner](../README.md#install), activate its environment and
+[configure a profile](OPERATIONS.md#configuration-and-first-probe). Both `vm-runner`
+and the Python module examples work outside a checkout. Maintainer commands under
+`tools/` use a reviewed source checkout.
 
 ## Direct development feedback
 
-Select the workspace's own command and its required guest tools. See the
-[macOS quickstart](../README.md#run-an-independent-project) for `make check` and
-the [independent example](../examples/minimal/README.md) for running `check.py`
-with each platform's Python. Set a profile's optional `path` list to prepend
-directories to the guest command's search path. On Windows, use absolute
-local-drive directories such as `C:\Tools\bin`. For private dependencies,
-[prepare a source ZIP](#prepare-private-source-inputs) first. Select a focused
-check while fixing a failure, then run the project's complete acceptance gate.
+Run the workspace's command with its required guest tools. The
+[independent example](../examples/minimal/README.md) uses each platform's Python.
+A profile's `path` prepends tool directories. On Windows, use absolute local-drive
+paths such as `C:\Tools\bin`. [Prepare a source ZIP](#prepare-private-source-inputs)
+for private dependencies.
+
 Local source includes tracked and unignored working files, including dirty edits,
 and leaves HEAD, the index and user files unchanged. Use `.gitignore` or the
 repository's `info/exclude` for required exclusions because capture ignores
@@ -129,19 +126,8 @@ are checked before boot. A source change during capture requires a fresh attempt
 macOS preserves validated internal framework links. Windows explicitly omits those
 macOS framework links and records each omission; it cannot validate the macOS
 framework receipt. Other Windows source links, submodules and unresolved Git index
-entries are rejected. Direct execution does not fetch private Git dependencies or
-inject credentials. For offline Git dependencies, pass `--sources` and
-`--source-manifest` together before `--`. The archive uses the same `manifest.json`
-and numbered Git packs as controller source preparation. Before any VM operation,
-the host freezes the ZIP, checks its bounded contents and source hashes, and imports
-each source into a temporary bare Git repository to verify its pinned commit.
-Packs contain the pinned commit and its tree. Regenerate an older bundle archive
-from its original pin file and local repositories with
-[`prepare_local_sources`](#prepare-private-source-inputs).
-Pins come from the declared JSON file in the captured workspace, including dirty
-edits. The archive must contain exactly the declared repositories at their pinned
-commits. Both the workspace payload and dependency ZIP must fit
-`--maximum-bytes` independently.
+entries are rejected. [Prepare an offline source archive](#prepare-private-source-inputs)
+for private Git dependencies.
 
 An owned Tart acceptance check that verifies source integrity before and after a
 command can use `workspace_source.verify_selected_source`. Supply the exact
@@ -190,7 +176,8 @@ Python callers that prepare sources locally can call
 It accepts the repository mapping as clone URLs to checkout paths and returns
 the verified archive's `sha256`, `bytes`, and `manifest` after publication.
 
-Run the project with the archive and the same pin file.
+Pass the archive and the same pin file together before `--`. Direct execution uses
+local mirrors without injecting credentials or fetching private dependencies.
 
 ```sh
 vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
@@ -199,12 +186,16 @@ vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
   -- /usr/bin/make check
 ```
 
-Inside the existing execution lease, each provider installs the verified archive
-with its existing `install_sources` protocol before executing the local command.
-The command receives job-private `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM=1`,
-`GIT_TERMINAL_PROMPT=0` and `VM_RUNNER_SOURCE_MANIFEST`.
-Canonical dependency URLs resolve through the local mirrors on macOS and Windows;
-no sibling checkout, guest management credential or network source lookup is needed.
+Like controller preparation, the ZIP contains `manifest.json` and numbered Git
+packs. Before VM work, the host freezes the ZIP and checks size, hashes and exact
+pins from the captured pin file, including dirty edits. It imports each pack into
+a temporary bare repository to verify its commit and tree. The workspace and ZIP
+must each fit `--maximum-bytes`. Regenerate older bundle archives from their original
+pins and local repositories using the command above.
+
+Under the lease, each provider installs the archive before execution. The local
+mirrors resolve canonical URLs using job-private `GIT_CONFIG_GLOBAL`,
+`GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0` and `VM_RUNNER_SOURCE_MANIFEST`.
 The receipt records the archive digest and resolved sources. Temporary inputs are
 retired after execution.
 
@@ -245,15 +236,9 @@ shutdown before cloning. Boot a new clone to verify native tools and the
 manifest before adopting the returned name and identity. Keep project outputs
 in their developer workspace.
 
-For Windows, follow the [baseline setup and acceptance requirements](OPERATIONS.md#windows-arm64).
-Before sealing, disconnect setup media. Parallels device edits can reset omitted
-settings: include `--auto-share-gamepad off` when changing media and verify all
-isolation settings after every edit. Never relax the provider guard to accept drift.
-`session.vm.publish_baseline(name, description)` checks the owned guest against
-the baseline policy, stops it and checks policy again before creating the
-powered-off snapshot. It returns the new UUID without adopting it. Retain the
-prior accepted baseline until native acceptance passes. Source-only caches and
-public tool bases have separate provenance and must not be interchanged.
+For Windows, follow the [baseline setup](OPERATIONS.md#windows-arm64) and
+[baseline publication procedure](#publish-a-windows-baseline). Source-only caches
+and public tool bases have separate provenance and must not be interchanged.
 
 On macOS and Windows, set profile `path` and `environment` to select project
 tools and any caches prepared by the operator. Cleanup discards job changes.
@@ -405,8 +390,11 @@ paths. Pass the copied receipt explicitly with `--verify-artifact-member`.
 
 ### Publish a Windows baseline
 
-After preparing and checking the owned guest, disconnect setup media and
-publish a stopped snapshot from the running session.
+After preparing and checking the owned guest, disconnect setup media. Include
+`--auto-share-gamepad off` in Parallels media edits and recheck all isolation settings
+after each edit. Publication checks the provider policy before and after stopping
+the guest and returns a powered-off snapshot UUID for review before adoption.
+Keep the provider guard in place and retain the prior baseline until native acceptance passes.
 
 ```python
 baseline = session.vm.publish_baseline("prepared-worker", "Public tools only")
@@ -425,72 +413,45 @@ snapshot before enrolling it. Keep any provisioning receipt with those results.
 
 ### Local Windows ARM64 acceptance
 
-Pass explicit host and profile dictionaries to `execute_job` for a
-[prepared Windows ARM64 worker](OPERATIONS.md#windows-arm64). The host dictionary
-requires `state` and `prlctl`. Local jobs use the same VM checks and snapshot
-restoration as Actions jobs.
-
-The host owner fills in the following JSON descriptor with the designated VM's
-identity and paths. Use separate, non-nested work, workspace and tools roots.
-`path` and `environment` select the installed tools for the caller's command.
-
-```json
-{
-  "host": {
-    "state": "/absolute/path/to/controller-state",
-    "prlctl": "/absolute/path/to/prlctl"
-  },
-  "profile": {
-    "provider": "parallels",
-    "vm_id": "REPLACE_WITH_DESIGNATED_UUID",
-    "vm_name": "vm-runner-windows-11-arm64",
-    "home": "/absolute/path/to/designated.pvm",
-    "baseline": "{REPLACE_WITH_POWERED_OFF_BASELINE_UUID}",
-    "os_build": 26300,
-    "python": "C:\\Tools\\Python\\python.exe",
-    "work_root": "C:\\vm-runner\\work",
-    "workspace_root": "C:\\w",
-    "boot_timeout": 300,
-    "job_timeout": 900,
-    "path": ["C:\\vm-runner\\tools\\cargo\\bin"],
-    "environment": {
-      "CARGO_HOME": "C:\\vm-runner\\tools\\cargo-home",
-      "RUSTUP_HOME": "C:\\vm-runner\\tools\\rustup",
-      "PYTHONUTF8": "1"
-    }
-  }
-}
-```
-
-Invoke the API from the host with that explicitly selected file. The project's
-`checks.py` defines the acceptance criteria and returns nonzero on failure.
-The source owner validates the manifest and dependency revisions before this call.
+Load `local.toml` and select the exact [Windows ARM64 profile](OPERATIONS.md#windows-arm64).
+Pass the loaded host and profile dictionaries to `execute_job`. Keep work, workspace
+and tools roots separate and non-nested. Validate the source manifest and dependency
+revisions before calling the API. The project's `checks.py` returns nonzero when
+its acceptance criteria fail.
 
 ```sh
-python3 - /absolute/path/to/windows-local.json \
+python3 - /absolute/path/to/local.toml windows-11 \
   /absolute/path/to/validated-source.zip /absolute/path/to/results <<'PY'
-import json
-from pathlib import Path, PureWindowsPath
 import sys
+from pathlib import Path, PureWindowsPath
+from vm_runner.config import load
 from vm_runner.local import execute_job
 
-configuration = json.loads(Path(sys.argv[1]).read_text())
-payload, results = Path(sys.argv[2]), Path(sys.argv[3])
+config_path, profile_name, archive, output = sys.argv[1:]
+configuration = load(config_path)
+profile = configuration["profiles"][profile_name]
+if profile["provider"] != "parallels":
+    raise SystemExit("Select a Parallels profile")
+payload, results = Path(archive), Path(output)
 
 def operation(session):
     session.upload_archive(payload, timeout=300)
-    python = configuration["profile"]["python"]
-    session.execute([python, str(PureWindowsPath(session.guest) / "checks.py"),
-                     "--results", session.artifacts],
-                    cwd=session.guest, timeout=900,
-                    env={"CARGO_HOME": str(PureWindowsPath(session.work) / "cargo-cache")})
+    python = profile["python"]
+    session.execute(
+        [python, str(PureWindowsPath(session.guest) / "checks.py"), "--results", session.artifacts],
+        cwd=session.guest,
+        timeout=900,
+        env={"CARGO_HOME": str(PureWindowsPath(session.work) / "cargo-cache")},
+    )
 
 def collect(session):
     session.collect_artifacts()
     # Add source-owned artifact/summary assertions here when required.
 
-directory, receipt = execute_job(configuration["host"], configuration["profile"], results,
-    operation, collect=collect, context={"description": "caller-owned local native acceptance"})
+directory, receipt = execute_job(
+    configuration["host"], profile, results, operation, collect=collect,
+    context={"description": "caller-owned local native acceptance"},
+)
 print(directory)
 raise SystemExit(receipt["exitCode"])
 PY

@@ -7,14 +7,12 @@ uses that commit. Check the launch agent's working directory and the
 
 ## Prepare a host
 
-Use the operations guide to provision [host tools](OPERATIONS.md#host-tools),
-runner archives and [private configuration and profiles](OPERATIONS.md#configuration-and-first-probe).
-Check the enrolled repository IDs, ARM64 profiles and runner archive digests.
-On the destination host, verify each prepared macOS base and tool manifest and
-the designated Windows baseline. VM names, paths, disk identity and snapshot
-IDs are host-specific. Set up the host's own [GitHub CLI access](OPERATIONS.md#github-access).
-Keep host configuration, credentials, VM images and retained job data outside
-the release archive.
+Provision [host tools](OPERATIONS.md#host-tools),
+[private profiles](OPERATIONS.md#configuration-and-first-probe) and
+[GitHub access](OPERATIONS.md#github-access) on the destination. Verify enrolled
+repository IDs, runner archive digests, the host-specific macOS bases and tool manifests,
+and the designated Windows baseline. Keep configuration, credentials, VM images
+and job data outside the release archive.
 
 ## Stage and identify the release
 
