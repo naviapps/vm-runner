@@ -877,10 +877,14 @@ class ParallelsTests(unittest.TestCase):
         self.vm._idempotent_powershell.assert_called_once()
         expected_cache = "D:\\CI tools'' [private]\\runner-cache\\" + digest + ".zip"
         self.assertIn("$c='" + expected_cache + "'", probe)
+        self.assertIn("Assert-RunnerArchive $c", probe)
         self.vm.powershell.assert_called_once()
         install = self.vm.powershell.call_args.args[0]
         self.assertIn("$c='" + expected_cache + "'", install)
-        self.assertIn("Assert-RunnerArchive $c;[IO.File]::Copy($c,$z,$false);", install)
+        cached_copy = install.index("[IO.File]::Copy($c,$z,$false);")
+        self.assertNotIn("Assert-RunnerArchive $c", install)
+        self.assertLess(install.index("Test-RunnerPath $c $false"), cached_copy)
+        self.assertLess(cached_copy, install.index("Assert-RunnerArchive $z;Expand-Archive"))
         self.assertNotIn("FromBase64String", install)
         self.assertEqual(self.vm.powershell.call_args.kwargs["input"], b"")
         self.assertLess(len(script_frame(install)), 8192)

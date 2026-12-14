@@ -769,8 +769,11 @@ class Parallels:
         directory = str(PureWindowsPath(self.profile["work_root"]) / self.name)
         archive = directory + "\\runner.zip"
         completion = directory + "\\runner.sha256"
+        # The probe already hashed the cache. Recheck its path before copying,
+        # then verify the private copy before extraction.
         transfer = (
-            "Assert-RunnerArchive $c;[IO.File]::Copy($c,$z,$false);"
+            "if(-not(Test-RunnerPath $c $false)){throw 'Runner cache changed before copy'};"
+            "[IO.File]::Copy($c,$z,$false);"
             if cache_hit
             else "$f=[IO.File]::Open($z,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
             "try {$b=[Convert]::FromBase64String([Console]::In.ReadToEnd());$f.Write($b,0,$b.Length)} finally {$f.Dispose()};"
