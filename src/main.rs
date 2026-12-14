@@ -157,7 +157,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("1");
+            println!("2");
             return Ok(());
         }
         Some("--extract-tart-v1") => {
@@ -171,6 +171,22 @@ fn run() -> Check<()> {
                 .and_then(|limit| limit.parse().ok())
                 .ok_or("Invalid guest artifact size limit")?;
             return archive::extract_tart(Path::new(archive), Path::new(staging), root, limit);
+        }
+        Some("--inspect-tart-workspace-v1") => {
+            let mut args = arguments.skip(1);
+            let limit = args
+                .next()
+                .and_then(|limit| limit.to_str()?.parse::<u64>().ok())
+                .filter(|limit| (1..=archive::MAXIMUM_BYTES).contains(limit))
+                .ok_or("Invalid workspace TAR size limit")?;
+            if args.next().is_some() {
+                return Err("--inspect-tart-workspace-v1 requires MAXIMUM_BYTES".into());
+            }
+            let file = rustix::io::dup(io::stdin())?.into();
+            let summary = archive::inspect_workspace_tar(file, limit)?;
+            serde_json::to_writer(io::stdout().lock(), &summary)?;
+            println!();
+            return Ok(());
         }
         _ => {}
     }

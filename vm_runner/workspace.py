@@ -20,7 +20,7 @@ from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import local
-from .archive_paths import MAXIMUM_BYTES, TarPathTree, windows_zip_members
+from .archive_paths import MAXIMUM_BYTES, windows_zip_members
 from .artifacts import copy_with_digest
 from .guest_environment import (
     guest_environment,
@@ -40,7 +40,6 @@ from .workspace_source import (
     _digest,
     _identity,
     _read,
-    _safe_name,
 )
 from .workspace_source import (
     TRANSFER_BYTES as TRANSFER_BYTES,
@@ -318,9 +317,9 @@ class _HashingWriter:
         self.stream.flush()
 
 
-def _payload(source, archive_file, windows, maximum_bytes, files, selection, omitted):
+def _payload(source, archive_file, maximum_bytes, files, selection, omitted, tart_extractor):
     writer = _HashingWriter(archive_file)
-    if windows:
+    if tart_extractor is None:
         with zipfile.ZipFile(writer, "w", zipfile.ZIP_DEFLATED) as archive:
             for name in sorted(files.keys() - set(omitted)):
                 archive.write(source / name, name)
@@ -340,42 +339,25 @@ def _payload(source, archive_file, windows, maximum_bytes, files, selection, omi
             metadata = tarfile.TarInfo("source/" + SOURCE_FILES_NAME)
             metadata.size, metadata.mode = len(selection), 0o600
             archive.addfile(_tar_metadata(metadata), io.BytesIO(selection))
-        archive_file.seek(0)
-        with tarfile.open(fileobj=archive_file, mode="r:") as archive:
-            paths = TarPathTree(label="Source archive")
-            entries, expanded_size = set(), 0
-            for member in archive:
-                directory = member.isdir()
-                if not (member.isfile() or directory or member.issym()):
-                    raise ValueError("Unsafe source archive member")
-                parts = paths.add(member.name, directory=directory)
-                if parts[0] != "source" or (len(parts) == 1 and not directory):
-                    raise ValueError("Unsafe source archive member")
-                expanded_size += member.size
-                if directory:
-                    continue
-                name = "/".join(parts[1:])
-                if name == SOURCE_FILES_NAME:
-                    if (
-                        not member.isfile()
-                        or member.size != len(selection)
-                        or archive.extractfile(member).read() != selection
-                    ):
-                        raise ValueError("Source file selection metadata changed")
-                else:
-                    _safe_name(name)
-                    expected = files.get(name)
-                    if expected is None or member.issym() != ("link" in expected):
-                        raise ValueError("Source archive differs from snapshot")
-                    if member.issym() and member.linkname != expected["link"]:
-                        raise ValueError("Source archive link changed")
-                entries.add(name)
-            # Matching names and link targets preserve the validated source topology.
-            if entries != files.keys() | {SOURCE_FILES_NAME} or expanded_size > maximum_bytes:
-                raise ValueError("Expanded source archive exceeds size limit")
     size = os.fstat(archive_file.fileno()).st_size
     if size > maximum_bytes:
         raise ValueError("Source archive exceeds size limit")
+    if tart_extractor is not None:
+        archive_file.seek(0)
+        observed = json.loads(
+            tart_extractor.run(
+                ["--inspect-tart-workspace-v1", str(maximum_bytes)],
+                stdin=archive_file,
+                failure="Tart source archive validation failed",
+            )
+        )
+        if observed["selectionSHA256"] != hashlib.sha256(selection).hexdigest():
+            raise ValueError("Source file selection metadata changed")
+        entries = observed["files"]
+        if entries.keys() != files.keys():
+            raise ValueError("Source archive differs from snapshot")
+        if any(entries[name] != info.get("link") for name, info in files.items()):
+            raise ValueError("Source archive link changed")
     archive_file.seek(0)
     return size, writer.digest.hexdigest()
 
@@ -539,8 +521,9 @@ def verify_workspace(
         # Keep one private archive for generation, validation and transfer.
         # Tart passes its descriptor to a subprocess, so file offsets must be unbuffered.
         archive = resources.enter_context(tempfile.TemporaryFile(dir=staging, buffering=0))
+        tart_extractor = None if windows else local._tart_extractor()
         payload_size, payload_hash = _payload(
-            source, archive, windows, maximum_bytes, files, selection, omitted
+            source, archive, maximum_bytes, files, selection, omitted, tart_extractor
         )
         # This is fixed selection metadata, not source bytes or a later content attestation.
         provenance["sourceFiles"] = selection_record
@@ -689,6 +672,8 @@ def verify_workspace(
             options["guest_offline"] = True
         if command_input is not None:
             options["digest_owner_identity"] = True
+        if tart_extractor is not None:
+            options["_prepared_tart_extractor"] = tart_extractor
         return local.execute_job(
             config["host"],
             selected,

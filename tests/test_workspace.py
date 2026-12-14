@@ -611,7 +611,7 @@ class WorkspaceTests(unittest.TestCase):
             with (
                 self.subTest(names=names),
                 patch.object(tarfile.TarFile, "addfile", add_aliased_directories),
-                self.assertRaisesRegex(ValueError, "Source archive has ambiguous member names"),
+                self.assertRaisesRegex(ValueError, "archive has ambiguous member names"),
             ):
                 self.verify()
         self.execution.assert_not_called()
@@ -1275,6 +1275,13 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_tart_preserves_tracked_framework_link_topology_and_link_hashes(self):
         root, links = self.framework()
+        # A non-ASCII target longer than the legacy link field uses a PAX record.
+        target = "resource-" + "検" * 40
+        (root / target).write_bytes(b"long link target")
+        (root / "LongLink").symlink_to(target)
+        links["LongLink"] = target
+        self.git("add", "Artifacts")
+        self.git("commit", "-qm", "tracked long framework link")
         with patch.object(workspace, "_check_links", wraps=workspace._check_links) as check_links:
             _, receipt = self.verify()
         source = receipt["workspace"]["source"]
@@ -1300,6 +1307,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(os.readlink(copied / name), target)
         self.assertEqual((copied / "Headers/f.h").read_bytes(), (root / "Headers/f.h").read_bytes())
         self.assertEqual((copied / "F").read_bytes(), (root / "F").read_bytes())
+        self.assertEqual((copied / "LongLink").read_bytes(), b"long link target")
 
     def test_tart_rejects_changed_archive_link_before_vm_construction(self):
         self.framework()

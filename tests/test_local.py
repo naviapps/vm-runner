@@ -16,7 +16,6 @@ from unittest.mock import Mock, patch
 
 from tests._receipt_fixture import receipt_binary
 from vm_runner import local, state
-from vm_runner.archive_paths import TarPathTree
 from vm_runner.parallels import Parallels
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, write_json
 from vm_runner.vm import Runtime, TartVM
@@ -36,17 +35,6 @@ def archive_bytes(entries=None):
             member.size = len(data) if kind == tarfile.REGTYPE else 0
             archive.addfile(member, io.BytesIO(data) if kind == tarfile.REGTYPE else None)
     return output.getvalue()
-
-
-class TarPathTreeTests(unittest.TestCase):
-    def test_accepts_distinct_roots_and_explicit_directories_after_their_children(self):
-        paths = TarPathTree(label="Source archive")
-        self.assertEqual(paths.add("app/Folder/file", directory=False), ("app", "Folder", "file"))
-        self.assertEqual(paths.add("app/Folder", directory=True), ("app", "Folder"))
-        self.assertEqual(paths.add("app", directory=True), ("app",))
-        self.assertEqual(paths.add("tools/file", directory=False), ("tools", "file"))
-        with self.assertRaisesRegex(ValueError, "unsafe or duplicate member"):
-            paths.add("app/Folder", directory=True)
 
 
 class LocalTests(unittest.TestCase):

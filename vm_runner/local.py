@@ -82,6 +82,19 @@ class _TartExtractor:
         if _extractor_digest(self.path) != self.sha256:
             raise ValueError("Tart artifact extractor changed after preflight")
 
+    def run(self, arguments, *, failure, **options):
+        self.verify()
+        result = subprocess.run(
+            [self.path, *arguments], capture_output=True, check=False, **options
+        )
+        self.verify()
+        if result.returncode:
+            diagnostic = (
+                result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
+            )
+            raise ValueError(diagnostic or failure)
+        return result.stdout
+
 
 def _tart_extractor():
     path = Path(
@@ -98,25 +111,10 @@ def _tart_extractor():
         timeout=5,
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"1":
-        raise ValueError(f"{hint}: incompatible Tart extraction protocol")
+    if result.returncode or result.stdout.strip() != b"2":
+        raise ValueError(f"{hint}: incompatible Tart archive protocol")
     extractor.verify()
     return extractor
-
-
-def _extract_tart(extractor, pending, staging, root, maximum_bytes):
-    extractor.verify()
-    result = subprocess.run(
-        [extractor.path, "--extract-tart-v1", pending, staging, root, str(maximum_bytes)],
-        capture_output=True,
-        check=False,
-    )
-    extractor.verify()
-    if result.returncode:
-        diagnostic = (
-            result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
-        )
-        raise ValueError(diagnostic or "Guest artifact extraction failed")
 
 
 def _receipt_error(error, stage):
@@ -214,7 +212,10 @@ class Session:
                             maximum_bytes=maximum_bytes,
                             overflow_message="Guest artifact archive exceeds size limit",
                         )
-                    _extract_tart(extractor, pending, staging, root, maximum_bytes)
+                    extractor.run(
+                        ["--extract-tart-v1", pending, staging, root, str(maximum_bytes)],
+                        failure="Guest artifact extraction failed",
+                    )
                     verified_archive = pending.lstat()
                 _publish_directory(extracted, destination)
             except BaseException:
@@ -347,6 +348,7 @@ def execute_job(
     provider_factory=None,
     guest_offline=False,
     digest_owner_identity=False,
+    _prepared_tart_extractor=None,
 ):
     """Execute one caller-defined operation under the same lease used by Actions.
 
@@ -373,7 +375,9 @@ def execute_job(
         validate_tart_source(profile)
         validate_tart_resources(profile)
         if collect is not None:
-            tart_extractor = _tart_extractor()
+            tart_extractor = _prepared_tart_extractor or _tart_extractor()
+            if _prepared_tart_extractor is not None:
+                tart_extractor.verify()
     with Lease(host["state"]), interruptible("VM execution"):
         recover_local(host)
         require_finished_actions(host["state"])

@@ -96,9 +96,10 @@ python3 -m vm_runner --config local.toml verify-workspace macos-26 \
 The runner compares that digest with its fresh capture before packaging or
 acquiring the lease. The preview's byte limit applies to captured source files.
 The run also checks the archive and VM profile.
-The run uses one private archive for the transfer and its receipt. Tart hashes the
-TAR while writing it, and creating the guest artifacts directory shares the guest
-command's timeout.
+The run uses one private archive for the transfer and its receipt. The host
+hashes the Tart TAR while writing it and uses the Rust companion to check its
+paths, link targets and selection metadata before acquiring the lease.
+Creating the guest artifacts directory shares the guest command's timeout.
 
 For a repeat run, use `workspace.source.snapshotSha256` from a trusted, finished
 direct Tart `lease.json`. The digest is available even if the guest command
