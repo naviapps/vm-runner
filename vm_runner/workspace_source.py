@@ -5,8 +5,6 @@ import json
 import os
 import re
 import stat
-import tempfile
-from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 
 SOURCE_FILES_NAME = ".vm-runner-source-files.json"
@@ -169,22 +167,6 @@ def _check_links(files):
             raise ValueError("Source link chain exceeds limit")
 
 
-def _staging_path(destination, parts):
-    parent = destination
-    for index, part in enumerate(parts[:-1], 1):
-        parent /= part
-        try:
-            metadata = parent.lstat()
-        except FileNotFoundError:
-            # Match mkdir(parents=True): only the requested leaf directory
-            # gets 0700; its newly created ancestors use the default mode.
-            parent.mkdir(mode=0o700 if index == len(parts) - 1 else 0o777)
-        else:
-            if not stat.S_ISDIR(metadata.st_mode):
-                raise ValueError("Source archive member has a file or symlink parent")
-    return parent / parts[-1]
-
-
 def _identity(info):
     return (
         info.st_dev,
@@ -196,7 +178,7 @@ def _identity(info):
     )
 
 
-def _read(root_fd, name, destination, remaining, object_format):
+def _read(root_fd, name, remaining, object_format):
     """Read bounded source bytes without following links; optionally derive a Git ID."""
     parts = _safe_name(name).parts
     parent = os.dup(root_fd)
@@ -221,8 +203,6 @@ def _read(root_fd, name, destination, remaining, object_format):
                     if object_format is not None
                     else None
                 )
-                if destination is not None:
-                    _staging_path(destination, parts).symlink_to(target)
                 return {
                     "bytes": len(data),
                     "sha256": hashlib.sha256(b"symlink:" + data).hexdigest(),
@@ -248,37 +228,22 @@ def _read(root_fd, name, destination, remaining, object_format):
                 if object_format is not None
                 else None
             )
-            # Keep incomplete files outside the snapshot tree. A source that
-            # disappears can be omitted without leaving an archive member behind.
-            staging = (
-                tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent)
-                if destination is not None
-                else nullcontext()
+            size, digest = copy_with_digest(
+                stream,
+                None,
+                maximum_bytes=remaining,
+                overflow_message="Expanded source exceeds size limit",
+                secondary_digest=blob,
             )
-            with staging as output:
-                size, digest = copy_with_digest(
-                    stream,
-                    output,
-                    maximum_bytes=remaining,
-                    overflow_message="Expanded source exceeds size limit",
-                    secondary_digest=blob,
-                )
-                if output is not None:
-                    output.flush()
-                after = os.fstat(stream.fileno())
-                current = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-                if (
-                    size != before.st_size
-                    or _identity(before) != _identity(after)
-                    or _identity(after) != _identity(current)
-                ):
-                    raise ValueError("Source changed while being captured")
-                executable = bool(before.st_mode & 0o111)
-                if output is not None:
-                    os.fchmod(output.fileno(), 0o755 if executable else 0o644)
-                    # Both paths are on the same private staging filesystem.
-                    # Link exclusively; closing the temp file removes its first name.
-                    os.link(output.name, _staging_path(destination, parts), follow_symlinks=False)
+            after = os.fstat(stream.fileno())
+            current = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            if (
+                size != before.st_size
+                or _identity(before) != _identity(after)
+                or _identity(after) != _identity(current)
+            ):
+                raise ValueError("Source changed while being captured")
+            executable = bool(before.st_mode & 0o111)
             return {
                 "bytes": size,
                 "sha256": digest,
@@ -425,7 +390,7 @@ def verify_selected_source(
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for name in read_source_selection(root, root_fd, selection_sha256):
-            record = _read(root_fd, name, None, maximum_bytes - size, object_format)
+            record = _read(root_fd, name, maximum_bytes - size, object_format)
             if record is None:
                 raise ValueError("Selected source file is missing: " + name)
             files[name] = record

@@ -157,7 +157,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("4");
+            println!("5");
             return Ok(());
         }
         Some("--extract-tart-v1") => {
@@ -172,21 +172,22 @@ fn run() -> Check<()> {
                 .ok_or("Invalid guest artifact size limit")?;
             return archive::extract_tart(Path::new(archive), Path::new(staging), root, limit);
         }
-        Some("--write-tart-workspace-v1") => {
+        Some("--write-workspace-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [source, limit] = args.as_slice() else {
-                return Err("--write-tart-workspace-v1 requires SOURCE MAXIMUM_BYTES".into());
+            let [source, limit, format] = args.as_slice() else {
+                return Err("--write-workspace-v1 requires SOURCE MAXIMUM_BYTES tar|zip".into());
             };
             let limit = limit
                 .to_str()
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|limit| (1..=archive::MAXIMUM_BYTES).contains(limit))
-                .ok_or("Invalid workspace TAR size limit")?;
+                .ok_or("Invalid workspace archive size limit")?;
             let (bytes, sha256) = archive::workspace::write(
                 Path::new(source),
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),
                 limit,
+                format.to_str().ok_or("Invalid workspace archive format")?,
             )?;
             writeln!(
                 io::stderr().lock(),

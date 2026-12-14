@@ -262,7 +262,17 @@ def validate_archive(
     archive, captured, destination, *, source_manifest, maximum_bytes=MAXIMUM_BYTES
 ):
     """Freeze offline Git sources and verify the captured pins before any VM operation."""
-    expected = pinned_sources(read_pins(captured, source_manifest))
+    return validate_pinned_archive(
+        archive,
+        destination,
+        pin_bytes=read_pins(captured, source_manifest),
+        maximum_bytes=maximum_bytes,
+    )
+
+
+def validate_pinned_archive(archive, destination, *, pin_bytes, maximum_bytes=MAXIMUM_BYTES):
+    """Freeze and verify offline Git sources against previously captured pin bytes."""
+    expected = pinned_sources(pin_bytes)
     with staged_output(destination, prefix=".source-intake-") as staged:
         descriptor = os.open(archive, os.O_RDONLY | os.O_NONBLOCK)
         try:

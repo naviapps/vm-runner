@@ -27,9 +27,9 @@ Tart verification stops an artifact transfer before the host archive exceeds
 verification both require exact relative POSIX paths and ordinary non-sparse
 files or directories. They reject file or directory names that collide after
 case folding or Unicode normalization.
-Collection diagnostics remain in `vm.log`. macOS source archives normalize
-ownership and use a fixed ZIP-compatible timestamp without changing originals'
-modification times, file modes or ownership.
+Collection diagnostics remain in `vm.log`. Source archives use fixed timestamps
+and normalized permissions. Packaging leaves the originals' modification times,
+file modes and ownership unchanged.
 
 ### Observe a run
 
@@ -96,10 +96,11 @@ python3 -m vm_runner --config local.toml verify-workspace macos-26 \
 The runner compares that digest with its fresh capture before packaging or
 acquiring the lease. The preview's byte limit applies to captured source files.
 The run also checks the archive and VM profile.
-The Rust companion writes and hashes one private Tart TAR from the captured
-source inventory before acquiring the lease. It verifies staged file bytes,
-paths, link targets and selection metadata while building the archive that
-supplies the transfer and its receipt.
+Before acquiring the lease, the Rust companion reads the selected files directly
+from the workspace and writes one checksummed archive, a TAR for Tart or a ZIP
+for Parallels. It checks file bytes, permissions, links, missing tracked files and
+selection metadata against the capture. The runner checks Git and index state
+again before handing the archive to the VM transport.
 Creating the guest artifacts directory shares the guest command's timeout.
 
 For a repeat run, use `workspace.source.snapshotSha256` from a trusted, finished
@@ -344,8 +345,8 @@ for owner inspection. No automatic wildcard recovery or cache pruning is perform
 ### Read one local receipt
 
 Install the standalone Rust verifier on macOS or Linux from the reviewed VM
-Runner checkout. For live Tart collection, install it into the host environment
-as described in the [installation guide](../README.md#install).
+Runner checkout. For workspace packaging or live Tart collection, install it
+into the host environment as described in the [installation guide](../README.md#install).
 
 ```sh
 mise exec -- cargo install --locked --path .

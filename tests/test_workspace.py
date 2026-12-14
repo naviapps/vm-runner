@@ -343,7 +343,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_snapshot_digest_rejects_invalid_options_before_capture(self):
         snapshot = workspace.snapshot_workspace(self.source)
-        with patch.object(workspace, "_verified_capture") as capture:
+        with patch.object(workspace, "_capture") as capture:
             for invalid in ("a" * 63, "A" * 64):
                 with (
                     self.subTest(invalid=invalid),
@@ -566,20 +566,10 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_source_file_manifest_archive_tampering_precedes_vm_construction(self):
         changed = b'{"version":1,"files":[]}\n'
-        writestr = zipfile.ZipFile.writestr
-
-        def replace_zip(archive, member, data, *args, **kwargs):
-            if getattr(member, "filename", member) == ".vm-runner-source-files.json":
-                data = changed
-            return writestr(archive, member, data, *args, **kwargs)
-
-        for profile, target, replacement in (
-            ("macos", "vm_runner.workspace._source_files_manifest", lambda *_: changed),
-            ("windows", "zipfile.ZipFile.writestr", replace_zip),
-        ):
+        for profile in ("macos", "windows"):
             with (
                 self.subTest(profile=profile),
-                patch(target, replacement),
+                patch.object(workspace, "_source_files_manifest", return_value=changed),
                 self.assertRaisesRegex(ValueError, "Source file selection metadata changed"),
             ):
                 self.verify(profile=profile)
@@ -587,19 +577,19 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.events, [])
 
     def test_tart_source_archive_rejects_ambiguous_directory_names_before_vm_construction(self):
-        capture = workspace._verified_capture
+        capture = workspace._capture
         for names in (("Report", "report"), ("caf\u00e9", "cafe\u0301")):
 
             def add_aliased_names(*args):
-                result = capture(*args)
+                provenance, boundary = capture(*args)
                 # Check the inventory even on filesystems that merge alias spellings.
                 for name in names:
-                    result["files"][f"{name}/fixture.txt"] = result["files"]["tracked.txt"]
-                return result
+                    provenance["files"][f"{name}/fixture.txt"] = provenance["files"]["tracked.txt"]
+                return provenance, boundary
 
             with (
                 self.subTest(names=names),
-                patch.object(workspace, "_verified_capture", add_aliased_names),
+                patch.object(workspace, "_capture", add_aliased_names),
                 self.assertRaisesRegex(ValueError, "archive has ambiguous member names"),
             ):
                 self.verify()
@@ -737,7 +727,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_source_validation_uses_captured_pin_bytes_and_freezes_archive_before_execution(self):
         archive, _, _ = self.source_archive()
         original = archive.read_bytes()
-        validate = workspace.validate_archive
+        validate = workspace.validate_pinned_archive
 
         def validate_captured(*args, **kwargs):
             (self.source / "source-pins.json").write_text(
@@ -752,10 +742,22 @@ class WorkspaceTests(unittest.TestCase):
             return execute(*args, **kwargs)
 
         self.execution.side_effect = execute_frozen
-        with patch.object(workspace, "validate_archive", side_effect=validate_captured):
+        with patch.object(workspace, "validate_pinned_archive", side_effect=validate_captured):
             _, receipt = self.verify(sources=archive, source_manifest="source-pins.json")
         self.assertEqual(receipt["exitCode"], 0)
         self.assertEqual(self.source_installs[0][1], original)
+
+    def test_source_pin_bytes_must_match_the_selected_record(self):
+        archive, _, _ = self.source_archive()
+        original = (self.source / "source-pins.json").read_bytes()
+        with (
+            patch.object(workspace, "read_pins", return_value=b"x" * len(original)),
+            patch.object(workspace, "_payload") as payload,
+            self.assertRaisesRegex(ValueError, "Source manifest changed"),
+        ):
+            self.verify(sources=archive, source_manifest="source-pins.json")
+        payload.assert_not_called()
+        self.execution.assert_not_called()
 
     def test_source_install_failure_does_not_execute_sdk_and_still_cleans_up(self):
         archive, _, _ = self.source_archive()
@@ -1138,7 +1140,7 @@ class WorkspaceTests(unittest.TestCase):
         for path in (self.root / "missing", self.root, symlink, fifo):
             with (
                 self.subTest(path=path.name),
-                patch.object(workspace, "_verified_capture") as capture,
+                patch.object(workspace, "_capture") as capture,
                 self.assertRaisesRegex(
                     ValueError, "--guest-stdin requires a readable regular file"
                 ),
@@ -1151,7 +1153,7 @@ class WorkspaceTests(unittest.TestCase):
         ):
             with (
                 self.subTest(options=options),
-                patch.object(workspace, "_verified_capture") as capture,
+                patch.object(workspace, "_capture") as capture,
                 self.assertRaisesRegex(ValueError, expected),
             ):
                 self.verify(guest_stdin=input_file, **options)
@@ -1191,11 +1193,10 @@ class WorkspaceTests(unittest.TestCase):
             "CARGO_HOME": r"C:\Tools\cargo",
             "VM_RUNNER_OWNED_VM": "1",
         }
+        (self.source / "tracked.txt").chmod(0o600)
+        (self.source / "script.py").chmod(0o751)
         with (
             patch.object(workspace, "_payload", wraps=workspace._payload) as build_payload,
-            patch.object(
-                workspace, "windows_zip_members", wraps=workspace.windows_zip_members
-            ) as preflight,
             patch(
                 "vm_runner.local_windows._validate_source_zip",
                 side_effect=AssertionError("Workspace ZIP is already validated"),
@@ -1217,7 +1218,7 @@ class WorkspaceTests(unittest.TestCase):
                 on_job_ready=check_archive_unlinked,
             )
         payload = build_payload.call_args.args[1]
-        preflight.assert_called_once()
+        build_payload.assert_called_once()
         self.assertFalse(any(call.args[0] is payload for call in file_digest.call_args_list))
         spec, options = self.argv[0]
         self.assertEqual(spec["argv"][0], r"C:\Tools\python\python.exe")
@@ -1249,11 +1250,19 @@ class WorkspaceTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(self.uploads[0])) as archive:
             self.assertEqual(archive.read("tracked.txt"), b"committed bytes\n")
             self.assertFalse(any(name.startswith("source/") for name in archive.namelist()))
+            self.assertEqual(archive.getinfo("tracked.txt").external_attr >> 16 & 0o777, 0o644)
+            self.assertEqual(archive.getinfo("script.py").external_attr >> 16 & 0o777, 0o755)
 
     def test_windows_rejects_workspace_ownership_names_before_vm_construction(self):
-        (self.source / "LEASE.JSON").write_text("reserved root")
-        with self.assertRaisesRegex(ValueError, "workspace ownership record"):
-            self.verify(profile="windows")
+        for name in ("LEASE.JSON", ".ſource-upload.json.pending"):
+            target = self.source / name
+            target.write_text("reserved root")
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(ValueError, "workspace ownership record"),
+            ):
+                self.verify(profile="windows")
+            target.unlink()
         self.execution.assert_not_called()
         self.assertEqual(self.events, [])
 
@@ -1325,39 +1334,58 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((copied / "F").read_bytes(), (root / "F").read_bytes())
         self.assertEqual((copied / long_link).read_bytes(), b"long link target")
 
-    def test_tart_rejects_changed_archive_link_before_vm_construction(self):
+    def test_archive_rejects_changed_source_link_even_when_windows_omits_it(self):
         self.framework()
-        capture = workspace._verified_capture
+        capture = workspace._capture
+        link = self.source / "Artifacts/F.framework/F"
+        original = os.readlink(link)
 
-        def replace_link(root, staged, maximum_bytes):
-            result = capture(root, staged, maximum_bytes)
-            path = staged / "Artifacts/F.framework/F"
-            path.unlink()
-            path.symlink_to("Versions/Current/Headers/f.h")
+        def replace_link(*args):
+            result = capture(*args)
+            link.unlink()
+            link.symlink_to("Versions/Current/Headers/f.h")
             return result
 
-        with (
-            patch.object(workspace, "_verified_capture", replace_link),
-            self.assertRaisesRegex(ValueError, "Source archive link changed"),
-        ):
-            self.verify()
+        for profile in ("macos", "windows"):
+            with (
+                self.subTest(profile=profile),
+                patch.object(workspace, "_capture", replace_link),
+                self.assertRaisesRegex(ValueError, "Source archive link changed"),
+            ):
+                self.verify(profile=profile)
+            link.unlink()
+            link.symlink_to(original)
         self.execution.assert_not_called()
         self.assertEqual(self.events, [])
 
-    def test_tart_rejects_changed_staged_file_bytes_before_vm_construction(self):
-        capture = workspace._verified_capture
+    def test_archive_rejects_changed_source_data_and_closes_its_partial_output(self):
+        capture = workspace._capture
+        tracked = self.source / "tracked.txt"
+        original = tracked.read_bytes()
+        mode = tracked.stat().st_mode
 
-        def replace_bytes(root, staged, maximum_bytes):
-            result = capture(root, staged, maximum_bytes)
-            path = staged / "tracked.txt"
-            path.write_bytes(b"x" * path.stat().st_size)
+        def replace_data(*args):
+            result = capture(*args)
+            tracked.write_bytes(b"x" * len(original))
             return result
 
-        with (
-            patch.object(workspace, "_verified_capture", replace_bytes),
-            self.assertRaisesRegex(ValueError, "Source archive file contents changed"),
-        ):
-            self.verify()
+        def replace_mode(*args):
+            result = capture(*args)
+            tracked.chmod(0o755)
+            return result
+
+        for profile in ("macos", "windows"):
+            for mutate, rejection in ((replace_data, "contents"), (replace_mode, "metadata")):
+                with (
+                    self.subTest(profile=profile, rejection=rejection),
+                    patch.object(workspace, "_capture", mutate),
+                    patch.object(workspace, "_payload", wraps=workspace._payload) as payload,
+                    self.assertRaisesRegex(ValueError, f"Source archive file {rejection} changed"),
+                ):
+                    self.verify(profile=profile)
+                self.assertTrue(payload.call_args.args[1].closed)
+                tracked.write_bytes(original)
+                tracked.chmod(stat.S_IMODE(mode))
         self.execution.assert_not_called()
         self.assertEqual(self.events, [])
 
@@ -1430,9 +1458,9 @@ class WorkspaceTests(unittest.TestCase):
         link.symlink_to("tracked.txt")
         capture = workspace._capture
 
-        def mutate(root, destination, maximum, **options):
-            result = capture(root, destination, maximum, **options)
-            if destination is not None:
+        def mutate(*args, **options):
+            result = capture(*args, **options)
+            if not options:
                 link.unlink()
                 link.symlink_to("removed.txt")
             return result
@@ -1441,18 +1469,16 @@ class WorkspaceTests(unittest.TestCase):
             patch.object(workspace, "_capture", side_effect=mutate),
             self.assertRaisesRegex(ValueError, "Source changed"),
         ):
-            self.verify()
+            workspace.snapshot_workspace(self.source)
         self.execution.assert_not_called()
 
-    def test_snapshot_changes_are_rejected_before_execution_and_payload_is_ephemeral(self):
+    def test_preview_confirms_source_bytes_independently(self):
         capture = workspace._capture
-        roots = []
 
-        def mutate(root, destination, maximum, **options):
-            result = capture(root, destination, maximum, **options)
-            if destination is not None:
-                roots.append(destination.parent)
-                path = root / "tracked.txt"
+        def mutate(*args, **options):
+            result = capture(*args, **options)
+            if not options:
+                path = self.source / "tracked.txt"
                 path.write_bytes(b"x" * path.stat().st_size)
             return result
 
@@ -1460,24 +1486,39 @@ class WorkspaceTests(unittest.TestCase):
             patch.object(workspace, "_capture", side_effect=mutate),
             self.assertRaisesRegex(ValueError, "Source changed"),
         ):
-            self.verify()
+            workspace.snapshot_workspace(self.source)
         self.execution.assert_not_called()
-        self.assertTrue(all(not root.exists() for root in roots))
 
-    def test_untracked_file_added_between_source_scans_stops_execution(self):
-        capture = workspace._capture
+    def test_git_selection_change_after_writing_archive_stops_execution(self):
+        payload = workspace._payload
 
-        def add_source(root, destination, maximum, **options):
-            result = capture(root, destination, maximum, **options)
-            if destination is not None:
-                (root / "added.txt").write_text("new source")
+        def add_source(*args):
+            result = payload(*args)
+            (self.source / "added.txt").write_text("new source")
             return result
 
         with (
-            patch.object(workspace, "_capture", side_effect=add_source),
-            self.assertRaisesRegex(
-                ValueError, "changed while capturing|Source changed while snapshotting"
-            ),
+            patch.object(workspace, "_payload", side_effect=add_source),
+            self.assertRaisesRegex(ValueError, "changed while capturing"),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
+
+    def test_ignored_ownership_marker_created_during_packaging_stops_execution(self):
+        payload = workspace._payload
+        marker = self.source / workspace.SOURCE_FILES_NAME.upper()
+        exclude = self.source / ".git/info/exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text(f"/{marker.name}\n")
+
+        def add_marker(*args):
+            result = payload(*args)
+            marker.write_text("unexpected ownership record")
+            return result
+
+        with (
+            patch.object(workspace, "_payload", side_effect=add_marker),
+            self.assertRaisesRegex(ValueError, "workspace ownership record"),
         ):
             self.verify()
         self.execution.assert_not_called()
@@ -1486,14 +1527,7 @@ class WorkspaceTests(unittest.TestCase):
         replacement = self.root / "replacement.txt"
         replacement.write_bytes(b"different inode")
         stat = os.stat
-        capture = workspace._capture
-        staging = []
         reads = 0
-
-        def capture_root(root, destination, maximum, **options):
-            if destination is not None:
-                staging.append(destination.parent)
-            return capture(root, destination, maximum, **options)
 
         def replace_at_recheck(path, *args, **kwargs):
             nonlocal reads
@@ -1504,14 +1538,13 @@ class WorkspaceTests(unittest.TestCase):
             return stat(path, *args, **kwargs)
 
         with (
-            patch.object(workspace, "_capture", side_effect=capture_root),
+            patch.object(workspace, "_payload") as payload,
             patch.object(workspace.os, "stat", side_effect=replace_at_recheck),
             self.assertRaisesRegex(ValueError, "Source changed while being captured"),
         ):
             self.verify()
+        payload.assert_not_called()
         self.execution.assert_not_called()
-        self.assertEqual(len(staging), 1)
-        self.assertFalse(staging[0].exists())
 
     def test_tracked_file_removed_during_capture_leaves_no_partial_archive_member(self):
         nested = self.source / "nested"
@@ -1536,26 +1569,38 @@ class WorkspaceTests(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(self.uploads[0])) as archive:
             self.assertFalse(any(name.startswith("source/nested") for name in archive.getnames()))
 
-    def test_regular_file_publication_does_not_replace_a_staged_file_or_follow_a_parent_link(self):
-        staging = self.root / "staging"
-        destination = staging / "source"
-        destination.mkdir(parents=True)
-        staged = destination / "tracked.txt"
-        staged.write_text("already staged")
-        outside = self.root / "outside"
-        outside.mkdir()
-        (destination / "nested").symlink_to(outside)
-        (self.source / "nested").mkdir()
-        (self.source / "nested/new.txt").write_text("source bytes")
-        descriptor = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
-        self.addCleanup(os.close, descriptor)
-        with self.assertRaises(FileExistsError):
-            workspace._read(descriptor, "tracked.txt", destination, 1024, "sha1")
-        with self.assertRaisesRegex(ValueError, "symlink parent"):
-            workspace._read(descriptor, "nested/new.txt", destination, 1024, "sha1")
-        self.assertEqual(staged.read_text(), "already staged")
-        self.assertEqual(list(outside.iterdir()), [])
-        self.assertEqual(list(staging.iterdir()), [destination])
+    def test_archive_rejects_a_replaced_source_directory_even_with_equal_bytes(self):
+        payload = workspace._payload
+
+        def replace_root(*args):
+            previous = self.root / "previous"
+            self.source.rename(previous)
+            shutil.copytree(previous, self.source)
+            return payload(*args)
+
+        with (
+            patch.object(workspace, "_payload", side_effect=replace_root),
+            self.assertRaisesRegex(ValueError, "[Ss]ource .*changed"),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
+
+    def test_archive_rejects_a_missing_tracked_file_that_reappears(self):
+        payload = workspace._payload
+        missing = self.source / "removed.txt"
+        original = missing.read_bytes()
+        missing.unlink()
+
+        def restore_file(*args):
+            missing.write_bytes(original)
+            return payload(*args)
+
+        with (
+            patch.object(workspace, "_payload", side_effect=restore_file),
+            self.assertRaisesRegex(ValueError, "Missing workspace source appeared"),
+        ):
+            self.verify()
+        self.execution.assert_not_called()
 
     def test_host_git_queries_never_invoke_project_filters_or_fsmonitor(self):
         marker = self.root / "must-not-exist"
@@ -1670,7 +1715,7 @@ class WorkspaceTests(unittest.TestCase):
         ):
             with (
                 self.subTest(options=options),
-                patch.object(workspace, "_verified_capture") as capture,
+                patch.object(workspace, "_capture") as capture,
                 self.assertRaises(ValueError) as error,
             ):
                 self.verify(**options)
@@ -1702,7 +1747,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_guest_offline_rejects_windows_before_any_capture(self):
         with (
-            patch.object(workspace, "_verified_capture") as capture,
+            patch.object(workspace, "_capture") as capture,
             self.assertRaisesRegex(ValueError, "--guest-offline requires Tart"),
         ):
             self.verify(profile="windows", guest_offline=True)

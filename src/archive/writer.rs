@@ -1,9 +1,10 @@
-//! Stream a bounded, deterministic TAR and hash the bytes written.
+//! Stream bounded, deterministic archives and hash the bytes written.
 
 use super::{Result, hex_digest};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use tar::{Builder, EntryType, Header};
+use zip::write::{SimpleFileOptions, StreamWriter};
 
 const SOURCE_MTIME: u64 = 946_684_800; // 2000-01-01 UTC, representable in ZIP.
 
@@ -12,6 +13,22 @@ struct ArchiveStream<W> {
     limit: u64,
     bytes: u64,
     digest: Sha256,
+}
+
+impl<W: Write> ArchiveStream<W> {
+    fn new(output: W, limit: u64) -> Self {
+        Self {
+            output,
+            limit,
+            bytes: 0,
+            digest: Sha256::new(),
+        }
+    }
+
+    fn finish(mut self) -> Result<(u64, String)> {
+        self.flush()?;
+        Ok((self.bytes, hex_digest(&self.digest.finalize())))
+    }
 }
 
 impl<W: Write> Write for ArchiveStream<W> {
@@ -45,12 +62,7 @@ pub(super) struct TarWriter<W: Write>(Builder<ArchiveStream<W>>);
 
 impl<W: Write> TarWriter<W> {
     pub(super) fn new(output: W, limit: u64) -> Self {
-        Self(Builder::new(ArchiveStream {
-            output,
-            limit,
-            bytes: 0,
-            digest: Sha256::new(),
-        }))
+        Self(Builder::new(ArchiveStream::new(output, limit)))
     }
 
     pub(super) fn directory(&mut self, path: &str, mode: u32) -> io::Result<()> {
@@ -90,8 +102,30 @@ impl<W: Write> TarWriter<W> {
     }
 
     pub(super) fn finish(self) -> Result<(u64, String)> {
-        let mut writer = self.0.into_inner()?;
-        writer.flush()?;
-        Ok((writer.bytes, hex_digest(&writer.digest.finalize())))
+        self.0.into_inner()?.finish()
+    }
+}
+
+pub(super) struct ZipWriter<W: Write>(zip::ZipWriter<StreamWriter<ArchiveStream<W>>>);
+
+impl<W: Write> ZipWriter<W> {
+    pub(super) fn new(output: W, limit: u64) -> Self {
+        Self(zip::ZipWriter::new_stream(ArchiveStream::new(
+            output, limit,
+        )))
+    }
+
+    pub(super) fn file(&mut self, path: &str, mode: u32, mut source: impl Read) -> Result<()> {
+        let options = SimpleFileOptions::default()
+            .last_modified_time(zip::DateTime::from_date_and_time(2000, 1, 1, 0, 0, 0)?)
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(mode);
+        self.0.start_file(path, options)?;
+        io::copy(&mut source, &mut self.0)?;
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<(u64, String)> {
+        self.0.finish()?.into_inner().finish()
     }
 }

@@ -1008,7 +1008,7 @@ class LocalTests(unittest.TestCase):
                 operation, collect=lambda session: session.collect_tar(["/usr/bin/tar", "-cf", "-"])
             )
         self.assertEqual(
-            receipt["artifactError"], "Tart artifact extractor changed after preflight"
+            receipt["artifactError"], "VM Runner archive executable changed after preflight"
         )
         self.assertNotIn("artifactExtractorSHA256", receipt)
         self.assertFalse((directory / "guest-results.tar").exists())

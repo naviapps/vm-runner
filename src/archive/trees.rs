@@ -2,18 +2,18 @@
 
 use super::writer::TarWriter;
 use super::{
-    DIRECTORY_FLAGS, DigestReader, Kind, MAXIMUM_BYTES, Paths, Result, exact_parts, open_directory,
-    open_file_at, open_member_parent,
+    DigestReader, Kind, MAXIMUM_BYTES, Paths, Result, exact_parts, open_file_at,
+    open_member_parent, open_root, stat_identity,
 };
 use crate::receipt::lower_hex;
-use rustix::fs::{AtFlags, FileType, Mode, Stat, fstat, openat, readlinkat, statat};
+use rustix::fs::{AtFlags, FileType, Stat, fstat, readlinkat, statat};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,33 +48,6 @@ pub(crate) struct Archive {
     files: BTreeMap<String, String>,
 }
 
-fn open_root(path: &Path) -> Result<File> {
-    let relative = path
-        .strip_prefix("/")
-        .map_err(|_| "Tart tree root must be absolute")?;
-    let mut directory = open_directory(Path::new("/"))?;
-    for part in relative.components() {
-        let Component::Normal(name) = part else {
-            return Err("Tart tree root requires ordinary path components".into());
-        };
-        directory = openat(&directory, name, DIRECTORY_FLAGS, Mode::empty())?.into();
-    }
-    Ok(directory)
-}
-
-fn identity(stat: &Stat) -> impl PartialEq {
-    (
-        stat.st_dev,
-        stat.st_ino,
-        stat.st_mode,
-        stat.st_size,
-        stat.st_mtime,
-        stat.st_mtime_nsec,
-        stat.st_ctime,
-        stat.st_ctime_nsec,
-    )
-}
-
 fn permission_bits(mode: impl Into<u32>) -> u32 {
     mode.into() & 0o777
 }
@@ -88,15 +61,15 @@ fn write_file(
     mode: u32,
 ) -> Result<String> {
     let file = open_file_at(parent, name)?;
-    if identity(&fstat(&file)?) != identity(before) {
+    if stat_identity(&fstat(&file)?) != stat_identity(before) {
         return Err("Tart tree member changed before capture".into());
     }
     let size = u64::try_from(before.st_size)?;
     let mut content = DigestReader::new(&file, size);
     archive.file(path, mode, size, &mut content)?;
     let digest = content.finish()?;
-    if identity(&fstat(&file)?) != identity(before)
-        || identity(&statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?) != identity(before)
+    if stat_identity(&fstat(&file)?) != stat_identity(before)
+        || stat_identity(&statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?) != stat_identity(before)
     {
         return Err("Tart tree member changed during capture".into());
     }
@@ -163,7 +136,7 @@ fn write_link(
     {
         return Err("Tart tree links require a relative target within the archive".into());
     }
-    if identity(&statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?) != identity(before) {
+    if stat_identity(&statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?) != stat_identity(before) {
         return Err("Tart tree link changed during capture".into());
     }
     archive.link(path, target.as_bytes())?;
@@ -261,18 +234,24 @@ mod tests {
     use std::fs;
     use std::io::{self, Cursor};
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     struct TestRoot(PathBuf);
 
     impl TestRoot {
         fn new() -> Self {
+            static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
+            let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("vm-runner-tar-test-{}-{stamp}", std::process::id(),));
+            let path = std::env::temp_dir().join(format!(
+                "vm-runner-tar-test-{}-{stamp}-{sequence}",
+                std::process::id(),
+            ));
             fs::create_dir(&path).unwrap();
             Self(path.canonicalize().unwrap())
         }
@@ -294,6 +273,55 @@ mod tests {
 
     fn digest(bytes: &[u8]) -> String {
         hex_digest(&Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn workspace_rejects_same_bytes_replacement_during_streaming() {
+        struct ReplaceOnFileHeader<'a>(Option<(&'a Path, &'a Path)>);
+
+        impl Write for ReplaceOnFileHeader<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if (bytes.starts_with(b"source/body.txt\0") || bytes.starts_with(b"PK\x03\x04"))
+                    && let Some((original, replacement)) = self.0.take()
+                {
+                    fs::rename(replacement, original)?;
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = TestRoot::new();
+        let metadata = root.0.metadata().unwrap();
+        let original = root.0.join("body.txt");
+        let replacement = root.0.join("replacement");
+        let plan = json!({
+            "root": (metadata.dev(), metadata.ino()),
+            "files": {"body.txt": {"bytes": 4, "sha256": digest(b"data"), "mode": "100644"}},
+            "missing": [],
+            "selection": "{\"version\":1,\"files\":[\"body.txt\"]}\n",
+        });
+        for format in ["tar", "zip"] {
+            fs::write(&original, b"data").unwrap();
+            fs::write(&replacement, b"data").unwrap();
+            let mut output = ReplaceOnFileHeader(Some((&original, &replacement)));
+            let error = crate::archive::workspace::write(
+                &root.0,
+                plan.to_string().as_bytes(),
+                &mut output,
+                64 * 1024,
+                format,
+            )
+            .unwrap_err();
+            assert!(output.0.is_none(), "{format}: did not replace the file");
+            assert!(
+                error.to_string().contains("file metadata changed"),
+                "{format}: {error}"
+            );
+        }
     }
 
     fn alias(source: &Path, name: &str, sha256: &str) -> Value {

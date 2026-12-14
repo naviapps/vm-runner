@@ -83,22 +83,22 @@ def _check_artifact_root(root):
         raise ValueError("Artifact root collides with an execution record")
 
 
-def _extractor_digest(path):
+def _archive_tool_digest(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("Expected an ordinary Tart artifact extractor executable")
+            raise ValueError("Expected an ordinary VM Runner archive executable")
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 @dataclass(frozen=True)
-class _TartExtractor:
+class _ArchiveTool:
     path: Path
     sha256: str
 
     def verify(self):
-        if _extractor_digest(self.path) != self.sha256:
-            raise ValueError("Tart artifact extractor changed after preflight")
+        if _archive_tool_digest(self.path) != self.sha256:
+            raise ValueError("VM Runner archive executable changed after preflight")
 
     def run(self, arguments, *, failure, stdout=subprocess.PIPE, **options):
         self.verify()
@@ -114,7 +114,7 @@ class _TartExtractor:
         return result
 
 
-def _tart_extractor():
+def _archive_tool():
     path = Path(
         os.environ.get("VM_RUNNER_RECEIPT_BIN", Path(sys.executable).with_name("vm-runner-receipt"))
     )
@@ -122,22 +122,22 @@ def _tart_extractor():
     if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
         raise ValueError(hint)
     path = path.resolve(strict=True)
-    extractor = _TartExtractor(path, _extractor_digest(path))
+    helper = _ArchiveTool(path, _archive_tool_digest(path))
     result = subprocess.run(
         [path, "--tart-extractor-protocol"],
         capture_output=True,
         timeout=5,
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"4":
-        raise ValueError(f"{hint}: incompatible Tart archive protocol")
-    extractor.verify()
-    return extractor
+    if result.returncode or result.stdout.strip() != b"5":
+        raise ValueError(f"{hint}: incompatible archive protocol")
+    helper.verify()
+    return helper
 
 
 def validate_tart_paths(members):
     """Validate an iterable of (member path, is directory) pairs with the host tool."""
-    _tart_extractor().run(
+    _archive_tool().run(
         ["--validate-tart-paths-v1"],
         input=json.dumps(list(members), ensure_ascii=False).encode(),
         timeout=30,
@@ -156,7 +156,7 @@ def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=()):
     files = list(files)
     if files:
         request["files"] = files
-    result = _tart_extractor().run(
+    result = _archive_tool().run(
         ["--write-tart-trees-v1", str(maximum_bytes)],
         input=json.dumps(request, ensure_ascii=False).encode(),
         stdout=output,
@@ -200,7 +200,7 @@ class Session:
     vm: object
     log: object
     uploaded: bool = False
-    tart_extractor: _TartExtractor | None = None
+    tart_extractor: _ArchiveTool | None = None
     tart_source_archive: TartSourceArchive | None = None
     tart_source_share: Path | None = None
 
@@ -284,7 +284,7 @@ class Session:
             or retained.is_symlink()
         ):
             raise FileExistsError("Guest artifact destination already exists")
-        extractor = self.tart_extractor or _tart_extractor()
+        extractor = self.tart_extractor or _archive_tool()
         with tempfile.TemporaryDirectory(dir=self.directory, prefix=".guest-extract-") as staging:
             extracted = Path(staging) / root
             verified_archive = None
@@ -471,7 +471,7 @@ def execute_job(
         validate_tart_source(profile)
         validate_tart_resources(profile)
         if collect is not None:
-            tart_extractor = _prepared_tart_extractor or _tart_extractor()
+            tart_extractor = _prepared_tart_extractor or _archive_tool()
             if _prepared_tart_extractor is not None:
                 tart_extractor.verify()
     with Lease(host["state"]), interruptible("VM execution"):

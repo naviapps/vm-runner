@@ -5,7 +5,7 @@ pub(super) mod workspace;
 mod writer;
 
 use caseless::Caseless;
-use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+use rustix::fs::{Mode, OFlags, Stat, mkdirat, open, openat};
 use rustix::io::Errno;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{self, BufReader, Read, Take};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Component, Path};
 use unicode_normalization::UnicodeNormalization;
 use zip::ZipArchive;
 
@@ -29,6 +29,20 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
 
 pub(super) fn open_directory(path: &Path) -> io::Result<File> {
     Ok(open(path, DIRECTORY_FLAGS, Mode::empty())?.into())
+}
+
+fn open_root(path: &Path) -> Result<File> {
+    let relative = path
+        .strip_prefix("/")
+        .map_err(|_| "Source root must be absolute")?;
+    let mut directory = open_directory(Path::new("/"))?;
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            return Err("Source root requires ordinary path components".into());
+        };
+        directory = openat(&directory, name, DIRECTORY_FLAGS, Mode::empty())?.into();
+    }
+    Ok(directory)
 }
 
 pub(super) fn open_file_at(directory: &File, name: impl AsRef<Path>) -> io::Result<File> {
@@ -50,6 +64,19 @@ pub(super) fn file_identity(metadata: &Metadata) -> impl PartialEq {
         metadata.mtime_nsec(),
         metadata.ctime(),
         metadata.ctime_nsec(),
+    )
+}
+
+fn stat_identity(stat: &Stat) -> impl PartialEq {
+    (
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_mode,
+        stat.st_size,
+        stat.st_mtime,
+        stat.st_mtime_nsec,
+        stat.st_ctime,
+        stat.st_ctime_nsec,
     )
 }
 

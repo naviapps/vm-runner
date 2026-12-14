@@ -13,12 +13,11 @@ import re
 import stat
 import sys
 import tempfile
-import zipfile
 from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import local
-from .archive_paths import MAXIMUM_BYTES, windows_zip_members
+from .archive_paths import MAXIMUM_BYTES
 from .artifacts import copy_with_digest
 from .guest_environment import (
     guest_environment,
@@ -29,10 +28,9 @@ from .guest_environment import (
     windows_profile_environment,
 )
 from .local_windows import _ValidatedSource
-from .sources import _offline_git, validate_archive
+from .sources import _offline_git, manifest_path, read_pins, validate_pinned_archive
 from .tart import Tart
 from .vm import DEFAULT_JOB_TIMEOUT
-from .windows_guest_files import SOURCE_RECORDS
 from .workspace_source import (
     MAXIMUM_SOURCE_FILES_BYTES,
     SOURCE_FILES_NAME,
@@ -46,9 +44,6 @@ from .workspace_source import (
 )
 from .workspace_source import (
     _link_target as _link_target,
-)
-from .workspace_source import (
-    _staging_path as _staging_path,
 )
 
 MAXIMUM_COMMAND_TIMEOUT = 86400
@@ -130,9 +125,19 @@ def _state(root):
     }, object_format
 
 
-def _capture(root, destination, maximum_bytes, *, confirmation_state=None):
+def _root_identity(info):
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Workspace source must be an ordinary directory")
+    return info.st_dev, info.st_ino
+
+
+def _reject_source_marker(root):
     if any(name.casefold() == SOURCE_FILES_NAME for name in os.listdir(root)):
         raise ValueError("Source collides with a workspace ownership record")
+
+
+def _capture(root, maximum_bytes, root_identity, *, confirmation_state=None):
+    _reject_source_marker(root)
     initial_state = _state(root) if confirmation_state is None else confirmation_state
     before, object_format = initial_state
     if confirmation_state is not None:
@@ -144,9 +149,11 @@ def _capture(root, destination, maximum_bytes, *, confirmation_state=None):
     files, missing, size = {}, [], 0
     descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        if _root_identity(os.fstat(descriptor)) != root_identity:
+            raise ValueError("Workspace source directory changed while capturing source")
         for name in names:
             try:
-                record = _read(descriptor, name, destination, maximum_bytes - size, object_format)
+                record = _read(descriptor, name, maximum_bytes - size, object_format)
             except FileNotFoundError:
                 record = None
             if record is None:
@@ -164,10 +171,11 @@ def _capture(root, destination, maximum_bytes, *, confirmation_state=None):
     return dict(before, files=files, missing=missing, bytes=size), observed
 
 
-def _verified_capture(root, destination, maximum_bytes):
-    provenance, boundary = _capture(root, destination, maximum_bytes)
+def _verified_capture(root, maximum_bytes):
+    root_identity = _root_identity(root.lstat())
+    provenance, boundary = _capture(root, maximum_bytes, root_identity)
     # Each scan rechecks Git metadata. They share the observation between them.
-    confirmation, _ = _capture(root, None, maximum_bytes, confirmation_state=boundary)
+    confirmation, _ = _capture(root, maximum_bytes, root_identity, confirmation_state=boundary)
     files = provenance["files"]
     # Independently confirm content SHA-256, mode and link target. The Git blob
     # ID is derived from the same bytes and size already covered by that check.
@@ -176,8 +184,12 @@ def _verified_capture(root, destination, maximum_bytes):
             record["gitBlob"] = files[name]["gitBlob"]
     if provenance != confirmation:
         raise ValueError("Source changed while snapshotting; retry with a stable workspace")
+    return _source_provenance(root, provenance)
+
+
+def _source_provenance(root, provenance):
+    files = provenance["files"]
     _check_links(files)
-    # Both scans checked the same commit. Read its immutable tree once.
     committed = {}
     for entry in _git(root, "ls-tree", "-r", "-z", provenance["commit"]).split(b"\0"):
         if entry:
@@ -227,7 +239,7 @@ def snapshot_workspace(workspace, *, maximum_bytes=MAXIMUM_BYTES):
         raise ValueError("An explicit bounded source size is required")
     root = Path(workspace).resolve(strict=True)
     _require_workspace_root(root)
-    return _snapshot_summary(_verified_capture(root, None, maximum_bytes))
+    return _snapshot_summary(_verified_capture(root, maximum_bytes))
 
 
 def _selection_summary(selection):
@@ -299,58 +311,32 @@ def _windows_omitted_links(files):
     return omitted
 
 
-class _HashingWriter:
-    """Hash sequential writes, including ZIP data descriptors and the directory."""
-
-    def __init__(self, stream):
-        self.stream = stream
-        self.digest = hashlib.sha256()
-
-    def write(self, data):
-        written = self.stream.write(data)
-        if written != len(data):
-            raise OSError("Incomplete source archive write")
-        self.digest.update(data)
-        return written
-
-    def flush(self):
-        self.stream.flush()
-
-
-def _payload(source, archive_file, maximum_bytes, files, selection, omitted, tart_extractor):
-    if tart_extractor is not None:
-        result = tart_extractor.run(
-            ["--write-tart-workspace-v1", source, str(maximum_bytes)],
-            input=json.dumps(
-                {"files": files, "selection": selection.decode()}, ensure_ascii=False
-            ).encode(),
-            stdout=archive_file,
-            failure="Tart source archive creation failed",
-        )
-        receipt = json.loads(result.stderr)
-        size, digest = receipt["bytes"], receipt["sha256"]
-        if size != os.fstat(archive_file.fileno()).st_size:
-            raise ValueError("Tart source archive size differs from its receipt")
-    else:
-        writer = _HashingWriter(archive_file)
-        with zipfile.ZipFile(writer, "w", zipfile.ZIP_DEFLATED) as archive:
-            for name in sorted(files.keys() - set(omitted)):
-                archive.write(source / name, name)
-            metadata = zipfile.ZipInfo(SOURCE_FILES_NAME, date_time=(2000, 1, 1, 0, 0, 0))
-            metadata.external_attr = (stat.S_IFREG | 0o600) << 16
-            archive.writestr(metadata, selection, compress_type=zipfile.ZIP_DEFLATED)
-        with zipfile.ZipFile(archive_file) as archive:
-            windows_zip_members(archive, limit=maximum_bytes, reserved_roots=SOURCE_RECORDS)
-            if (
-                archive.getinfo(SOURCE_FILES_NAME).file_size != len(selection)
-                or archive.read(SOURCE_FILES_NAME) != selection
-            ):
-                raise ValueError("Source file selection metadata changed")
-        size, digest = os.fstat(archive_file.fileno()).st_size, writer.digest.hexdigest()
+def _payload(root, archive_file, maximum_bytes, request, archive_format, companion):
+    result = companion.run(
+        ["--write-workspace-v1", root, str(maximum_bytes), archive_format],
+        input=json.dumps(request, ensure_ascii=False).encode(),
+        stdout=archive_file,
+        failure="Workspace source archive creation failed",
+    )
+    receipt = json.loads(result.stderr)
+    size, digest = receipt["bytes"], receipt["sha256"]
+    if size != os.fstat(archive_file.fileno()).st_size:
+        raise ValueError("Workspace source archive size differs from its receipt")
     if size > maximum_bytes:
         raise ValueError("Source archive exceeds size limit")
     archive_file.seek(0)
     return size, digest
+
+
+def _captured_pins(root, source_manifest, files):
+    path = manifest_path(os.fspath(source_manifest)).as_posix()
+    record = files.get(path)
+    if record is None or "link" in record:
+        raise ValueError("Source manifest must be a selected regular file")
+    data = read_pins(root, path)
+    if len(data) != record["bytes"] or hashlib.sha256(data).hexdigest() != record["sha256"]:
+        raise ValueError("Source manifest changed after capturing source")
+    return data
 
 
 def verify_workspace(
@@ -471,9 +457,9 @@ def verify_workspace(
             if guest_stdin is not None
             else None
         )
-        source = staging / "source"
-        source.mkdir(mode=0o700)
-        provenance = _verified_capture(root, source, maximum_bytes)
+        root_identity = _root_identity(root.lstat())
+        provenance, boundary = _capture(root, maximum_bytes, root_identity)
+        provenance = _source_provenance(root, provenance)
         if (
             expect_content_sha256 is not None
             and provenance["contentSha256"] != expect_content_sha256
@@ -501,20 +487,35 @@ def verify_workspace(
         provenance["fingerprint"] = _digest(provenance)
         if snapshot_sha256 is not None:
             provenance["snapshotSha256"] = snapshot_sha256
+        pin_bytes = _captured_pins(root, source_manifest, files) if sources is not None else None
         # Keep one private archive for generation, validation and transfer.
-        # Tart passes its descriptor to a subprocess, so file offsets must be unbuffered.
+        # The companion writes to its unbuffered descriptor.
         archive = resources.enter_context(tempfile.TemporaryFile(dir=staging, buffering=0))
-        tart_extractor = None if windows else local._tart_extractor()
+        companion = local._archive_tool()
+        archive_format = "zip" if windows else "tar"
         payload_size, payload_hash = _payload(
-            source, archive, maximum_bytes, files, selection, omitted, tart_extractor
+            root,
+            archive,
+            maximum_bytes,
+            {
+                "root": root_identity,
+                "files": files,
+                "missing": provenance["missing"],
+                "selection": selection.decode(),
+            },
+            archive_format,
+            companion,
         )
+        if _state(root) != boundary or _root_identity(root.lstat()) != root_identity:
+            raise ValueError("Git selection or source directory changed while capturing source")
+        _reject_source_marker(root)
         # This is fixed selection metadata, not source bytes or a later content attestation.
         provenance["sourceFiles"] = selection_record
         selection_hash = selection_record["sha256"]
         provenance["archive"] = {
             "sha256": payload_hash,
             "bytes": payload_size,
-            "format": "zip" if windows else "tar",
+            "format": archive_format,
             "omittedLinks": omitted,
         }
         context = {
@@ -528,11 +529,10 @@ def verify_workspace(
         source_archive = staging / "sources.zip"
         source_options = {}
         if sources is not None:
-            verified = context["sources"] = validate_archive(
+            verified = context["sources"] = validate_pinned_archive(
                 sources,
-                source,
                 source_archive,
-                source_manifest=source_manifest,
+                pin_bytes=pin_bytes,
                 maximum_bytes=maximum_bytes,
             )
             if windows:
@@ -657,8 +657,8 @@ def verify_workspace(
             options["guest_offline"] = True
         if command_input is not None:
             options["digest_owner_identity"] = True
-        if tart_extractor is not None:
-            options["_prepared_tart_extractor"] = tart_extractor
+        if not windows:
+            options["_prepared_tart_extractor"] = companion
         return local.execute_job(
             config["host"],
             selected,
