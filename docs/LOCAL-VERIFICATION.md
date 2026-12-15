@@ -135,17 +135,45 @@ framework receipt. Other Windows source links, submodules and unresolved Git ind
 entries are rejected. [Prepare an offline source archive](#prepare-private-source-inputs)
 for private Git dependencies.
 
-An owned Tart acceptance check that verifies source integrity before and after a
-command can use `workspace_source.verify_selected_source`. Supply the exact
-commit and content and selection SHA-256 values from the frozen host plan.
-The standard-library Python module can accompany the worker's trusted code. It
-independently checks selected bytes, executable bits and link targets against the
-host capture without installed tooling or Git metadata in the guest. It rejects
-extra entries by default. After the command, allow only explicit generated
-directory roots such as `.build`. The helper still checks every selected file,
-and neither checks inside generated directories nor proves that a file was never
-changed between checks. Use it for Tart source snapshots. Windows transport can
-omit framework links and has a different filesystem contract.
+### Verify source inside Tart
+
+An owned Tart acceptance check can run the matching `vm-runner-receipt` executable
+before and after its command. Use a reviewed macOS arm64 executable from the same
+VM Runner revision as the host. Keep it outside the captured source root. Pass
+the exact commit, content SHA-256 and selection SHA-256 from the trusted host plan
+(`commit`, `contentSha256` and `sourceFiles.sha256` in the preview).
+
+For a direct Tart run, supply the executable as [command input](#supply-standard-input)
+and stage it in a temporary guest directory:
+
+```sh
+vm-runner --config local.toml verify-workspace macos-26 \
+  --workspace /absolute/path/to/sdk --results /absolute/path/to/results \
+  --expect-snapshot-sha256 SNAPSHOT_SHA256 \
+  --guest-stdin /trusted/macos-arm64/vm-runner-receipt \
+  -- /bin/sh -c '
+    set -eu
+    helper=$(/usr/bin/mktemp -d /tmp/vm-runner-verify.XXXXXXXX)
+    trap "/bin/rm -f $helper/receipt; /bin/rmdir $helper" EXIT
+    /bin/cat > "$helper/receipt"
+    /bin/chmod 700 "$helper/receipt"
+    "$helper/receipt" --verify-selected-source-v1 "$@"
+    status=0
+    /usr/bin/make check || status=$?
+    "$helper/receipt" --verify-selected-source-v1 "$@" .build
+    exit "$status"
+  ' source-check '{workspace}' COMMIT CONTENT_SHA256 SELECTION_SHA256 67108864
+```
+
+The byte limit applies to selected source files and link targets. The verifier
+checks the guest's source metadata, selected bytes, executable bits and link
+targets without Git or network access. It rejects unexpected paths by default.
+Each optional directory argument allows one exact, source-relative generated
+directory. The verifier skips its contents and still checks all selected files.
+These checks attest the tree at each invocation. A matching check exits zero and
+prints a JSON summary. A mismatch exits 2 with a diagnostic on standard error.
+This command applies to Tart source snapshots. Windows transport can omit
+framework links and has a different filesystem contract.
 
 ## Prepare private source inputs
 

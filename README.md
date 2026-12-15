@@ -54,7 +54,8 @@ mise exec -- cargo install --locked --force --path . --root "$vm_runner_environm
 On an offline execution host, place the corresponding verified host executable
 in the Python environment's `bin` directory. Set `VM_RUNNER_RECEIPT_BIN` to an
 absolute path when running VM Runner from a checkout or otherwise using a helper
-outside that environment. The companion runs on the host.
+outside that environment. An owned Tart command can also use a guest-compatible
+copy for [offline source verification](docs/LOCAL-VERIFICATION.md#verify-source-inside-tart).
 
 ## Run an independent project
 

@@ -14,6 +14,7 @@ pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
+       vm-runner-receipt --verify-selected-source-v1 ROOT COMMIT CONTENT_SHA256 SELECTION_SHA256 MAXIMUM_BYTES [GENERATED_DIRECTORY ...]
 
 Summarize one existing local VM lease receipt without consulting the runner.
 
@@ -162,6 +163,37 @@ fn workspace_limit(limit: &OsStr) -> Check<u64> {
 fn run() -> Check<()> {
     let mut arguments = std::env::args_os().skip(1).peekable();
     match arguments.peek().and_then(|argument| argument.to_str()) {
+        Some("--verify-selected-source-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [source, commit, content, selection, limit, generated @ ..] = args.as_slice()
+            else {
+                return Err("--verify-selected-source-v1 requires ROOT COMMIT CONTENT_SHA256 SELECTION_SHA256 MAXIMUM_BYTES [GENERATED_DIRECTORY ...]".into());
+            };
+            let limit = limit
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or("Invalid selected source size limit")?;
+            let invalid = "Selected source arguments must be UTF-8";
+            let [Some(commit), Some(content), Some(selection)] =
+                [commit, content, selection].map(|value| value.to_str())
+            else {
+                return Err(invalid.into());
+            };
+            let generated = generated
+                .iter()
+                .map(|value| value.to_str().ok_or(invalid))
+                .collect::<Result<Vec<_>, _>>()?;
+            let verified = archive::workspace::guest::verify(
+                Path::new(source),
+                commit,
+                content,
+                selection,
+                limit,
+                &generated,
+            )?;
+            writeln!(io::stdout().lock(), "{verified}")?;
+            return Ok(());
+        }
         Some("--tart-extractor-protocol") => {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());

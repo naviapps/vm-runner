@@ -1,5 +1,7 @@
 //! Capture and archive selected workspace files without following links.
 
+pub(crate) mod guest;
+
 use super::workspace_git as git;
 use super::writer::{TarWriter, ZipWriter};
 use super::{
@@ -538,7 +540,7 @@ fn check_links(files: &BTreeMap<String, CaptureRecord>) -> Result<()> {
     Ok(())
 }
 
-// The source receipt and guest verifier share Python's ASCII JSON wire format.
+// Source receipts use the original compact ASCII JSON wire format.
 // Strings are UTF-16 escaped for non-ASCII Unicode, including the DEL code point.
 fn ascii_json(value: &(impl Serialize + ?Sized)) -> Result<String> {
     let json = serde_json::to_string(value)?;

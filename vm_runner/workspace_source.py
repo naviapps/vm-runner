@@ -1,4 +1,4 @@
-"""Shared POSIX source policy and independent guest verification."""
+"""Shared POSIX source paths, selection metadata and transfer checks."""
 
 import hashlib
 import json
@@ -16,19 +16,17 @@ def copy_with_digest(
     source,
     output,
     *,
-    algorithm="sha256",
     maximum_bytes=None,
     overflow_message="Source archive exceeds size limit",
     overflow_error=ValueError,
-    secondary_digest=None,
 ):
-    """Hash a bounded stream or chunks, optionally writing and updating a second digest."""
+    """Hash a bounded stream or chunks, optionally writing them."""
     read = getattr(source, "read", None)
     if read is None:
         # An empty yielded chunk does not mean the transfer has finished.
         chunks = filter(None, source)
         read = lambda _: next(chunks, b"")
-    checksum, size = hashlib.new(algorithm), 0
+    checksum, size = hashlib.sha256(), 0
     while True:
         read_size = TRANSFER_BYTES
         if maximum_bytes is not None:
@@ -42,15 +40,7 @@ def copy_with_digest(
         if output is not None and output.write(chunk) != len(chunk):
             raise OSError("Incomplete write while staging transfer")
         checksum.update(chunk)
-        if secondary_digest is not None:
-            secondary_digest.update(chunk)
     return size, checksum.hexdigest()
-
-
-def _digest(value):
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def _safe_name(name):
@@ -102,68 +92,6 @@ def _safe_name(name):
     return path
 
 
-def _link_target(name, target):
-    if (
-        not target
-        or len(os.fsencode(target)) > 4096
-        or PurePosixPath(target).is_absolute()
-        or "\\" in target
-        or re.match(r"^[A-Za-z]:", target)
-    ):
-        raise ValueError("Source link must have a bounded internal relative target")
-    parts = list(PurePosixPath(name).parent.parts)
-    descended = False
-    for part in PurePosixPath(target).parts:
-        if part == "..":
-            # Parent traversal after a component can have different semantics
-            # when that component is itself a link. Permit only leading ../.
-            if descended or not parts:
-                raise ValueError("Source link escapes the workspace")
-            parts.pop()
-        else:
-            descended = True
-            _safe_name(part)
-            parts.append(part)
-    if not parts:
-        raise ValueError("Source link targets the workspace root")
-    return _safe_name("/".join(parts)).as_posix()
-
-
-def _check_links(files):
-    """Validate the complete selected topology, including framework link chains."""
-    paths = {PurePosixPath(name) for name in files}
-    for path in list(paths):
-        for parent in path.parents:
-            if parent.as_posix() in files:
-                raise ValueError("Source entry has a file or symlink parent")
-            paths.add(parent)
-    if len(paths) > 100000:
-        raise ValueError("Source has too many entries")
-    links = {name: info["link"] for name, info in files.items() if "link" in info}
-    for name, target in links.items():
-        destination = PurePosixPath(_link_target(name, target))
-        seen = {name}
-        for _ in range(40):
-            for length in range(1, len(destination.parts) + 1):
-                prefix = PurePosixPath(*destination.parts[:length]).as_posix()
-                if prefix in links:
-                    if prefix in seen:
-                        raise ValueError("Cyclic source link")
-                    seen.add(prefix)
-                    destination = PurePosixPath(
-                        _link_target(prefix, links[prefix]), *destination.parts[length:]
-                    )
-                    break
-            else:
-                if destination not in paths:
-                    raise ValueError("Dangling or unselected source link target")
-                if PurePosixPath(name).is_relative_to(destination):
-                    raise ValueError("Cyclic source directory link")
-                break
-        else:
-            raise ValueError("Source link chain exceeds limit")
-
-
 def _identity(info):
     return (
         info.st_dev,
@@ -173,82 +101,6 @@ def _identity(info):
         info.st_mtime_ns,
         info.st_ctime_ns,
     )
-
-
-def _read(root_fd, name, remaining, object_format):
-    """Read bounded source bytes without following links; optionally derive a Git ID."""
-    parts = _safe_name(name).parts
-    parent = os.dup(root_fd)
-    try:
-        for part in parts[:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-            os.close(parent)
-            parent = child
-        try:
-            metadata = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-            if stat.S_ISLNK(metadata.st_mode):
-                target = os.readlink(parts[-1], dir_fd=parent)
-                _link_target(name, target)
-                after = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-                if _identity(metadata) != _identity(after):
-                    raise ValueError("Source link changed while being captured")
-                data = os.fsencode(target)
-                if len(data) > remaining:
-                    raise ValueError("Expanded source exceeds size limit")
-                blob = (
-                    hashlib.new(object_format, b"blob " + str(len(data)).encode() + b"\0" + data)
-                    if object_format is not None
-                    else None
-                )
-                return {
-                    "bytes": len(data),
-                    "sha256": hashlib.sha256(b"symlink:" + data).hexdigest(),
-                    "gitBlob": blob.hexdigest() if blob is not None else None,
-                    "mode": "120000",
-                    "link": target,
-                }
-            descriptor = os.open(
-                parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
-            )
-        except FileNotFoundError:
-            return None
-        with os.fdopen(descriptor, "rb") as stream:
-            before = os.fstat(stream.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-                raise ValueError(
-                    "Source requires regular files or bounded relative symlinks; hard links are not supported"
-                )
-            if before.st_size > remaining:
-                raise ValueError("Expanded source exceeds size limit")
-            blob = (
-                hashlib.new(object_format, b"blob " + str(before.st_size).encode() + b"\0")
-                if object_format is not None
-                else None
-            )
-            size, digest = copy_with_digest(
-                stream,
-                None,
-                maximum_bytes=remaining,
-                overflow_message="Expanded source exceeds size limit",
-                secondary_digest=blob,
-            )
-            after = os.fstat(stream.fileno())
-            current = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-            if (
-                size != before.st_size
-                or _identity(before) != _identity(after)
-                or _identity(after) != _identity(current)
-            ):
-                raise ValueError("Source changed while being captured")
-            executable = bool(before.st_mode & 0o111)
-            return {
-                "bytes": size,
-                "sha256": digest,
-                "gitBlob": blob.hexdigest() if blob is not None else None,
-                "mode": "100755" if executable else "100644",
-            }
-    finally:
-        os.close(parent)
 
 
 def _load_unique_json(data, *, duplicate_message):
@@ -303,105 +155,3 @@ def read_source_selection(root, root_fd, digest):
     if names != sorted(set(names)):
         raise ValueError("Source selection names must be sorted and unique")
     return names
-
-
-def _check_tree(root_fd, files, generated_roots):
-    leaves = {PurePosixPath(name) for name in files} | {PurePosixPath(SOURCE_FILES_NAME)}
-    parents = {parent for leaf in leaves for parent in leaf.parents}
-    if not isinstance(generated_roots, (tuple, list)) or not all(
-        isinstance(name, str) for name in generated_roots
-    ):
-        raise ValueError("Generated roots must be explicit source-relative directory names")
-    generated = {_safe_name(name) for name in generated_roots}
-    if any(
-        directory in parents
-        or directory in leaves
-        or any(parent in leaves or parent in generated for parent in directory.parents)
-        for directory in generated
-    ):
-        raise ValueError("Generated roots overlap selected source or one another")
-    parents.update(parent for directory in generated for parent in directory.parents)
-    remaining = leaves.copy()
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-
-    def walk(directory, prefix):
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                path = prefix / entry.name
-                if path in leaves:
-                    is_link = "link" in files.get(path.as_posix(), {})
-                    if not (
-                        entry.is_symlink() if is_link else entry.is_file(follow_symlinks=False)
-                    ):
-                        raise ValueError("Selected source entry type differs: " + str(path))
-                    remaining.remove(path)
-                elif path in parents or path in generated:
-                    if not entry.is_dir(follow_symlinks=False):
-                        raise ValueError("Expected an ordinary source directory: " + str(path))
-                    child = os.open(entry.name, flags, dir_fd=directory)
-                    try:
-                        if path not in generated:
-                            walk(child, path)
-                    finally:
-                        os.close(child)
-                else:
-                    raise ValueError("Unexpected source entry: " + str(path))
-
-    walk(root_fd, PurePosixPath())
-    if remaining:
-        raise ValueError("Selected source paths differ from the manifest")
-
-
-def verify_selected_source(
-    root, *, commit, content_sha256, selection_sha256, maximum_bytes, generated_roots=()
-):
-    """Check exact selected bytes and explicitly allowed output directories in an owned guest."""
-    if os.name != "posix":
-        raise ValueError("Selected source verification requires a POSIX workspace")
-    if (
-        not isinstance(commit, str)
-        or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit)
-        or any(
-            not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
-            for value in (content_sha256, selection_sha256)
-        )
-        or type(maximum_bytes) is not int
-        or maximum_bytes < 1
-    ):
-        raise ValueError(
-            "Selected source verification requires exact expected hashes and a byte limit"
-        )
-    for name, expected in (
-        ("VM_RUNNER_SOURCE_COMMIT", commit),
-        ("VM_RUNNER_SOURCE_FINGERPRINT", content_sha256),
-        ("VM_RUNNER_SOURCE_FILES_SHA256", selection_sha256),
-    ):
-        if os.environ.get(name) != expected:
-            raise ValueError("Workspace source environment differs: " + name)
-    root = Path(root)
-    if not root.is_absolute() or not root.name:
-        raise ValueError("Select an absolute guest workspace root")
-    root = root.parent.resolve(strict=True) / root.name
-    object_format = "sha1" if len(commit) == 40 else "sha256"
-    files, size = {}, 0
-    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        for name in read_source_selection(root, root_fd, selection_sha256):
-            record = _read(root_fd, name, maximum_bytes - size, object_format)
-            if record is None:
-                raise ValueError("Selected source file is missing: " + name)
-            files[name] = record
-            size += record["bytes"]
-        _check_links(files)
-        if _digest(files) != content_sha256:
-            raise ValueError("Selected source digest differs")
-        _check_tree(root_fd, files, generated_roots)
-    finally:
-        os.close(root_fd)
-    return {
-        "commit": commit,
-        "contentSha256": content_sha256,
-        "selectionSHA256": selection_sha256,
-        "files": len(files),
-        "bytes": size,
-    }
