@@ -15,6 +15,7 @@ pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
        vm-runner-receipt --verify-selected-source-v1 ROOT COMMIT CONTENT_SHA256 SELECTION_SHA256 MAXIMUM_BYTES [GENERATED_DIRECTORY ...]
+       vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES
 
 Summarize one existing local VM lease receipt without consulting the runner.
 
@@ -311,6 +312,19 @@ fn run() -> Check<()> {
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),
                 limit,
+            )?;
+            writeln!(io::stderr().lock(), "{}", serde_json::to_string(&archive)?)?;
+            return Ok(());
+        }
+        Some("--write-source-zip-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [limit] = args.as_slice() else {
+                return Err("--write-source-zip-v1 requires MAXIMUM_BYTES".into());
+            };
+            let archive = archive::selected_zip::write(
+                io::stdin().lock(),
+                BufWriter::new(io::stdout().lock()),
+                workspace_limit(limit)?,
             )?;
             writeln!(io::stderr().lock(), "{}", serde_json::to_string(&archive)?)?;
             return Ok(());

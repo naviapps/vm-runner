@@ -1,5 +1,6 @@
-//! Pack workspace TARs, inspect retained archives, and safely extract Tart artifacts.
+//! Pack source archives, inspect retained archives, and safely extract Tart artifacts.
 
+pub(super) mod selected_zip;
 pub(super) mod sources;
 pub(super) mod tart_source;
 pub(super) mod trees;
@@ -12,6 +13,7 @@ use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, Stat, fstat, mkdirat, open, openat, readlinkat, statat,
 };
 use rustix::io::Errno;
+use rustix::process::RawUid;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -82,6 +84,8 @@ fn stat_identity(stat: &Stat) -> impl PartialEq {
         stat.st_dev,
         stat.st_ino,
         stat.st_mode,
+        stat.st_uid,
+        stat.st_nlink,
         stat.st_size,
         stat.st_mtime,
         stat.st_mtime_nsec,
@@ -90,11 +94,32 @@ fn stat_identity(stat: &Stat) -> impl PartialEq {
     )
 }
 
+fn require_directory_owner(directory: &File, owner: RawUid) -> io::Result<()> {
+    if fstat(directory)?.st_uid != owner {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Source directories must be owned by the current user",
+        ));
+    }
+    Ok(())
+}
+
 fn open_member_parent<'a>(root: &File, name: &'a Path) -> io::Result<(File, &'a OsStr)> {
+    open_member_parent_with_owner(root, name, None)
+}
+
+fn open_member_parent_with_owner<'a>(
+    root: &File,
+    name: &'a Path,
+    owner: Option<RawUid>,
+) -> io::Result<(File, &'a OsStr)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid member name");
     let mut parts = name.components().peekable();
     let mut parent = root.try_clone()?;
     while let Some(part) = parts.next() {
+        if let Some(owner) = owner {
+            require_directory_owner(&parent, owner)?;
+        }
         let Component::Normal(part) = part else {
             return Err(invalid());
         };
@@ -117,24 +142,40 @@ struct SourceMember<'a> {
     parent: File,
     leaf: &'a OsStr,
     before: Stat,
+    owner: Option<RawUid>,
 }
 
 impl<'a> SourceMember<'a> {
     fn open(root: &'a File, name: &'a (impl AsRef<Path> + ?Sized)) -> io::Result<Self> {
-        let name = name.as_ref();
-        let (parent, leaf) = open_member_parent(root, name)?;
+        Self::open_with_owner(root, name.as_ref(), None)
+    }
+
+    fn open_with_owner(root: &'a File, name: &'a Path, owner: Option<RawUid>) -> io::Result<Self> {
+        let (parent, leaf) = open_member_parent_with_owner(root, name, owner)?;
         let before = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        if let Some(owner) = owner
+            && (FileType::from_raw_mode(before.st_mode) != FileType::RegularFile
+                || before.st_uid != owner
+                || before.st_nlink != 1)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Source members must be owned regular files without links",
+            ));
+        }
         Ok(Self {
             root,
             name,
             parent,
             leaf,
             before,
+            owner,
         })
     }
 
     fn recheck(&self, changed: &'static str) -> Result<()> {
-        let current = Self::open(self.root, self.name).map_err(|_| changed)?;
+        let current =
+            Self::open_with_owner(self.root, self.name, self.owner).map_err(|_| changed)?;
         if stat_identity(&current.before) != stat_identity(&self.before) {
             return Err(changed.into());
         }

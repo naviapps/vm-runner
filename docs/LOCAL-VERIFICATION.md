@@ -511,6 +511,18 @@ its acceptance criteria fail.
 Install the [matching host companion](../README.md#install) and prepare the job's
 source ZIP in a private directory. Open the prepared archive before acquiring a VM lease.
 
+The companion command `vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES`
+accepts a JSON inventory on stdin. Supply an absolute, resolved `root` and a
+`members` array of objects with an exact relative POSIX `name` and lowercase
+`sha256`. An optional `aliases` array accepts up to two objects with the same
+fields and an absolute, resolved `source` file path. Selected inputs must be
+user-owned regular files with a single link. The writer checks each digest and
+emits files in name order with mode `0600`. Both the expanded content and the
+streamed ZIP must fit `MAXIMUM_BYTES`, a positive byte count up to 64 MiB.
+The ZIP goes to stdout and a compact JSON object with `bytes` and `sha256` goes
+to stderr on success. Write stdout to a private staging file and use the
+result only after the command succeeds.
+
 ```sh
 python3 - /absolute/path/to/local.toml windows-11 \
   /absolute/path/to/validated-source.zip /absolute/path/to/results <<'PY'
