@@ -20,6 +20,7 @@ from vm_runner.git_pack import restore_git_pack, valid_source_url
 from vm_runner.sources import (
     _git_output,
     _offline_git,
+    _write_archive,
     pack_source,
     pinned_sources,
     prepared,
@@ -157,6 +158,36 @@ class SourcesTests(unittest.TestCase):
                 self.assertEqual(
                     hashlib.sha256(packed.read("0.pack")).hexdigest(), sources[0]["sha256"]
                 )
+
+    def test_windows_capture_rejects_tampering_before_publishing_sources(self):
+        content = json.dumps({SOURCE_URL: "a" * 40}).encode()
+        github = Mock()
+        github.request.return_value = repository_file(content)
+        config = source_config({"test/source": {"id": 2}})
+
+        def export(source, path, **options):
+            data = b"fixture pack"
+            path.write_bytes(data)
+            return hashlib.sha256(data).hexdigest()
+
+        def change_archive(pending, *args, **options):
+            receipt = _write_archive(pending, *args, **options)
+            content = pending.read_bytes()
+            pending.write_bytes(content.replace(b"fixture pack", b"changed pack", 1))
+            return receipt
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("vm_runner.sources.pack_source", side_effect=export),
+            patch("vm_runner.sources._write_archive", side_effect=change_archive),
+        ):
+            directory = Path(temporary)
+            with (
+                self.assertRaisesRegex(RuntimeError, "Source archive changed after writing"),
+                prepared(config, "test/consumer", "c" * 40, github, directory, windows_upload=True),
+            ):
+                self.fail("Tampered archive was accepted")
+            self.assertEqual(list(directory.iterdir()), [])
 
     def test_optional_capture_makes_no_remote_request(self):
         config = {"repositories": {"test/consumer": {}}}

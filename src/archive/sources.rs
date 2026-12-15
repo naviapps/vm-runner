@@ -1,7 +1,9 @@
 //! Host dependency ZIPs. Git verification and acquisition stay with the caller.
 
 use super::writer::ZipWriter;
-use super::{DigestReader, Result, SourceMember, open_directory, visit_windows_zip};
+use super::{
+    DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, open_directory, visit_windows_zip,
+};
 use crate::receipt::lower_hex;
 use rustix::fs::{FileType, Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
@@ -73,6 +75,9 @@ pub(crate) fn write(
     let mut remaining = limit;
     reply(&mut output, ())?;
     for line in commands.lines() {
+        if manifest.len() >= MAXIMUM_ZIP_ENTRIES - 1 {
+            return Err("Source archive has too many entries".into());
+        }
         let item: Pack = serde_json::from_str(&line?)?;
         item.check(manifest.len())?;
         let changed = "Source pack changed after Git verification";

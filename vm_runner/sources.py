@@ -299,8 +299,9 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
             if windows_upload:
                 from .local_windows import _source_snapshot
 
+                # This ZIP contains only the Rust writer's canonical members.
                 snapshot = resources.enter_context(
-                    _source_snapshot(pending, expected_digest=receipt["sha256"])
+                    _source_snapshot(pending, writer_identity=(receipt["bytes"], receipt["sha256"]))
                 )
             pending.replace(archive)
         yield archive, receipt, snapshot

@@ -70,7 +70,7 @@ class _ValidatedSource:
 
 
 @contextmanager
-def _source_snapshot(payload, *, deadline=None, expected_digest=None):
+def _source_snapshot(payload, *, deadline=None, expected_digest=None, writer_identity=None):
     """Freeze and validate the bytes before acquiring guest workspace ownership."""
     from .local import _archive_tool, _capture_file_to
 
@@ -93,9 +93,13 @@ def _source_snapshot(payload, *, deadline=None, expected_digest=None):
         digest = receipt["sha256"]
         if expected_digest is not None and digest != expected_digest:
             raise RuntimeError("Source archive differs from its configured checksum")
-        _validate_source_zip(
-            snapshot, deadline=deadline, reserved_roots=SOURCE_RECORDS, companion=companion
-        )
+        snapshot.seek(0)
+        if writer_identity is None:
+            _validate_source_zip(
+                snapshot, deadline=deadline, reserved_roots=SOURCE_RECORDS, companion=companion
+            )
+        elif (receipt["bytes"], digest) != writer_identity:
+            raise RuntimeError("Source archive changed after writing")
         yield _ValidatedSource(snapshot, receipt["bytes"], digest)
 
 

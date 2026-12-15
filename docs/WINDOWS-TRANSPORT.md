@@ -57,9 +57,11 @@ the baseline.
 ## Source transfer
 
 Local and Actions source uploads send the same private ZIP bytes validated by
-host preflight. The archive and declared expanded contents each have a 64 MiB
-limit. The transport accepts regular files and directories, rejecting path
-escapes, links, duplicates, reserved ownership names and Windows aliases,
+the host. For dependency ZIPs built for Actions, the host checks the private
+upload's size and SHA-256 against the Rust writer's receipt. The archive and
+declared expanded contents each have a 64 MiB limit. The transport accepts
+regular files and directories, rejecting path escapes, links, duplicates,
+reserved ownership names and Windows aliases,
 including conflicting implicit directory names. The host sends chunks of up to
 8 MiB in one upload deadline. An exclusive claim writes each range directly to
 the guest ZIP and publishes a completion marker after syncing the bytes. A retry
