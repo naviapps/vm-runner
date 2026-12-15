@@ -1,19 +1,14 @@
 //! Write selected local files directly to a Tart source archive.
 
 use super::writer::TarWriter;
-use super::{
-    DigestReader, Kind, MAXIMUM_BYTES, Paths, Result, exact_parts, open_file_at,
-    open_member_parent, open_root, stat_identity,
-};
+use super::{Kind, MAXIMUM_BYTES, Paths, Result, SourceMember, exact_parts, open_root};
 use crate::receipt::lower_hex;
-use rustix::fs::{AtFlags, FileType, Stat, fstat, readlinkat, statat};
+use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,24 +50,13 @@ fn permission_bits(mode: impl Into<u32>) -> u32 {
 fn write_file(
     archive: &mut TarWriter<impl Write>,
     path: &str,
-    parent: &File,
-    name: &OsStr,
-    before: &Stat,
+    member: &SourceMember<'_>,
     mode: u32,
 ) -> Result<String> {
-    let file = open_file_at(parent, name)?;
-    if stat_identity(&fstat(&file)?) != stat_identity(before) {
-        return Err("Tart tree member changed before capture".into());
-    }
-    let size = u64::try_from(before.st_size)?;
-    let mut content = DigestReader::new(&file, size);
-    archive.file(path, mode, size, &mut content)?;
-    let digest = content.finish()?;
-    if stat_identity(&fstat(&file)?) != stat_identity(before)
-        || stat_identity(&statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?) != stat_identity(before)
-    {
-        return Err("Tart tree member changed during capture".into());
-    }
+    let (_, digest) = member.read_file(
+        "Tart tree member changed during capture",
+        |size, content| Ok(archive.file(path, mode, size, content)?),
+    )?;
     Ok(digest)
 }
 
@@ -95,25 +79,23 @@ fn write_aliased_file(
     }
     let path_error = "Tart source files require canonical absolute paths";
     let relative = source
-        .as_os_str()
-        .as_encoded_bytes()
-        .strip_prefix(b"/")
+        .to_str()
+        .and_then(|path| path.strip_prefix('/'))
         .ok_or(path_error)?;
     if relative
-        .split(|byte| *byte == b'/')
-        .any(|part| matches!(part, b"" | b"." | b".."))
+        .split('/')
+        .any(|part| matches!(part, "" | "." | ".."))
     {
         return Err(path_error.into());
     }
     paths.add(&name, false, Kind::Tar)?;
-    let parent = open_root(source.parent().ok_or(path_error)?)?;
-    let leaf = source.file_name().ok_or(path_error)?;
-    let before = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
+    let root = open_root(Path::new("/"))?;
+    let member = SourceMember::open(&root, relative)?;
+    if FileType::from_raw_mode(member.before.st_mode) != FileType::RegularFile {
         return Err("Tart source files must be regular files".into());
     }
-    let mode = mode.unwrap_or_else(|| permission_bits(before.st_mode));
-    let digest = write_file(archive, &name, &parent, leaf, &before, mode)?;
+    let mode = mode.unwrap_or_else(|| permission_bits(member.before.st_mode));
+    let digest = write_file(archive, &name, &member, mode)?;
     if digest != sha256 {
         return Err("Tart source file SHA-256 does not match the expected digest".into());
     }
@@ -123,11 +105,9 @@ fn write_aliased_file(
 fn write_link(
     archive: &mut TarWriter<impl Write>,
     path: &str,
-    parent: &File,
-    name: &str,
-    before: &Stat,
+    member: &SourceMember<'_>,
 ) -> Result<String> {
-    let target = readlinkat(parent, name, Vec::new())?;
+    let target = member.read_link("Tart tree link changed during capture")?;
     let literal = target.to_str()?;
     if literal.starts_with('/')
         || literal.contains('\\')
@@ -135,9 +115,6 @@ fn write_link(
         || literal.split('/').all(|part| matches!(part, "" | "."))
     {
         return Err("Tart tree links require a relative target within the archive".into());
-    }
-    if stat_identity(&statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?) != stat_identity(before) {
-        return Err("Tart tree link changed during capture".into());
     }
     archive.link(path, target.as_bytes())?;
     Ok(format!("link:{literal}"))
@@ -167,24 +144,17 @@ fn write_tree(
         } else {
             format!("{prefix}/{name}")
         };
-        let (parent, leaf) = open_member_parent(&root, &name)?;
-        let metadata = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
-        let kind = FileType::from_raw_mode(metadata.st_mode);
+        let member = SourceMember::open(&root, &name)?;
+        let mode = permission_bits(member.before.st_mode);
+        let kind = FileType::from_raw_mode(member.before.st_mode);
         paths.add(&path, kind == FileType::Directory, Kind::Tar)?;
         let state = match kind {
             FileType::Directory => {
-                archive.directory(&path, permission_bits(metadata.st_mode))?;
+                archive.directory(&path, mode)?;
                 continue;
             }
-            FileType::RegularFile => write_file(
-                archive,
-                &path,
-                &parent,
-                OsStr::new(leaf),
-                &metadata,
-                permission_bits(metadata.st_mode),
-            )?,
-            FileType::Symlink => write_link(archive, &path, &parent, leaf, &metadata)?,
+            FileType::RegularFile => write_file(archive, &path, &member, mode)?,
+            FileType::Symlink => write_link(archive, &path, &member)?,
             _ => {
                 return Err(
                     "Tart tree members must be files, directories, or symbolic links".into(),
@@ -567,6 +537,49 @@ mod tests {
         assert!(write(through_member.as_slice(), io::sink(), 64 * 1024).is_err());
         let escaped_link = request(&[tree(&root.0, "", &["alias"])]);
         assert!(write(escaped_link.as_slice(), io::sink(), 64 * 1024).is_err());
+    }
+
+    #[test]
+    fn rejects_parent_replacement_during_streaming() {
+        struct ReplaceParent<'a>(Option<&'a Path>);
+
+        impl Write for ReplaceParent<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes.starts_with(b"bundle/products/file\0")
+                    && let Some(root) = self.0.take()
+                {
+                    fs::rename(root.join("products"), root.join("original"))?;
+                    fs::rename(root.join("replacement"), root.join("products"))?;
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for aliased in [false, true] {
+            let root = TestRoot::new();
+            for directory in ["products", "replacement"] {
+                let directory = root.0.join(directory);
+                fs::create_dir(&directory).unwrap();
+                fs::write(directory.join("file"), b"data").unwrap();
+            }
+            let plan = if aliased {
+                json!({"trees": [], "files": [alias(
+                    &root.0.join("products/file"),
+                    "bundle/products/file",
+                    &digest(b"data"),
+                )]})
+            } else {
+                json!({"trees": [tree(&root.0, "bundle", &["products/file"])]})
+            };
+            let mut output = ReplaceParent(Some(&root.0));
+            let error = write(plan.to_string().as_bytes(), &mut output, 64 * 1024).unwrap_err();
+            assert!(output.0.is_none(), "did not replace the parent");
+            assert!(error.to_string().contains("member changed"), "{error}");
+        }
     }
 
     #[test]

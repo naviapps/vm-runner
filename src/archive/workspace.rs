@@ -2,15 +2,14 @@
 
 use super::writer::{TarWriter, ZipWriter};
 use super::{
-    DigestReader, Kind, MAXIMUM_BYTES, MAXIMUM_ZIP_ENTRIES, Paths, Result, case_fold, exact_parts,
-    hex_digest, open_file_at, open_member_parent, open_root, stat_identity,
+    Kind, MAXIMUM_BYTES, MAXIMUM_ZIP_ENTRIES, Paths, Result, SourceMember, case_fold, exact_parts,
+    hex_digest, open_root,
 };
-use rustix::fs::{AtFlags, FileType, Stat, fstat, readlinkat, statat};
+use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -116,71 +115,24 @@ fn source_parts(name: &str) -> Result<impl Iterator<Item = &str> + Clone> {
 
 fn check_missing(root: &File, name: &str) -> Result<()> {
     let _ = source_parts(name)?;
-    match Member::open(root, name) {
+    match SourceMember::open(root, name) {
         Ok(_) => Err("Missing workspace source appeared while capturing source".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
 
-struct Member<'a> {
-    name: &'a str,
-    parent: File,
-    leaf: &'a str,
-    before: Stat,
-}
-
-impl<'a> Member<'a> {
-    fn open(root: &File, name: &'a str) -> io::Result<Self> {
-        let (parent, leaf) = open_member_parent(root, name)?;
-        let before = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
-        Ok(Self {
-            name,
-            parent,
-            leaf,
-            before,
-        })
+fn regular_mode(member: &SourceMember<'_>) -> Option<&'static str> {
+    if FileType::from_raw_mode(member.before.st_mode) != FileType::RegularFile
+        || member.before.st_nlink != 1
+    {
+        return None;
     }
-
-    fn recheck(&self, root: &File, changed: &'static str) -> Result<()> {
-        let current = Self::open(root, self.name).map_err(|_| changed)?;
-        if stat_identity(&current.before) != stat_identity(&self.before) {
-            return Err(changed.into());
-        }
-        Ok(())
-    }
-
-    fn read_link(&self, root: &File, changed: &'static str) -> Result<CString> {
-        let target = readlinkat(&self.parent, self.leaf, Vec::new()).map_err(|_| changed)?;
-        self.recheck(root, changed)?;
-        Ok(target)
-    }
-
-    fn regular_mode(&self) -> Option<&'static str> {
-        if FileType::from_raw_mode(self.before.st_mode) != FileType::RegularFile
-            || self.before.st_nlink != 1
-        {
-            return None;
-        }
-        Some(if self.before.st_mode & 0o111 == 0 {
-            "100644"
-        } else {
-            "100755"
-        })
-    }
-
-    fn check_file(&self, file: &File, changed: &'static str) -> Result<()> {
-        if stat_identity(&fstat(file)?) != stat_identity(&self.before) {
-            return Err(changed.into());
-        }
-        Ok(())
-    }
-
-    fn open_file(&self, changed: &'static str) -> Result<File> {
-        let file = open_file_at(&self.parent, self.leaf).map_err(|_| changed)?;
-        self.check_file(&file, changed)?;
-        Ok(file)
-    }
+    Some(if member.before.st_mode & 0o111 == 0 {
+        "100644"
+    } else {
+        "100755"
+    })
 }
 
 fn link_digest(target: &str) -> String {
@@ -190,8 +142,8 @@ fn link_digest(target: &str) -> String {
 
 fn check_link(root: &File, name: &str, target: &str, captured: &CapturedMember) -> Result<()> {
     let changed = "Source archive link changed";
-    let member = Member::open(root, name).map_err(|_| changed)?;
-    let actual = member.read_link(root, changed)?;
+    let member = SourceMember::open(root, name).map_err(|_| changed)?;
+    let actual = member.read_link(changed)?;
     if captured.mode != "120000"
         || actual.as_bytes() != target.as_bytes()
         || target.len() as u64 != captured.bytes
@@ -214,20 +166,19 @@ fn write_file(
         _ => return Err("Unexpected source archive file mode".into()),
     };
     let changed = "Source archive file metadata changed";
-    let member = Member::open(root, name).map_err(|_| changed)?;
-    if member.regular_mode() != Some(captured.mode.as_str())
+    let member = SourceMember::open(root, name).map_err(|_| changed)?;
+    if regular_mode(&member) != Some(captured.mode.as_str())
         || u64::try_from(member.before.st_size)? != captured.bytes
     {
         return Err(changed.into());
     }
-    let file = member.open_file(changed)?;
-    let mut content = DigestReader::new(&file, captured.bytes);
-    archive.file(name, mode, captured.bytes, &mut content)?;
-    if content.finish()? != captured.sha256 {
+    let (_, digest) = member.read_file(changed, |size, content| {
+        archive.file(name, mode, size, content)
+    })?;
+    if digest != captured.sha256 {
         return Err("Source archive file contents changed".into());
     }
-    member.check_file(&file, changed)?;
-    member.recheck(root, changed)
+    Ok(())
 }
 
 fn read_inventory<T: serde::de::DeserializeOwned>(input: impl Read) -> Result<T> {
@@ -269,13 +220,12 @@ fn check_size(size: u64, remaining: u64) -> Result<()> {
 }
 
 fn capture_member(
-    root: &File,
-    member: Member<'_>,
+    member: SourceMember<'_>,
     remaining: u64,
     format: Option<&GitFormat>,
 ) -> Result<CaptureRecord> {
     if FileType::from_raw_mode(member.before.st_mode) == FileType::Symlink {
-        let target = member.read_link(root, "Source link changed while being captured")?;
+        let target = member.read_link("Source link changed while being captured")?;
         let target = target.to_str()?;
         let bytes = target.len() as u64;
         if !(1..=4096).contains(&bytes) {
@@ -293,17 +243,14 @@ fn capture_member(
         });
     }
     let changed = "Source changed while being captured";
-    let mode = member.regular_mode().ok_or(
+    let mode = regular_mode(&member).ok_or(
         "Source requires regular files or bounded relative symlinks; hard links are not supported",
     )?;
     let bytes = u64::try_from(member.before.st_size)?;
     check_size(bytes, remaining)?;
-    let file = member.open_file(changed)?;
-    let mut content = DigestReader::new(&file, bytes);
-    let git_blob = blob_for(format, &mut content, bytes)?;
-    let sha256 = content.finish()?;
-    member.check_file(&file, changed)?;
-    member.recheck(root, changed)?;
+    let (git_blob, sha256) = member.read_file(changed, |size, content| {
+        Ok(blob_for(format, content, size)?)
+    })?;
     Ok(CaptureRecord {
         member: CapturedMember {
             bytes,
@@ -324,10 +271,9 @@ pub(crate) fn capture(source: &Path, input: impl Read, limit: u64) -> Result<Cap
     let mut captured = Capture::default();
     for name in request.names {
         let _ = source_parts(&name)?;
-        match Member::open(&root, &name) {
+        match SourceMember::open(&root, &name) {
             Ok(member) => {
                 let record = capture_member(
-                    &root,
                     member,
                     limit - captured.bytes,
                     request.object_format.as_ref(),

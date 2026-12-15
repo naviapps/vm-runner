@@ -5,11 +5,12 @@ pub(super) mod workspace;
 mod writer;
 
 use caseless::Caseless;
-use rustix::fs::{Mode, OFlags, Stat, mkdirat, open, openat};
+use rustix::fs::{AtFlags, Mode, OFlags, Stat, fstat, mkdirat, open, openat, readlinkat, statat};
 use rustix::io::Errno;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::{File, Metadata};
 use std::io::{self, BufReader, Read, Seek, Take, Write};
 use std::os::unix::fs::MetadataExt;
@@ -99,6 +100,64 @@ fn open_member_parent<'a>(root: &File, name: &'a str) -> io::Result<(File, &'a s
 fn open_member(root: &File, name: &str) -> io::Result<File> {
     let (parent, leaf) = open_member_parent(root, name)?;
     open_file_at(&parent, leaf)
+}
+
+struct SourceMember<'a> {
+    root: &'a File,
+    name: &'a str,
+    parent: File,
+    leaf: &'a str,
+    before: Stat,
+}
+
+impl<'a> SourceMember<'a> {
+    fn open(root: &'a File, name: &'a str) -> io::Result<Self> {
+        let (parent, leaf) = open_member_parent(root, name)?;
+        let before = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(Self {
+            root,
+            name,
+            parent,
+            leaf,
+            before,
+        })
+    }
+
+    fn recheck(&self, changed: &'static str) -> Result<()> {
+        let current = Self::open(self.root, self.name).map_err(|_| changed)?;
+        if stat_identity(&current.before) != stat_identity(&self.before) {
+            return Err(changed.into());
+        }
+        Ok(())
+    }
+
+    fn read_link(&self, changed: &'static str) -> Result<CString> {
+        let target = readlinkat(&self.parent, self.leaf, Vec::new())?;
+        self.recheck(changed)?;
+        Ok(target)
+    }
+
+    fn read_file<T>(
+        &self,
+        changed: &'static str,
+        read: impl FnOnce(u64, &mut DigestReader<&File>) -> Result<T>,
+    ) -> Result<(T, String)> {
+        let check_file = |file: &File| -> Result<()> {
+            if stat_identity(&fstat(file)?) != stat_identity(&self.before) {
+                return Err(changed.into());
+            }
+            Ok(())
+        };
+        let file = open_file_at(&self.parent, self.leaf)?;
+        check_file(&file)?;
+        let size = u64::try_from(self.before.st_size)?;
+        let mut content = DigestReader::new(&file, size);
+        let result = read(size, &mut content)?;
+        let digest = content.finish()?;
+        check_file(&file)?;
+        self.recheck(changed)?;
+        Ok((result, digest))
+    }
 }
 
 struct DigestReader<R> {
