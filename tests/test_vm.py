@@ -308,7 +308,8 @@ class VMTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Owned Tart process is not running"):
             self.vm.execute("/usr/bin/true")
         with self.assertRaisesRegex(RuntimeError, "Owned Tart process is not running"):
-            list(self.vm.execute_chunks("/usr/bin/true"))
+            with self.vm.execute_stream("/usr/bin/true"):
+                self.fail("The exited process must not spawn a stream")
         self.assertFalse(self.events)
 
     def test_missing_clone_cannot_be_cleaned_while_its_process_is_alive(self):

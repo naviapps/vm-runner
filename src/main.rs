@@ -166,7 +166,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("11");
+            println!("12");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -192,6 +192,20 @@ fn run() -> Check<()> {
                 "{}",
                 serde_json::json!({ "bytes": bytes, "sha256": sha256 })
             )?;
+            return Ok(());
+        }
+        Some("--archive-tart-artifacts-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [limit] = args.as_slice() else {
+                return Err("--archive-tart-artifacts-v1 requires MAXIMUM_BYTES".into());
+            };
+            let artifact = archive::archive_tart_artifacts(
+                io::stdin().lock(),
+                BufWriter::new(io::stdout().lock()),
+                workspace_limit(limit)?,
+            )?
+            .map(|(bytes, sha256)| serde_json::json!({ "bytes": bytes, "sha256": sha256 }));
+            writeln!(io::stderr().lock(), "{}", serde_json::json!(artifact))?;
             return Ok(());
         }
         Some("--snapshot-workspace-v3") => {

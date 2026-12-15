@@ -91,7 +91,7 @@ impl<W: Write> WorkspaceArchive<W> {
             Self::Tar(archive) => {
                 Ok(archive.file(&format!("source/{name}"), mode, size, source)?)
             }
-            Self::Zip(archive) => archive.file(name, mode, source),
+            Self::Zip(archive) => archive.file(name, mode, source).map(|_| ()),
         }
     }
 
@@ -790,7 +790,11 @@ fn write(
             }
             WorkspaceArchive::Tar(archive)
         }
-        Kind::Zip => WorkspaceArchive::Zip(Box::new(ZipWriter::new(output, limit))),
+        Kind::Zip => WorkspaceArchive::Zip(Box::new(ZipWriter::new(
+            output,
+            limit,
+            "Source archive exceeds size limit",
+        ))),
     };
     for (name, record) in files {
         let captured = &record.member;

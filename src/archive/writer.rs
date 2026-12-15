@@ -115,22 +115,29 @@ impl<W: Write> TarWriter<W> {
 pub(super) struct ZipWriter<W: Write>(zip::ZipWriter<StreamWriter<ArchiveStream<W>>>);
 
 impl<W: Write> ZipWriter<W> {
-    pub(super) fn new(output: W, limit: u64) -> Self {
+    pub(super) fn new(output: W, limit: u64, limit_error: &'static str) -> Self {
         Self(zip::ZipWriter::new_stream(ArchiveStream::new(
             output,
             limit,
-            "Source archive exceeds size limit",
+            limit_error,
         )))
     }
 
-    pub(super) fn file(&mut self, path: &str, mode: u32, mut source: impl Read) -> Result<()> {
-        let options = SimpleFileOptions::default()
+    fn options(mode: u32) -> Result<SimpleFileOptions> {
+        Ok(SimpleFileOptions::default()
             .last_modified_time(zip::DateTime::from_date_and_time(2000, 1, 1, 0, 0, 0)?)
-            .compression_method(zip::CompressionMethod::Deflated)
-            .unix_permissions(mode);
-        self.0.start_file(path, options)?;
-        io::copy(&mut source, &mut self.0)?;
+            .unix_permissions(mode))
+    }
+
+    pub(super) fn directory(&mut self, path: &str, mode: u32) -> Result<()> {
+        self.0.add_directory(path, Self::options(mode)?)?;
         Ok(())
+    }
+
+    pub(super) fn file(&mut self, path: &str, mode: u32, mut source: impl Read) -> Result<u64> {
+        let options = Self::options(mode)?.compression_method(zip::CompressionMethod::Deflated);
+        self.0.start_file(path, options)?;
+        Ok(io::copy(&mut source, &mut self.0)?)
     }
 
     pub(super) fn finish(self) -> Result<(u64, String)> {

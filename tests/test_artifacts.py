@@ -7,7 +7,6 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -36,10 +35,17 @@ class TartArtifactTransferTests(unittest.TestCase):
         )
         self.vm.process = Mock(pid=123, poll=Mock(return_value=None))
         self.vm.verify = Mock()
+        environment = patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary()))
+        environment.start()
+        self.addCleanup(environment.stop)
 
     def guest_command(self, argv):
         self.assertEqual(argv[:3], ["fixture", "exec", "owned-fixture"])
-        return argv[3:]
+        return [
+            argument
+            for argument in argv[3:]
+            if sys.platform == "darwin" or argument != "--no-mac-metadata"
+        ]
 
     def run_guest(self, argv, **options):
         return subprocess.run(self.guest_command(argv), **options)
@@ -58,18 +64,17 @@ class TartArtifactTransferTests(unittest.TestCase):
             self.vm.collect_artifacts(str(self.root), destination)
         self.assertFalse(destination.exists())
 
-    @unittest.skipUnless(sys.platform == "darwin", "Tart artifact packing uses macOS ditto")
-    def test_retains_the_exact_guest_archive_and_receipt(self):
+    def test_retains_a_zip_with_exact_file_contents_and_empty_directories(self):
         artifacts = self.root / "artifacts"
         artifacts.mkdir()
+        (artifacts / "empty").mkdir()
         data = os.urandom(2 * 1024 * 1024)
         (artifacts / "result.bin").write_bytes(data)
+        (artifacts / "result.bin").chmod(0o755)
         destination = self.root / "retained.zip"
-        with patch.object(self.vm, "execute", wraps=self.vm.execute) as execute:
-            receipt = self.vm.collect_artifacts(str(self.root), destination)
-        execute.assert_not_called()
-        packed = (self.root / "artifacts.zip").read_bytes()
-        self.assertEqual(destination.read_bytes(), packed)
+        receipt = self.vm.collect_artifacts(str(self.root), str(destination))
+        packed = destination.read_bytes()
+        self.assertFalse((self.root / "artifacts.zip").exists())
         self.assertEqual(
             receipt,
             {
@@ -80,126 +85,104 @@ class TartArtifactTransferTests(unittest.TestCase):
         )
         with zipfile.ZipFile(destination) as archive:
             self.assertEqual(archive.read("artifacts/result.bin"), data)
+            self.assertTrue(archive.getinfo("artifacts/empty/").is_dir())
+            self.assertTrue(archive.getinfo("artifacts/result.bin").external_attr >> 16 & 0o100)
         self.assertEqual(len(self.processes), 1)
 
-    @unittest.skipUnless(sys.platform == "darwin", "Tart artifact size query uses macOS stat")
-    def test_oversized_archive_is_rejected_before_hashing_or_transfer(self):
+    def test_unsafe_entries_cannot_be_retained(self):
         destination = self.root / "retained.zip"
-        archive = self.root / "artifacts.zip"
-        artifacts = self.root / "artifacts"
-        artifacts.mkdir()
-        # Empty files take ZIP headers and directory entries without allocating file blocks.
-        for index in range(64):
-            (artifacts / f"empty-{index:02}").touch()
-        usage = subprocess.check_output(["/usr/bin/du", "-sk", artifacts]).split()[0]
-        limit = max(1, int(usage) * 1024)
-        observed = []
-
-        transfer = self.vm.execute_chunks
-
-        def stream(*command, **options):
-            with closing(transfer(*command, **options)) as chunks:
-                for chunk in chunks:
-                    observed.append(chunk)
-                    yield chunk
-
-        with (
-            patch.object(self.vm, "execute_chunks", side_effect=stream),
-            patch("vm_runner.tart.MAXIMUM_BYTES", limit),
-            self.assertRaisesRegex(RuntimeError, "Guest artifact exceeds size limit"),
+        for name, kind, diagnostic in (
+            ("artifacts/escape", tarfile.SYMTYPE, "ordinary non-sparse"),
+            ("artifacts/../escape", tarfile.REGTYPE, "exact relative POSIX"),
+            ("unexpected/file", tarfile.REGTYPE, "unsafe or duplicate"),
         ):
-            self.vm.collect_artifacts(str(self.root), destination)
-        self.assertGreater(archive.stat().st_size, limit)
-        self.assertEqual(b"".join(observed), b"archive-limit\n")
-        self.assertEqual(len(self.processes), 1)
-        self.assertFalse(destination.exists())
+            with self.subTest(name=name):
+                member = tarfile.TarInfo(name)
+                member.type = kind
+                payload = self.tar_bytes(member)
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    self.transfer(payload, destination)
+                self.assertFalse(destination.exists())
 
-    def test_input_over_budget_is_rejected_before_packaging_or_transfer(self):
-        artifacts = self.root / "artifacts"
-        artifacts.mkdir()
-        (artifacts / "result").write_bytes(os.urandom(8192))
+    def test_ambiguous_members_and_a_dangling_destination_cannot_publish(self):
         destination = self.root / "retained.zip"
-        with (
-            patch("vm_runner.tart.MAXIMUM_BYTES", 1),
-            self.assertRaisesRegex(RuntimeError, "Guest artifacts exceed size limit"),
+        case_collision = self.tar_bytes(
+            tarfile.TarInfo("artifacts/A"), tarfile.TarInfo("artifacts/a")
+        )
+        with self.assertRaisesRegex(ValueError, "ambiguous member names"):
+            self.transfer(case_collision, destination)
+        self.assertFalse(destination.exists())
+        missing = self.root / "missing.zip"
+        destination.symlink_to(missing)
+        with self.assertRaisesRegex(RuntimeError, "Refusing to replace"):
+            self.transfer(self.tar_bytes(tarfile.TarInfo("artifacts/file")), destination)
+        self.assertEqual(destination.readlink(), missing)
+        self.assertFalse(missing.exists())
+
+    def test_transport_and_expanded_limits(self):
+        destination = self.root / "retained.zip"
+        directory = tarfile.TarInfo("artifacts")
+        directory.type = tarfile.DIRTYPE
+        oversized = tarfile.TarInfo("artifacts/oversized")
+        oversized.size = 8192
+        for payload, error in (
+            (self.tar_bytes(directory), "Guest artifact TAR exceeds size limit"),
+            (oversized.tobuf(), "Expanded guest artifacts exceed size limit"),
         ):
-            self.vm.collect_artifacts(str(self.root), destination)
-        self.assertFalse((self.root / "artifacts.zip").exists())
-        self.assertEqual(len(self.processes), 1)
-        self.assertFalse(destination.exists())
-
-    def test_framed_transfer_retains_binary_output_after_a_fragmented_header(self):
-        data = b"\n\xffverified\n"
-        destination = self.root / "retained.zip"
-        digest = hashlib.sha256(data).hexdigest()
-        first = f"{len(data)} {digest[:18]}".encode()
-        rest = digest[18:].encode() + b"\n" + data[:2]
-        chunks = (part for part in (first, rest, data[2:]))
-        with patch.object(self.vm, "execute_chunks", return_value=chunks):
-            receipt = self.vm.collect_artifacts(str(self.root), destination)
-        self.assertEqual(destination.read_bytes(), data)
-        self.assertEqual(receipt["sha256"], digest)
-
-    def test_bad_framing_cannot_publish(self):
-        destination = self.root / "retained.zip"
-        for frame in (b"", b"x" * 81, b"5 bad\nvalid", b"absent\nbody"):
             with (
-                self.subTest(frame=frame),
-                patch.object(self.vm, "execute_chunks", return_value=(part for part in (frame,))),
-                self.assertRaisesRegex(RuntimeError, "Invalid Tart artifact metadata"),
+                self.subTest(error=error),
+                patch("vm_runner.tart.MAXIMUM_BYTES", 4096),
+                self.assertRaisesRegex(ValueError, error),
             ):
-                self.vm.collect_artifacts(str(self.root), destination)
+                self.transfer(payload, destination)
             self.assertFalse(destination.exists())
 
-    def test_limit_or_failed_exit_cannot_publish_even_with_valid_prefix(self):
+    def test_failing_or_incomplete_transfer_never_publishes(self):
         destination = self.root / "retained.zip"
-        digest = hashlib.sha256(b"valid").hexdigest()
-        stream = self.vm.execute_chunks
-        for command, failure in (
-            ("os.write(1,header+b'validmore'); time.sleep(30)", RuntimeError),
-            ("os.write(1,header+b'valid'); raise SystemExit(7)", subprocess.CalledProcessError),
+        payload = self.tar_bytes(tarfile.TarInfo("artifacts/file"))
+        for data, status, pause, failure in (
+            (payload[:513], 0, 0, ValueError),
+            (payload + b"unexpected trailing data", 0, 0, ValueError),
+            (payload, 7, 0, subprocess.CalledProcessError),
+            (payload, 0, 30, subprocess.TimeoutExpired),
         ):
-            with self.subTest(command=command):
-                code = f"import os,time; header = b'5 {digest}\\n'; {command}"
-                frames = stream(sys.executable, "-c", code)
-                with (
-                    patch.object(self.vm, "execute_chunks", return_value=frames),
-                    self.assertRaises(failure),
-                ):
-                    self.vm.collect_artifacts(str(self.root), destination)
+            with self.subTest(status=status, pause=pause, bytes=len(data)):
+                with self.assertRaises(failure):
+                    self.transfer(data, destination, status=status, pause=pause)
                 self.assertIsNotNone(self.processes[-1].poll())
                 self.assertEqual(list(self.root.iterdir()), [])
 
-    def test_stream_timeout_reaps_the_subprocess(self):
-        with self.assertRaises(subprocess.TimeoutExpired):
-            list(
-                self.vm.execute_chunks(
-                    sys.executable, "-c", "import time; time.sleep(30)", timeout=0.1
-                )
-            )
-        self.assertIsNotNone(self.processes[0].poll())
-
     def test_stream_keeps_stderr_out_of_archive_bytes(self):
-        with tempfile.TemporaryFile() as diagnostics:
-            output = b"".join(
-                self.vm.execute_chunks(
-                    sys.executable,
-                    "-c",
-                    "import os; os.write(2, b'guest warning'); os.write(1, b'archive')",
-                    stderr=diagnostics,
-                )
-            )
-            diagnostics.seek(0)
-            self.assertEqual(diagnostics.read(), b"guest warning")
-        self.assertEqual(output, b"archive")
+        destination = self.root / "retained.zip"
+        self.transfer(self.tar_bytes(tarfile.TarInfo("artifacts/file")), destination)
+        self.vm.log.seek(0)
+        self.assertIn(b"guest warning", self.vm.log.read())
+        with zipfile.ZipFile(destination) as archive:
+            self.assertEqual(archive.namelist(), ["artifacts/file"])
 
-    def test_stream_rejects_changed_vm_process_ownership_before_spawning(self):
-        self.vm.process = Mock()
-        self.vm.process.poll.return_value = None
-        self.vm.receipt["vmProcess"] = {"pid": 42, "identity": "old"}
-        with self.assertRaisesRegex(RuntimeError, "process ownership changed"):
-            list(self.vm.execute_chunks("/bin/cat", "archive"))
-        self.assertEqual(self.processes, [])
+    @staticmethod
+    def tar_bytes(*members):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as packed:
+            for member in members:
+                packed.addfile(member)
+        return archive.getvalue()
+
+    def transfer(self, payload, destination, *, status=0, pause=0):
+        execute = self.vm.execute_stream
+        code = (
+            "import sys,time; sys.stderr.write('guest warning'); "
+            f"sys.stdout.buffer.write({payload!r}); sys.stdout.flush(); "
+            f"time.sleep({pause}); raise SystemExit({status})"
+        )
+        with patch.object(
+            self.vm,
+            "execute_stream",
+            return_value=execute(
+                sys.executable, "-c", code, timeout=0.5 if pause else 5, stderr=self.vm.log
+            ),
+        ):
+            return self.vm.collect_artifacts(str(self.root), destination)
 
     def test_local_tar_waits_for_the_stream_exit_and_retains_all_bytes(self):
         archive = io.BytesIO()

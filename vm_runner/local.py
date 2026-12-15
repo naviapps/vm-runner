@@ -129,10 +129,46 @@ def _archive_tool(*, timeout=5):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"11":
+    if result.returncode or result.stdout.strip() != b"12":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper
+
+
+def tart_archive_command(directory, root, *, exclude=()):
+    command = ["/usr/bin/tar", "-cf", "-", "--no-mac-metadata"]
+    command.extend("--exclude=" + item for item in exclude)
+    return [*command, "-C", directory, root]
+
+
+def collect_tart_archive(
+    vm, command, tool, arguments, pending, limit, *, timeout, log, optional=False
+):
+    with (
+        synced_artifact_output(pending, permissions=0o600) as output,
+        vm.execute_stream(*command, timeout=timeout, stderr=log) as (process, remaining),
+    ):
+        result = tool.run(
+            [*arguments, str(limit)],
+            stdin=process.stdout,
+            stdout=output,
+            timeout=remaining(),
+            failure="Guest artifact collection failed",
+        )
+        archive = json.loads(result.stderr)
+        actual = os.fstat(output.fileno()).st_size
+        if optional and archive is None and actual == 0:
+            return None
+        if (
+            not isinstance(archive, dict)
+            or type(size := archive.get("bytes")) is not int
+            or not 0 < size <= limit
+            or size != actual
+            or not isinstance(digest := archive.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError("Guest artifact archive differs from its collection receipt")
+        return {"bytes": size, "sha256": digest}
 
 
 def validate_tart_paths(members):
@@ -290,32 +326,16 @@ class Session:
             verified_archive = None
             try:
                 with staged_output(retained, prefix=".guest-results-") as pending:
-                    with (
-                        synced_artifact_output(pending, permissions=0o600) as output,
-                        self.vm.execute_stream(*command, timeout=timeout, stderr=self.log) as (
-                            process,
-                            remaining,
-                        ),
-                    ):
-                        result = extractor.run(
-                            ["--collect-tart-v1", staging, root, str(maximum_bytes)],
-                            stdin=process.stdout,
-                            stdout=output,
-                            timeout=remaining(),
-                            failure="Guest artifact collection failed",
-                        )
-                        archive = json.loads(result.stderr)
-                        received, digest = archive["bytes"], archive["sha256"]
-                        if (
-                            type(received) is not int
-                            or not 0 < received <= maximum_bytes
-                            or received != os.fstat(output.fileno()).st_size
-                            or not isinstance(digest, str)
-                            or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                        ):
-                            raise ValueError(
-                                "Guest artifact TAR differs from its collection receipt"
-                            )
+                    archive = collect_tart_archive(
+                        self.vm,
+                        command,
+                        extractor,
+                        ["--collect-tart-v1", staging, root],
+                        pending,
+                        maximum_bytes,
+                        timeout=timeout,
+                        log=self.log,
+                    )
                     verified_archive = pending.lstat()
                 _publish_directory(extracted, destination)
             except BaseException:
@@ -327,17 +347,16 @@ class Session:
                 raise
         self.receipt["artifactArchive"] = {
             "file": retained.name,
-            "sha256": digest,
-            "bytes": received,
+            "sha256": archive["sha256"],
+            "bytes": archive["bytes"],
         }
         self.receipt["artifactExtractorSHA256"] = extractor.sha256
         return destination
 
 
 def collect_tart_directory(session, root, *, exclude=(), **options):
-    command = ["/usr/bin/tar", "-cf", "-", "--no-mac-metadata"]
-    command.extend("--exclude=" + item for item in exclude)
-    return session.collect_tar([*command, "-C", session.guest, root], root=root, **options)
+    command = tart_archive_command(session.guest, root, exclude=exclude)
+    return session.collect_tar(command, root=root, **options)
 
 
 @contextmanager

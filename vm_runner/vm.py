@@ -4,7 +4,6 @@ import json
 import os
 import plistlib
 import re
-import selectors
 import socket
 import stat
 import subprocess
@@ -15,7 +14,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from .artifacts import TRANSFER_BYTES
 from .guest_environment import reject_reserved_environment
 from .job_identity import valid_vm_name
 from .state import process_identity
@@ -497,22 +495,6 @@ class TartVM:
             finally:
                 if process.poll() is None:
                     process.kill()
-
-    def execute_chunks(self, *command, timeout=DEFAULT_COMMAND_TIMEOUT, stderr=subprocess.DEVNULL):
-        """Yield bounded binary output; callers must close the iterator on early rejection."""
-        with (
-            self.execute_stream(*command, timeout=timeout, stderr=stderr) as (process, remaining),
-            selectors.DefaultSelector() as reader,
-        ):
-            descriptor = process.stdout.fileno()
-            reader.register(descriptor, selectors.EVENT_READ)
-            while True:
-                if not reader.select(remaining()):
-                    raise subprocess.TimeoutExpired(process.args, timeout)
-                chunk = os.read(descriptor, TRANSFER_BYTES)
-                if not chunk:
-                    break
-                yield chunk
 
     def require_guest_offline(self):
         """Check the actual Tart CLI capability without cloning or booting a VM."""

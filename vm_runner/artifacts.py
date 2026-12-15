@@ -162,11 +162,13 @@ print(json.dumps(publish_archive()))
 
 
 @contextmanager
-def staged_output(path, *, prefix, conflict=None):
+def staged_output(path, *, prefix, conflict=None, optional=False):
     """Publish a verified file from private same-filesystem staging without replacing data."""
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=prefix) as directory:
         staged = Path(directory) / "pending"
         yield staged
+        if optional and not os.path.lexists(staged):
+            return
         try:
             os.link(staged, path, follow_symlinks=False)
         except FileExistsError:

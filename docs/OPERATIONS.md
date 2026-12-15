@@ -18,7 +18,7 @@ Install only the host tools for the jobs you will run:
 | Checkout and checks                          | Git and `mise` for Python and check tools.   |
 | Actions management and private source export | Authenticated `gh`.                          |
 | macOS workers                                | Native Tart on Apple Silicon.                |
-| Local workspace runs                         | [`vm-runner-receipt`](../README.md#install). |
+| Local workspace runs and Tart artifacts      | [`vm-runner-receipt`](../README.md#install). |
 | Windows workers                              | Parallels Desktop and `prlctl`.              |
 
 Set `host.tart` to the native [Tart executable](https://github.com/openai/tart/releases/tag/2.41.1).
@@ -323,9 +323,14 @@ added by this controller. Retain or remove local logs under the owner's retentio
 Repositories can explicitly enable local artifact collection. A workflow writes
 its native results/packages below `VM_RUNNER_ARTIFACTS_DIR`; after GitHub reports a terminal
 job result, the controller retains a checksummed ZIP beside the local receipt before
-restoring the guest. The host enforces a 64 MiB transfer limit, treats the ZIP as
-opaque and publishes only a complete archive at a fresh path. Symlinks also reserve
-the destination. Project acceptance verifies the retained output separately.
+restoring the guest. The host enforces a 64 MiB transfer limit and publishes only a
+complete archive at a fresh path. Symlinks also reserve the destination. Project
+acceptance verifies the retained output separately.
+
+Tart streams TAR to the matching Rust host companion. It applies the same path
+and file validation as local Tart collection, caps both the transport and expanded
+bytes, and writes the hosted ZIP without extracting artifact files on the host.
+Hosted TAR input and retained ZIP output may each use up to 64 MiB.
 
 Windows collection uses the configured `python`, supports long paths and hidden
 files, rejects links and transfers bounded chunks. It clamps timestamps in the ZIP
@@ -337,8 +342,8 @@ reuses only a completed ZIP with matching ownership, source bytes and entries.
 
 The receipt preserves GitHub's terminal conclusion even if artifact retention fails;
 the overall controller outcome and VM cleanup are recorded separately. The Tart
-collector reports an invalid artifact root or failed size probe as a collection
-failure, with probe diagnostics in `vm.log`.
+collector reports an invalid directory or archive stream as a collection failure,
+with guest-command diagnostics in `vm.log`.
 
 If a controller dies during a Windows Actions job, recovery checks the exact
 GitHub job, run attempt, commit and runner. For a verified terminal job, it can

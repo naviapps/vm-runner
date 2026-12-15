@@ -15,11 +15,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata};
-use std::io::{self, BufReader, Read, Seek, Take, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Take, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use unicode_normalization::UnicodeNormalization;
-use writer::ArchiveStream;
+use writer::{ArchiveStream, ZipWriter};
 use zip::ZipArchive;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -522,6 +522,59 @@ pub(super) fn collect_tart(
     // The TAR reader stops at the end marker. Retain and hash the full transport.
     io::copy(&mut stream, &mut io::sink())?;
     stream.into_inner().output.finish()
+}
+
+// Hosted jobs retain an opaque ZIP. Admit the same guest TAR entries as local collection
+// without extracting them on the host or creating an archive file in the guest.
+pub(super) fn archive_tart_artifacts(
+    input: impl Read,
+    output: impl Write,
+    limit: u64,
+) -> Result<Option<(u64, String)>> {
+    let mut input = BufReader::new(input.take(limit + 1));
+    if input.fill_buf()?.is_empty() {
+        return Ok(None);
+    }
+    let mut zip = ZipWriter::new(output, limit, "Guest artifact ZIP exceeds size limit");
+    let mut archive = tar::Archive::new(&mut input);
+    let mut remaining = limit;
+    let seen = read_tar(archive.entries(), Some("artifacts"), |name, entry| {
+        let size = entry.size();
+        remaining = remaining
+            .checked_sub(size)
+            .ok_or("Expanded guest artifacts exceed size limit")?;
+        if entry.header().entry_type().is_dir() {
+            zip.directory(name, 0o755)?;
+        } else {
+            let mode = if entry.header().mode()? & 0o100 != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            if zip.file(name, mode, entry)? != size {
+                return Err("Guest artifact TAR member is truncated".into());
+            }
+        }
+        Ok(())
+    })?;
+    if !seen {
+        return Err("Guest artifact root must be a directory".into());
+    }
+    loop {
+        let bytes = input.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        if bytes.iter().any(|byte| *byte != 0) {
+            return Err("Unexpected data after the guest artifact TAR".into());
+        }
+        let length = bytes.len();
+        input.consume(length);
+    }
+    if input.into_inner().limit() == 0 {
+        return Err("Guest artifact TAR exceeds size limit".into());
+    }
+    Ok(Some(zip.finish()?))
 }
 
 fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u64) -> Result<()> {

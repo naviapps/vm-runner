@@ -1,14 +1,11 @@
 """GitHub Actions runner installation on the shared owned Tart lifecycle."""
 
 import json
-import re
 import shlex
 import subprocess
-from contextlib import closing
-from itertools import chain
 from pathlib import Path
 
-from .artifacts import MAXIMUM_BYTES, store_chunks
+from .artifacts import MAXIMUM_BYTES, staged_output
 from .guest_environment import guest_environment, posix_profile_environment, posix_profile_path
 from .vm import DEFAULT_COMMAND_TIMEOUT, TartVM
 
@@ -44,48 +41,17 @@ fi
 printf 'installed\\n'
 """
 
-SEND_ARTIFACTS = """
-set -eu
+STREAM_ARTIFACTS = """
 source=$1
-archive=$2
-limit=$3
+shift
 if [ -L "$source" ] || { [ -e "$source" ] && [ ! -d "$source" ]; }; then
     printf 'Expected an ordinary artifact directory: %s\\n' "$source" >&2
     exit 1
 fi
-if [ ! -d "$source" ]; then
-    printf 'absent\\n'
-    exit 0
+if [ -d "$source" ]; then
+    exec "$@"
 fi
-usage=$(/usr/bin/du -sk "$source")
-kib=${usage%%[!0-9]*}
-test -n "$kib"
-if [ "$kib" -gt "$((limit / 1024))" ]; then
-    printf 'input-limit\\n'
-    exit 0
-fi
-/usr/bin/ditto -c -k --keepParent "$source" "$archive" >&2
-size=$(/usr/bin/stat -f %z "$archive")
-if [ "$size" -gt "$limit" ]; then
-    printf 'archive-limit\\n'
-    exit 0
-fi
-digest=$(/usr/bin/shasum -a 256 < "$archive")
-printf '%s %s\\n' "$size" "${digest%% *}"
-exec /bin/cat "$archive"
 """
-
-
-def _artifact_header(chunks):
-    header = b""
-    for chunk in chunks:
-        line, delimiter, body = chunk.partition(b"\n")
-        if len(header) + len(line) > 80:
-            break
-        header += line
-        if delimiter:
-            return header, chain((body,), chunks)
-    raise RuntimeError("Invalid Tart artifact metadata")
 
 
 class Tart(TartVM):
@@ -225,32 +191,36 @@ class Tart(TartVM):
             )
 
     def collect_artifacts(self, directory, destination):
-        archive = directory + "/artifacts.zip"
-        with closing(
-            self.execute_chunks(
-                "/bin/sh",
-                "-c",
-                SEND_ARTIFACTS,
-                "ci",
-                directory + "/artifacts",
-                archive,
-                str(MAXIMUM_BYTES),
-                stderr=self.log,
+        from .local import _archive_tool, collect_tart_archive, tart_archive_command
+
+        destination = Path(destination)
+        tool = _archive_tool()
+        command = [
+            "/bin/sh",
+            "-c",
+            STREAM_ARTIFACTS,
+            "ci",
+            directory + "/artifacts",
+            *tart_archive_command(directory, "artifacts"),
+        ]
+        with staged_output(
+            destination,
+            prefix=".artifact-",
+            optional=True,
+            conflict=RuntimeError("Refusing to replace an existing artifact"),
+        ) as pending:
+            archive = collect_tart_archive(
+                self,
+                command,
+                tool,
+                ["--archive-tart-artifacts-v1"],
+                pending,
+                MAXIMUM_BYTES,
                 timeout=4 * DEFAULT_COMMAND_TIMEOUT,
+                log=self.log,
+                optional=True,
             )
-        ) as chunks:
-            header, body = _artifact_header(chunks)
-            if header in (b"absent", b"input-limit", b"archive-limit"):
-                if any(body):
-                    raise RuntimeError("Invalid Tart artifact metadata")
-                if header == b"absent":
-                    return None
-                if header == b"input-limit":
-                    raise RuntimeError("Guest artifacts exceed size limit")
-                raise RuntimeError("Guest artifact exceeds size limit")
-            match = re.fullmatch(rb"([0-9]{1,8}) ([0-9a-f]{64})", header)
-            if match is None:
-                raise RuntimeError("Invalid Tart artifact metadata")
-            return store_chunks(
-                destination, body, size=int(match[1]), digest=match[2].decode("ascii")
-            )
+            if archive is None:
+                pending.unlink()
+                return None
+        return {"path": str(destination), **archive}
