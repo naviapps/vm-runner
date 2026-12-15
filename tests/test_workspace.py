@@ -961,7 +961,7 @@ class WorkspaceTests(unittest.TestCase):
         external = self.root / "external-index"
         index.rename(external)
         index.symlink_to(external)
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(ValueError, "ordinary Git index file"):
             self.verify()
         self.execution.assert_not_called()
 

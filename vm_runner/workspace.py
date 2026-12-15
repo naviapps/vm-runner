@@ -28,7 +28,7 @@ from .guest_environment import (
     windows_profile_environment,
 )
 from .local_windows import _ValidatedSource
-from .sources import _offline_git, manifest_path, read_pins, validate_pinned_archive
+from .sources import manifest_path, read_pins, validate_pinned_archive
 from .tart import Tart
 from .vm import DEFAULT_JOB_TIMEOUT
 from .workspace_source import (
@@ -37,7 +37,6 @@ from .workspace_source import (
     _check_links,
     _digest,
     _identity,
-    _safe_name,
 )
 
 MAXIMUM_COMMAND_TIMEOUT = 86400
@@ -56,105 +55,35 @@ def _require_bound(value, option, maximum, supported_range):
         raise ValueError(f"{option}={value} is outside the supported range: {supported_range}")
 
 
-def _git(root, *args):
-    # These builtins do not invoke clean/smudge filters, hooks or fsmonitor.
-    # In particular, do not replace the content comparison with status/diff.
-    query = _offline_git(
-        "--no-pager",
-        "-c",
-        "protocol.allow=never",
-        "-C",
-        root,
-        path=os.environ.get("PATH"),
-        timeout=30,
-        error="Local Git metadata query failed",
-        metadata_only=True,
-    )
-    return query(*args)
-
-
-def _state(root):
-    metadata = _git(
-        root,
-        "rev-parse",
-        "--show-object-format",
-        "--git-path",
-        "index",
-        "--verify",
-        "HEAD^{commit}",
-    )
-    # Keep Git's unresolved path so O_NOFOLLOW can reject an index symlink.
-    # The format and verified commit delimit the path even if it contains newlines.
-    format_bytes, _, remainder = metadata.partition(b"\n")
-    index_bytes, _, commit_bytes = remainder.removesuffix(b"\n").rpartition(b"\n")
-    object_format = format_bytes.decode()
-    if object_format not in {"sha1", "sha256"}:
-        raise ValueError("Unsupported Git object format")
-    index = Path(os.fsdecode(index_bytes))
-    if not index.is_absolute():
-        index = root / index
-    tracked, others = {}, set()
-    for record in _git(
-        root, "ls-files", "--stage", "--others", "--exclude-standard", "-t", "-z"
-    ).split(b"\0"):
-        if not record:
-            continue
-        tag, entry = record.split(b" ", 1)
-        if tag == b"?":
-            others.add(entry.decode("utf-8"))
-            continue
-        metadata, name = entry.split(b"\t", 1)
-        mode, blob, stage = metadata.split()
-        if mode == b"160000" or stage != b"0":
-            raise ValueError("Submodules and unresolved index entries are not supported")
-        tracked[name.decode("utf-8")] = {"mode": mode.decode(), "gitBlob": blob.decode()}
-    with os.fdopen(os.open(index, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
-        index_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    return {
-        "commit": commit_bytes.decode(),
-        "indexSha256": index_hash,
-        "tracked": sorted(tracked),
-        "indexEntries": tracked,
-        "untracked": sorted(others),
-    }, object_format
-
-
 def _root_identity(info):
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError("Workspace source must be an ordinary directory")
     return info.st_dev, info.st_ino
 
 
-def _reject_source_marker(root):
-    if any(name.casefold() == SOURCE_FILES_NAME for name in os.listdir(root)):
-        raise ValueError("Source collides with a workspace ownership record")
-
-
 def _capture(root, maximum_bytes, root_identity, companion, *, confirmation_state=None):
-    _reject_source_marker(root)
-    initial_state = _state(root) if confirmation_state is None else confirmation_state
-    before, object_format = initial_state
-    if confirmation_state is not None:
-        object_format = None
-    untracked = set(before["untracked"])
-    names = sorted(untracked.union(before["tracked"]))
-    if len(names) > 100000:
-        raise ValueError("Source has too many entries")
-    for name in names:
-        _safe_name(name)
-    request = {"root": root_identity, "names": names, "object_format": object_format}
     result = companion.run(
-        ["--capture-workspace-v1", root, str(maximum_bytes)],
-        input=json.dumps(request, ensure_ascii=False).encode(),
+        ["--capture-workspace-v2", root, str(maximum_bytes)],
+        input=json.dumps({"root": root_identity, "boundary": confirmation_state}).encode(),
         failure="Workspace source capture failed",
     )
     captured = json.loads(result.stdout)
-    if untracked.intersection(captured["missing"]):
-        raise ValueError("Untracked source changed while being captured")
-    observed = _state(root)
-    if initial_state != observed:
-        raise ValueError("Git selection changed while capturing source")
-    return dict(before, **captured), observed
+    boundary = captured.pop("boundary")
+    return {
+        "commit": boundary["commit"],
+        "indexSha256": boundary["indexSha256"],
+        "tracked": list(boundary["indexEntries"]),
+        "indexEntries": boundary["indexEntries"],
+        "untracked": boundary["untracked"],
+        **captured,
+    }, boundary
+
+
+def _source_provenance(provenance):
+    files = provenance["files"]
+    _check_links(files)
+    provenance["contentSha256"] = _digest(files)
+    return provenance
 
 
 def _verified_capture(root, maximum_bytes):
@@ -165,36 +94,15 @@ def _verified_capture(root, maximum_bytes):
     confirmation, _ = _capture(
         root, maximum_bytes, root_identity, companion, confirmation_state=boundary
     )
-    files = provenance["files"]
-    # Independently confirm content SHA-256, mode and link target. The Git blob
-    # ID is derived from the same bytes and size already covered by that check.
+    # Compare physical member data. The Git blob ID derives from the same bytes and size.
+    for key in ("indexDirty", "dirty"):
+        confirmation[key] = provenance[key]
     for name, record in confirmation["files"].items():
-        if name in files:
-            record["gitBlob"] = files[name]["gitBlob"]
+        if name in provenance["files"]:
+            record["gitBlob"] = provenance["files"][name]["gitBlob"]
     if provenance != confirmation:
         raise ValueError("Source changed while snapshotting; retry with a stable workspace")
-    return _source_provenance(root, provenance)
-
-
-def _source_provenance(root, provenance):
-    files = provenance["files"]
-    _check_links(files)
-    committed = {}
-    for entry in _git(root, "ls-tree", "-r", "-z", provenance["commit"]).split(b"\0"):
-        if entry:
-            metadata, name = entry.split(b"\t", 1)
-            mode, _, blob = metadata.decode().split()
-            committed[name.decode("utf-8")] = (mode, blob)
-    index_dirty = committed != {
-        name: (info["mode"], info["gitBlob"]) for name, info in provenance["indexEntries"].items()
-    }
-    provenance.update(
-        indexDirty=index_dirty,
-        dirty=index_dirty
-        or committed != {name: (info["mode"], info["gitBlob"]) for name, info in files.items()},
-        contentSha256=_digest(files),
-    )
-    return provenance
+    return _source_provenance(provenance)
 
 
 def _require_workspace_root(root):
@@ -205,9 +113,6 @@ def _require_workspace_root(root):
         raise WorkspacePathError(root_error) from error
     except OSError as error:
         raise WorkspacePathError(error.errno, error.strerror, error.filename) from error
-    top_level = _git(root, "rev-parse", "--show-toplevel").removesuffix(b"\n")
-    if Path(os.fsdecode(top_level)).resolve() != root:
-        raise WorkspacePathError(root_error)
 
 
 def _source_files_manifest(files, omitted):
@@ -449,7 +354,7 @@ def verify_workspace(
         root_identity = _root_identity(root.lstat())
         companion = local._archive_tool()
         provenance, boundary = _capture(root, maximum_bytes, root_identity, companion)
-        provenance = _source_provenance(root, provenance)
+        provenance = _source_provenance(provenance)
         if (
             expect_content_sha256 is not None
             and provenance["contentSha256"] != expect_content_sha256
@@ -495,9 +400,11 @@ def verify_workspace(
             archive_format,
             companion,
         )
-        if _state(root) != boundary or _root_identity(root.lstat()) != root_identity:
-            raise ValueError("Git selection or source directory changed while capturing source")
-        _reject_source_marker(root)
+        companion.run(
+            ["--verify-workspace-state-v1", root],
+            input=json.dumps({"root": root_identity, "boundary": boundary}).encode(),
+            failure="Git selection or source directory changed while capturing source",
+        )
         # This is fixed selection metadata, not source bytes or a later content attestation.
         provenance["sourceFiles"] = selection_record
         selection_hash = selection_record["sha256"]

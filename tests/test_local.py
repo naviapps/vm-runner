@@ -988,7 +988,7 @@ class LocalTests(unittest.TestCase):
 
     def test_tart_collection_requires_the_host_companion_before_creating_the_vm(self):
         legacy = self.root / "legacy-helper"
-        legacy.write_text('#!/bin/sh\nprintf "6\\n"\n')
+        legacy.write_text('#!/bin/sh\nprintf "7\\n"\n')
         legacy.chmod(0o700)
         for helper in (self.root / "missing-helper", legacy):
             with (

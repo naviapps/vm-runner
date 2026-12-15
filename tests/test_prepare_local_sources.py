@@ -74,16 +74,12 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             path.relative_to(git): path.read_bytes() for path in git.rglob("*") if path.is_file()
         }
 
-    def test_only_source_git_admits_local_file_transport(self):
-        options = ("-c", "protocol.file.allow=always", "-C", self.source)
-        command = dict(path="/usr/bin:/bin", timeout=30, error="Git operation refused")
-        with patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
-            metadata = _offline_git(*options, metadata_only=True, **command)
-            self.assertTrue(metadata("ls-files", "-z").endswith(b"\0"))
-            with self.assertRaisesRegex(ValueError, "Git operation refused"):
-                metadata("ls-remote", self.source.as_uri(), "HEAD")
-        source_git = _offline_git(*options, **command)
-        self.assertTrue(source_git("ls-remote", self.source.as_uri(), "HEAD").endswith("\tHEAD"))
+    def test_source_git_isolates_local_file_transport_from_inherited_settings(self):
+        with patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": ""}):
+            git = _offline_git(
+                "-C", self.source, path="/usr/bin:/bin", timeout=30, error="Git operation refused"
+            )
+            self.assertTrue(git("ls-remote", self.source.as_uri(), "HEAD").endswith("\tHEAD"))
 
     def test_exports_the_pinned_commit_without_reading_dirty_or_replaced_content(self):
         metadata = self.git_metadata()

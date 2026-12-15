@@ -1,0 +1,257 @@
+//! Read bounded local Git metadata without running project code.
+
+use super::workspace::GitFormat;
+use super::{MAXIMUM_BYTES, Result, hex_digest};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{Mode, OFlags, open};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Entry {
+    pub mode: String,
+    pub git_blob: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Selection {
+    pub commit: String,
+    pub index_sha256: String,
+    pub index_entries: BTreeMap<String, Entry>,
+    pub untracked: BTreeSet<String>,
+    pub object_format: GitFormat,
+}
+
+fn query(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    // These builtins do not invoke filters, hooks or fsmonitor. Never use status or diff.
+    let mut command = Command::new("/usr/bin/git");
+    command.env_clear();
+    for name in ["HOME", "TMPDIR", "PATH"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .envs([
+            ("GIT_ALLOW_PROTOCOL", ""),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("LC_ALL", "C"),
+        ])
+        .args([
+            "--no-pager",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.allow=never",
+            "-C",
+        ])
+        .arg(root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = output(&mut child, Instant::now() + Duration::from_secs(30));
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn output(child: &mut Child, deadline: Instant) -> Result<Vec<u8>> {
+    let mut pipe = child
+        .stdout
+        .take()
+        .ok_or("Git metadata output was not captured")?;
+    let timeout = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("Local Git metadata query timed out")
+    };
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let delay = Timespec::try_from(timeout()?)?;
+        match poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&delay)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let count = pipe.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        if bytes.len() as u64 + count as u64 > MAXIMUM_BYTES {
+            return Err("Git metadata query exceeds size limit".into());
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(bytes)
+            } else {
+                Err("Local Git metadata query failed".into())
+            };
+        }
+        std::thread::sleep(timeout()?.min(Duration::from_millis(5)));
+    }
+}
+
+fn digest_index(path: &Path) -> Result<String> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(
+        open(path, flags, Mode::empty()).map_err(|_| "Expected an ordinary Git index file")?,
+    );
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAXIMUM_BYTES {
+        return Err("Expected a bounded, ordinary Git index file".into());
+    }
+    let mut reader = file.take(MAXIMUM_BYTES + 1);
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 65536];
+    let mut size = 0;
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        digest.update(&buffer[..count]);
+    }
+    if size != metadata.len() {
+        return Err("Git index size changed while reading source metadata".into());
+    }
+    Ok(hex_digest(&digest.finalize()))
+}
+
+fn entries(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|byte| *byte == b'\0')
+        .filter(|entry| !entry.is_empty())
+}
+
+fn split(bytes: &[u8], index: usize) -> (&[u8], &[u8]) {
+    (&bytes[..index], &bytes[index + 1..])
+}
+
+fn split_first(bytes: &[u8], byte: u8) -> Option<(&[u8], &[u8])> {
+    Some(split(bytes, bytes.iter().position(|value| *value == byte)?))
+}
+
+fn parse_entry(entry: &[u8], stage: bool) -> Result<(String, Entry)> {
+    let (metadata, name) = split_first(entry, b'\t').ok_or("Invalid Git entry")?;
+    let mut words = std::str::from_utf8(metadata)?.split_ascii_whitespace();
+    let (Some(mode), Some(second), Some(third), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err("Invalid Git entry metadata".into());
+    };
+    if stage && (mode == "160000" || third != "0") {
+        return Err("Submodules and unresolved index entries are not supported".into());
+    }
+    let name = std::str::from_utf8(name)?.to_owned();
+    let git_blob = if stage { second } else { third }.to_owned();
+    Ok((
+        name,
+        Entry {
+            mode: mode.to_owned(),
+            git_blob,
+        },
+    ))
+}
+
+pub(super) fn state(root: &Path) -> Result<Selection> {
+    let metadata = query(
+        root,
+        &[
+            "rev-parse",
+            "--show-object-format",
+            "--git-path",
+            "index",
+            "--verify",
+            "HEAD^{commit}",
+        ],
+    )?;
+    // The newline-delimited format and full SHA leave the index path's newlines intact.
+    let invalid = "Invalid Git source metadata";
+    let (format, rest) = split_first(&metadata, b'\n').ok_or(invalid)?;
+    let rest = rest.strip_suffix(b"\n").ok_or(invalid)?;
+    let (index, commit) = split(
+        rest,
+        rest.iter()
+            .rposition(|byte| *byte == b'\n')
+            .ok_or(invalid)?,
+    );
+    let object_format = match format {
+        b"sha1" => GitFormat::Sha1,
+        b"sha256" => GitFormat::Sha256,
+        _ => return Err("Unsupported Git object format".into()),
+    };
+    let commit = std::str::from_utf8(commit)?.to_owned();
+    let index = root.join(OsStr::from_bytes(index));
+    let listing = query(
+        root,
+        &[
+            "ls-files",
+            "--stage",
+            "--others",
+            "--exclude-standard",
+            "-t",
+            "-z",
+        ],
+    )?;
+    let mut index_entries = BTreeMap::new();
+    let mut untracked = BTreeSet::new();
+    for entry in entries(&listing) {
+        let (tag, rest) = split_first(entry, b' ').ok_or("Invalid Git entry tag")?;
+        if tag == b"?" {
+            untracked.insert(std::str::from_utf8(rest)?.to_owned());
+        } else {
+            let (name, entry) = parse_entry(rest, true)?;
+            index_entries.insert(name, entry);
+        }
+    }
+    Ok(Selection {
+        commit,
+        index_sha256: digest_index(&index)?,
+        index_entries,
+        untracked,
+        object_format,
+    })
+}
+
+pub(super) fn committed(root: &Path, commit: &str) -> Result<BTreeMap<String, Entry>> {
+    entries(&query(root, &["ls-tree", "-r", "-z", commit])?)
+        .map(|entry| parse_entry(entry, false))
+        .collect()
+}
+
+pub(super) fn validate_root(root: &Path) -> Result<()> {
+    let observed = query(root, &["rev-parse", "--show-toplevel"])?;
+    let path = Path::new(OsStr::from_bytes(
+        observed.strip_suffix(b"\n").unwrap_or(&observed),
+    ));
+    if path.canonicalize()? != root {
+        return Err("Select the root of a Git worktree (the directory containing .git)".into());
+    }
+    Ok(())
+}

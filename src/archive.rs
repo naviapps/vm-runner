@@ -2,6 +2,7 @@
 
 pub(super) mod trees;
 pub(super) mod workspace;
+mod workspace_git;
 mod writer;
 
 use caseless::Caseless;

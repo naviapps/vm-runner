@@ -166,7 +166,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("7");
+            println!("8");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -194,10 +194,10 @@ fn run() -> Check<()> {
             )?;
             return Ok(());
         }
-        Some("--capture-workspace-v1") => {
+        Some("--capture-workspace-v2") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [source, limit] = args.as_slice() else {
-                return Err("--capture-workspace-v1 requires SOURCE MAXIMUM_BYTES".into());
+                return Err("--capture-workspace-v2 requires SOURCE MAXIMUM_BYTES".into());
             };
             let captured = archive::workspace::capture(
                 Path::new(source),
@@ -208,6 +208,13 @@ fn run() -> Check<()> {
             serde_json::to_writer(&mut output, &captured)?;
             output.flush()?;
             return Ok(());
+        }
+        Some("--verify-workspace-state-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [source] = args.as_slice() else {
+                return Err("--verify-workspace-state-v1 requires SOURCE".into());
+            };
+            return archive::workspace::verify_state(Path::new(source), io::stdin().lock());
         }
         Some("--write-workspace-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();

@@ -10,6 +10,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from tests._receipt_fixture import receipt_binary
 from vm_runner.__main__ import main
 from vm_runner.state import Lease
 
@@ -126,7 +127,10 @@ memory = 2048
                     self.assertFalse((root / "results").exists())
 
     def test_workspace_root_errors_preserve_git_failures(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}),
+        ):
             root = Path(temporary)
             repository = root / "repository"
             subprocess.run(

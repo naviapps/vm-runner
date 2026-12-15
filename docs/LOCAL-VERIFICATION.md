@@ -67,8 +67,10 @@ To require previously recorded source content, pass `--expect-content-sha256 SHA
 before `--`. Use `workspace.source.contentSha256` from `lease.json`, the same digest
 provided to the guest as `VM_RUNNER_SOURCE_FINGERPRINT`. The receipt also records a
 broader `workspace.source.fingerprint` that includes Git and index metadata.
-The comparison uses the fresh capture before packaging or acquiring the VM lease.
-A match binds the captured file map, including dirty files. The receipt preserves
+The Rust host companion reads and rechecks the local Git selection, index, and
+actual file bytes before packaging or acquiring the VM lease. It determines
+whether the index or worktree differs from the recorded commit without running
+project filters or hooks. A content match binds the captured file map, including dirty files. The receipt preserves
 the dirty and index state and each captured file's hash. The guest receives the
 observed Git `HEAD` as `VM_RUNNER_SOURCE_COMMIT`. Producer reports can use that
 commit and `VM_RUNNER_SOURCE_FINGERPRINT` together without copying Git metadata.

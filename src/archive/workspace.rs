@@ -1,11 +1,12 @@
 //! Capture and archive selected workspace files without following links.
 
+use super::workspace_git as git;
 use super::writer::{TarWriter, ZipWriter};
 use super::{
     Kind, MAXIMUM_BYTES, MAXIMUM_ZIP_ENTRIES, Paths, Result, SourceMember, case_fold, exact_parts,
     hex_digest, open_root,
 };
-use rustix::fs::FileType;
+use rustix::fs::{Dir, FileType};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -39,9 +40,9 @@ struct CapturedMember {
     link: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum GitFormat {
+pub(super) enum GitFormat {
     Sha1,
     Sha256,
 }
@@ -49,8 +50,17 @@ enum GitFormat {
 #[derive(Deserialize)]
 struct CaptureRequest {
     root: (u64, u64),
-    names: Vec<String>,
-    object_format: Option<GitFormat>,
+    boundary: Option<git::Selection>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Observation {
+    boundary: git::Selection,
+    #[serde(flatten)]
+    capture: Capture,
+    dirty: bool,
+    index_dirty: bool,
 }
 
 #[derive(Serialize)]
@@ -62,7 +72,7 @@ struct CaptureRecord {
 }
 
 #[derive(Default, Serialize)]
-pub(crate) struct Capture {
+struct Capture {
     files: BTreeMap<String, CaptureRecord>,
     missing: Vec<String>,
     bytes: u64,
@@ -262,34 +272,159 @@ fn capture_member(
     })
 }
 
-pub(crate) fn capture(source: &Path, input: impl Read, limit: u64) -> Result<Capture> {
+fn check_collision(root: &File) -> Result<()> {
+    for entry in Dir::read_from(root)? {
+        let entry = entry?;
+        if let Ok(name) = entry.file_name().to_str()
+            && case_fold(name.chars()).eq(SELECTION_NAME.chars())
+        {
+            return Err("Source collides with a workspace ownership record".into());
+        }
+    }
+    Ok(())
+}
+
+fn reject_private_name(name: &str) -> Result<()> {
+    const PRIVATE: &[&str] = &[
+        ".git",
+        ".jj",
+        ".hg",
+        ".svn",
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".azure",
+        ".kube",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        ".gitconfig",
+        "release.env",
+        "sparkle_private_key",
+        ".env",
+    ];
+    const SENSITIVE_SUFFIXES: &[&str] = &[
+        ".pem",
+        ".key",
+        ".p8",
+        ".p12",
+        ".pfx",
+        ".keystore",
+        ".local.xcconfig",
+    ];
+    const SECRET_NAMES: &[&str] = &[
+        "credential",
+        "credentials",
+        "secret",
+        "secrets",
+        "token",
+        "tokens",
+    ];
+    const SECRET_EXTENSIONS: &[&str] = &["json", "toml", "yaml", "yml", "ini", "txt", "env"];
+    const KEY_NAMES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+    for (index, part) in source_parts(name)?.enumerate() {
+        let part: String = case_fold(part.chars()).collect();
+        let (stem, suffix) = part.split_once('.').unwrap_or((&part, ""));
+        let named_secret = SECRET_NAMES.contains(&stem)
+            && (!part.contains('.') || SECRET_EXTENSIONS.contains(&suffix));
+        if PRIVATE.contains(&part.as_str())
+            || part.starts_with(".env.")
+            || named_secret
+            || KEY_NAMES.contains(&stem)
+            || SENSITIVE_SUFFIXES.iter().any(|text| part.ends_with(text))
+        {
+            return Err("Secret or repository metadata filename is not exportable".into());
+        }
+        if index == 0
+            && ["lease.json", ".source-upload.json", SELECTION_NAME].contains(&part.as_str())
+        {
+            return Err("Source collides with a workspace ownership record".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn capture(source: &Path, input: impl Read, limit: u64) -> Result<Observation> {
     let request: CaptureRequest = read_inventory(input)?;
-    if request.names.len() > MAXIMUM_ZIP_ENTRIES {
+    let root = checked_root(source, request.root)?;
+    check_collision(&root)?;
+    let confirmation = request.boundary.is_some();
+    let boundary = if let Some(boundary) = request.boundary {
+        boundary
+    } else {
+        git::validate_root(source)?;
+        git::state(source)?
+    };
+    let names: BTreeSet<_> = boundary
+        .index_entries
+        .keys()
+        .chain(&boundary.untracked)
+        .collect();
+    if names.len() > MAXIMUM_ZIP_ENTRIES {
         return Err("Source has too many entries".into());
     }
-    let root = checked_root(source, request.root)?;
+    for name in &names {
+        reject_private_name(name)?;
+    }
+    let format = (!confirmation).then_some(&boundary.object_format);
     let mut captured = Capture::default();
-    for name in request.names {
-        let _ = source_parts(&name)?;
-        match SourceMember::open(&root, &name) {
+    for name in names {
+        match SourceMember::open(&root, name) {
             Ok(member) => {
-                let record = capture_member(
-                    member,
-                    limit - captured.bytes,
-                    request.object_format.as_ref(),
-                )?;
+                let record = capture_member(member, limit - captured.bytes, format)?;
                 captured.bytes += record.member.bytes;
-                captured.files.insert(name, record);
+                captured.files.insert(name.to_owned(), record);
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => captured.missing.push(name),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if boundary.untracked.contains(name) {
+                    return Err("Untracked source changed while being captured".into());
+                }
+                captured.missing.push(name.to_owned());
+            }
             Err(error) => return Err(error.into()),
         }
     }
     for name in &captured.missing {
         check_missing(&root, name)?;
     }
+    if git::state(source)? != boundary {
+        return Err("Git selection changed while capturing source".into());
+    }
     let _ = checked_root(source, request.root)?;
-    Ok(captured)
+    let (dirty, index_dirty) = if confirmation {
+        // The caller only compares this observation's physical member data.
+        (false, false)
+    } else {
+        let committed = git::committed(source, &boundary.commit)?;
+        let index_dirty = committed != boundary.index_entries;
+        let content_dirty = committed.len() != captured.files.len()
+            || committed.iter().any(|(name, entry)| {
+                captured.files.get(name).is_none_or(|file| {
+                    file.member.mode != entry.mode
+                        || file.git_blob.as_deref() != Some(&entry.git_blob)
+                })
+            });
+        (index_dirty || content_dirty, index_dirty)
+    };
+    Ok(Observation {
+        boundary,
+        capture: captured,
+        dirty,
+        index_dirty,
+    })
+}
+
+pub(crate) fn verify_state(source: &Path, input: impl Read) -> Result<()> {
+    let request: CaptureRequest = read_inventory(input)?;
+    let boundary = request
+        .boundary
+        .ok_or("Missing Git selection for source verification")?;
+    let _ = checked_root(source, request.root)?;
+    if git::state(source)? != boundary {
+        return Err("Git selection or source directory changed while capturing source".into());
+    }
+    check_collision(&checked_root(source, request.root)?)
 }
 
 pub(crate) fn write(

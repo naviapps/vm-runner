@@ -219,13 +219,13 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
         yield archive, manifest, snapshot
 
 
-def _offline_git(*options, path, timeout, error, metadata_only=False):
+def _offline_git(*options, path, timeout, error):
     """Prepare a bounded local Git command without inherited Git settings."""
     env = {key: os.environ[key] for key in ("HOME", "TMPDIR") if key in os.environ}
     if path is not None:
         env["PATH"] = path
     env.update(
-        GIT_ALLOW_PROTOCOL="" if metadata_only else "file",
+        GIT_ALLOW_PROTOCOL="file",
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
         GIT_NO_LAZY_FETCH="1",
@@ -233,8 +233,6 @@ def _offline_git(*options, path, timeout, error, metadata_only=False):
         GIT_OPTIONAL_LOCKS="0",
         GIT_TERMINAL_PROMPT="0",
     )
-    if metadata_only:
-        env["LC_ALL"] = "C"
     command = [
         "/usr/bin/git",
         "-c",
@@ -255,7 +253,7 @@ def _offline_git(*options, path, timeout, error, metadata_only=False):
         )
         if result.returncode:
             raise ValueError(error)
-        return result.stdout if metadata_only else result.stdout.decode().strip()
+        return result.stdout.decode().strip()
 
     return git
 
