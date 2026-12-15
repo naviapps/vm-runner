@@ -16,7 +16,12 @@ from tests._receipt_fixture import receipt_binary
 from vm_runner.artifacts import MAXIMUM_BYTES, copy_with_digest
 from vm_runner.git_pack import restore_git_pack
 from vm_runner.prepare_local_sources import _pack, _pack_repository, main, prepare, prepare_windows
-from vm_runner.sources import _offline_git, _validate_source_zip, validate_archive
+from vm_runner.sources import (
+    MAXIMUM_PIN_BYTES,
+    _offline_git,
+    _validate_source_zip,
+    validate_archive,
+)
 
 
 class PrepareLocalSourcesTests(unittest.TestCase):
@@ -337,6 +342,22 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.pin.parent.symlink_to(outside, target_is_directory=True)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             main(self.arguments(f"{self.tooling_url}={self.source}"))
+        self.assertFalse(self.output.exists())
+
+    def test_oversized_pin_file_is_rejected_before_git_export(self):
+        with self.pin.open("r+b") as pins:
+            pins.truncate(MAXIMUM_PIN_BYTES + 1)
+        with (
+            patch("vm_runner.prepare_local_sources._pack") as pack,
+            self.assertRaisesRegex(ValueError, "Source manifest exceeds size limit"),
+        ):
+            prepare(
+                self.workspace,
+                {self.tooling_url: self.source},
+                self.output,
+                source_manifest=self.source_manifest,
+            )
+        pack.assert_not_called()
         self.assertFalse(self.output.exists())
 
     def test_exports_two_local_repositories_with_the_same_path_on_different_hosts(self):

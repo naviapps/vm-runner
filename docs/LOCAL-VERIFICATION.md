@@ -53,8 +53,8 @@ python3 -m vm_runner --config local.toml verify-workspace macos-26 \
   -- /usr/bin/python3 -I -B - '{workspace}'
 ```
 
-The runner copies a regular file's exact bytes before acquiring the VM lease and
-applies `--maximum-bytes` to this input separately. `workspace.commandInput` in
+The Rust host companion copies a regular file's exact bytes before acquiring the
+VM lease and applies `--maximum-bytes` to this input separately. `workspace.commandInput` in
 `lease.json` and `commandInput` in `workspace.json` record only the byte count
 and SHA-256. Source checks cover the workspace. Supply the stdin file for each run.
 For these runs, local recovery records a digest of the owner process identity

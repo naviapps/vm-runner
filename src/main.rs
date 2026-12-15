@@ -166,7 +166,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("10");
+            println!("11");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -222,6 +222,32 @@ fn run() -> Check<()> {
                 format.to_str().ok_or("Invalid workspace archive format")?,
             )?;
             writeln!(io::stderr().lock(), "{receipt}")?;
+            return Ok(());
+        }
+        Some("--capture-command-input-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [path, limit] = args.as_slice() else {
+                return Err("--capture-command-input-v1 requires PATH MAXIMUM_BYTES".into());
+            };
+            let mut output = BufWriter::new(io::stdout().lock());
+            let input = archive::capture_command_input(
+                Path::new(path),
+                workspace_limit(limit)?,
+                &mut output,
+            )?;
+            output.flush()?;
+            writeln!(io::stderr().lock(), "{input}")?;
+            return Ok(());
+        }
+        Some("--capture-source-pins-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [root, name, limit] = args.as_slice() else {
+                return Err("--capture-source-pins-v1 requires ROOT NAME MAXIMUM_BYTES".into());
+            };
+            let name = name.to_str().ok_or("Invalid source manifest path")?;
+            let mut output = BufWriter::new(io::stdout().lock());
+            archive::capture_pins(Path::new(root), name, workspace_limit(limit)?, &mut output)?;
+            output.flush()?;
             return Ok(());
         }
         Some("--write-tart-trees-v1") => {

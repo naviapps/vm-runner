@@ -1072,7 +1072,11 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.config, before)
 
     def test_tart_guest_stdin_freezes_bytes_before_lease_and_preserves_literal_argv(self):
-        input_file = self.root / "guest check.txt"
+        inputs = self.root / "inputs"
+        inputs.mkdir()
+        alias = self.root / "input alias"
+        alias.symlink_to(inputs, target_is_directory=True)
+        input_file = alias / "guest check.txt"
         data = b"stdin-only fixture\r\n\x00\xff{workspace}\n"
         input_file.write_bytes(data)
         command = ["/usr/bin/python3", "-", "", "$(literal); &", 'quoted "arg"', "{workspace}"]

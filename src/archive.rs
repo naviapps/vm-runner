@@ -6,12 +6,14 @@ mod workspace_git;
 mod writer;
 
 use caseless::Caseless;
-use rustix::fs::{AtFlags, Mode, OFlags, Stat, fstat, mkdirat, open, openat, readlinkat, statat};
+use rustix::fs::{
+    AtFlags, FileType, Mode, OFlags, Stat, fstat, mkdirat, open, openat, readlinkat, statat,
+};
 use rustix::io::Errno;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata};
 use std::io::{self, BufReader, Read, Seek, Take, Write};
 use std::os::unix::fs::MetadataExt;
@@ -83,36 +85,38 @@ fn stat_identity(stat: &Stat) -> impl PartialEq {
     )
 }
 
-fn open_member_parent<'a>(root: &File, name: &'a str) -> io::Result<(File, &'a str)> {
-    let mut parts = name.split('/').peekable();
+fn open_member_parent<'a>(root: &File, name: &'a Path) -> io::Result<(File, &'a OsStr)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid member name");
+    let mut parts = name.components().peekable();
     let mut parent = root.try_clone()?;
     while let Some(part) = parts.next() {
+        let Component::Normal(part) = part else {
+            return Err(invalid());
+        };
         if parts.peek().is_none() {
             return Ok((parent, part));
         }
         parent = openat(&parent, part, DIRECTORY_FLAGS, Mode::empty())?.into();
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "missing member name",
-    ))
+    Err(invalid())
 }
 
 fn open_member(root: &File, name: &str) -> io::Result<File> {
-    let (parent, leaf) = open_member_parent(root, name)?;
+    let (parent, leaf) = open_member_parent(root, Path::new(name))?;
     open_file_at(&parent, leaf)
 }
 
 struct SourceMember<'a> {
     root: &'a File,
-    name: &'a str,
+    name: &'a Path,
     parent: File,
-    leaf: &'a str,
+    leaf: &'a OsStr,
     before: Stat,
 }
 
 impl<'a> SourceMember<'a> {
-    fn open(root: &'a File, name: &'a str) -> io::Result<Self> {
+    fn open(root: &'a File, name: &'a (impl AsRef<Path> + ?Sized)) -> io::Result<Self> {
+        let name = name.as_ref();
         let (parent, leaf) = open_member_parent(root, name)?;
         let before = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
         Ok(Self {
@@ -159,6 +163,67 @@ impl<'a> SourceMember<'a> {
         self.recheck(changed)?;
         Ok((result, digest))
     }
+
+    fn capture(
+        &self,
+        mut output: impl Write,
+        limit: u64,
+        invalid: &'static str,
+        oversized: impl Into<Box<dyn std::error::Error>>,
+        changed: &'static str,
+    ) -> Result<(u64, String)> {
+        if FileType::from_raw_mode(self.before.st_mode) != FileType::RegularFile {
+            return Err(invalid.into());
+        }
+        let bytes = u64::try_from(self.before.st_size)?;
+        if bytes > limit {
+            return Err(oversized.into());
+        }
+        self.read_file(changed, |_, file| Ok(io::copy(file, &mut output)?))
+    }
+}
+
+pub(super) fn capture_pins(root: &Path, name: &str, limit: u64, output: impl Write) -> Result<()> {
+    const INVALID: &str = "Source manifest must be a bounded regular file";
+    let _ = exact_parts(name)?;
+    let directory = open_directory(root).map_err(|_| INVALID)?;
+    let member = SourceMember::open(&directory, name).map_err(|_| INVALID)?;
+    member.capture(
+        output,
+        limit,
+        INVALID,
+        "Source manifest exceeds size limit",
+        "Source manifest changed while reading",
+    )?;
+    Ok(())
+}
+
+pub(super) fn capture_command_input(path: &Path, limit: u64, output: impl Write) -> Result<Value> {
+    const INVALID: &str = "--guest-stdin requires a readable regular file, without a symlink";
+    const CHANGED: &str = "--guest-stdin changed while being captured";
+    let leaf = path.file_name().ok_or(INVALID)?;
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Allow a symlink to the containing directory, but never to the input file.
+    let directory: File = open(parent, DIRECTORY_FLAGS - OFlags::NOFOLLOW, Mode::empty())
+        .map_err(|_| INVALID)?
+        .into();
+    let member = SourceMember::open(&directory, Path::new(leaf)).map_err(|_| INVALID)?;
+    let (bytes, sha256) = member.capture(
+        output,
+        limit,
+        INVALID,
+        format!("--guest-stdin exceeds --maximum-bytes={limit}"),
+        CHANGED,
+    )?;
+    let owned = directory.metadata()?;
+    let named = parent.metadata().map_err(|_| CHANGED)?;
+    if (owned.dev(), owned.ino()) != (named.dev(), named.ino()) {
+        return Err(CHANGED.into());
+    }
+    Ok(json!({ "bytes": bytes, "sha256": sha256 }))
 }
 
 struct DigestReader<R> {

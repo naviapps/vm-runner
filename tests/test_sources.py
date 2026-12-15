@@ -356,6 +356,7 @@ class SourcesTests(unittest.TestCase):
                     result = subprocess.run(
                         [sys.executable, "-B", "-c", code, str(source), str(root), str(frozen)],
                         cwd=Path(__file__).resolve().parents[1],
+                        env=os.environ | {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())},
                         text=True,
                         capture_output=True,
                         timeout=5,

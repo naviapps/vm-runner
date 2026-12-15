@@ -18,7 +18,6 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import local
 from .archive_paths import MAXIMUM_BYTES
-from .artifacts import copy_with_digest
 from .guest_environment import (
     guest_environment,
     posix_profile_environment,
@@ -31,7 +30,6 @@ from .local_windows import _ValidatedSource
 from .sources import manifest_path, read_pins, validate_pinned_archive
 from .tart import Tart
 from .vm import DEFAULT_JOB_TIMEOUT
-from .workspace_source import _identity
 
 MAXIMUM_COMMAND_TIMEOUT = 86400
 SOURCE_BYTES_RANGE = f"1..{MAXIMUM_BYTES} bytes ({MAXIMUM_BYTES // (1024 * 1024)} MiB maximum)"
@@ -79,40 +77,15 @@ def snapshot_workspace(workspace, *, maximum_bytes=MAXIMUM_BYTES):
     return json.loads(result.stdout)
 
 
-def _capture_command_input(path, destination, maximum_bytes):
+def _capture_command_input(path, destination, maximum_bytes, companion):
     """Freeze explicitly supplied stdin separately from the source archive."""
-    path = Path(path)
-    invalid = "--guest-stdin requires a readable regular file, without a symlink"
-    oversized = f"--guest-stdin exceeds --maximum-bytes={maximum_bytes}"
-    changed = "--guest-stdin changed while being captured"
-    try:
-        initial = path.lstat()
-        if not stat.S_ISREG(initial.st_mode):
-            raise ValueError(invalid)
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        raise ValueError(invalid) from None
-    with os.fdopen(descriptor, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if _identity(initial) != _identity(before):
-            raise ValueError(changed)
-        if before.st_size > maximum_bytes:
-            raise ValueError(oversized)
-        with destination.open("xb") as output:
-            size, digest = copy_with_digest(
-                stream, output, maximum_bytes=maximum_bytes, overflow_message=oversized
-            )
-        try:
-            current = path.lstat()
-        except OSError:
-            raise ValueError(changed) from None
-        if (
-            size != before.st_size
-            or _identity(before) != _identity(os.fstat(stream.fileno()))
-            or _identity(before) != _identity(current)
-        ):
-            raise ValueError(changed)
-    return {"bytes": size, "sha256": digest}
+    with destination.open("xb") as output:
+        capture = companion.run(
+            ["--capture-command-input-v1", os.fspath(path), str(maximum_bytes)],
+            stdout=output,
+            failure="Cannot capture --guest-stdin",
+        )
+    return json.loads(capture.stderr)
 
 
 def _payload(root, archive_file, maximum_bytes, request, archive_format, companion):
@@ -244,9 +217,10 @@ def verify_workspace(
         ExitStack() as resources,
     ):
         staging = Path(temporary)
+        companion = local._archive_tool()
         input_file = staging / "command.stdin"
         command_input = (
-            _capture_command_input(guest_stdin, input_file, maximum_bytes)
+            _capture_command_input(guest_stdin, input_file, maximum_bytes, companion)
             if guest_stdin is not None
             else None
         )
@@ -258,7 +232,7 @@ def verify_workspace(
         pin_bytes = None
         if sources is not None:
             pin_path = manifest_path(os.fspath(source_manifest)).as_posix()
-            pin_bytes = read_pins(root, pin_path)
+            pin_bytes = read_pins(root, pin_path, companion=companion)
             request["pins"] = {
                 "name": pin_path,
                 "bytes": len(pin_bytes),
@@ -268,7 +242,6 @@ def verify_workspace(
         # The companion writes to its unbuffered descriptor.
         archive = resources.enter_context(tempfile.TemporaryFile(dir=staging, buffering=0))
         archive_format = "zip" if windows else "tar"
-        companion = local._archive_tool()
         provenance = _payload(root, archive, maximum_bytes, request, archive_format, companion)
         selection = provenance["sourceFiles"]
         payload_size = provenance["archive"]["bytes"]

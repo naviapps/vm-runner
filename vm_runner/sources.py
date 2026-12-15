@@ -68,26 +68,16 @@ def manifest_path(name):
     return _safe_name(name)
 
 
-def read_pins(workspace, relative_path):
+def read_pins(workspace, relative_path, *, companion=None):
     """Open the declared file beneath the captured workspace without following links."""
+    from .local import _archive_tool
+
     path = manifest_path(os.fspath(relative_path))
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with ExitStack() as opened:
-        directory = os.open(workspace, directory_flags)
-        opened.callback(os.close, directory)
-        for component in path.parts[:-1]:
-            directory = os.open(component, directory_flags, dir_fd=directory)
-            opened.callback(os.close, directory)
-        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
-        opened.callback(os.close, fd)
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAXIMUM_PIN_BYTES:
-            raise ValueError("Source manifest must be a bounded regular file")
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            data = stream.read(MAXIMUM_PIN_BYTES + 1)
-        if len(data) > MAXIMUM_PIN_BYTES:
-            raise ValueError("Source manifest exceeds size limit")
-        return data
+    helper = _archive_tool() if companion is None else companion
+    return helper.run(
+        ["--capture-source-pins-v1", workspace, path.as_posix(), str(MAXIMUM_PIN_BYTES)],
+        failure="Cannot capture source manifest",
+    ).stdout
 
 
 def pinned_sources(data, allowed=None):
