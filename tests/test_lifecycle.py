@@ -463,7 +463,7 @@ macAddress = "00:00:00:00:00:01"
                 ) as provider,
                 patch(
                     "vm_runner.controller.prepare_sources",
-                    return_value=nullcontext((None, [], None)),
+                    return_value=nullcontext((None, {"manifest": []}, None)),
                 ),
                 patch("vm_runner.controller.archive", side_effect=self.runner_archive_fixture),
                 patch(
@@ -1467,7 +1467,8 @@ macAddress = "00:00:00:00:00:01"
         with (
             patch("vm_runner.controller.virtual_machine", return_value=vm),
             patch(
-                "vm_runner.controller.prepare_sources", return_value=nullcontext((None, [], None))
+                "vm_runner.controller.prepare_sources",
+                return_value=nullcontext((None, {"manifest": []}, None)),
             ),
             patch("vm_runner.controller.archive", side_effect=self.runner_archive_fixture),
         ):
@@ -1509,7 +1510,8 @@ macAddress = "00:00:00:00:00:01"
         patches = [
             patch("vm_runner.controller.virtual_machine", return_value=vm),
             patch(
-                "vm_runner.controller.prepare_sources", return_value=nullcontext((None, [], None))
+                "vm_runner.controller.prepare_sources",
+                return_value=nullcontext((None, {"manifest": []}, None)),
             ),
             patch("vm_runner.controller.archive", side_effect=self.runner_archive_fixture),
             patch("vm_runner.controller.process_identity", return_value="host-identity"),
@@ -1680,12 +1682,14 @@ macAddress = "00:00:00:00:00:01"
         process.poll.assert_not_called()
 
     def test_source_transfer_failure_restores_vm_before_any_jit_or_native_runner(self):
-        args, vm, process, github, events, clock = self.runner_fixture(guest=True)
+        args, vm, process, github, events, clock = self.runner_fixture()
         archive = self.root / "sources.zip"
         archive.write_bytes(b"source archive fixture")
         github.request.return_value = {"status": "queued"}
         vm.install_sources.side_effect = RuntimeError("source setup remains incomplete")
-        prepared_source = nullcontext((archive, [], None))
+        captured = {"manifest": [], "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+        vm.create.side_effect = lambda: archive.write_bytes(b"retained archive replaced")
+        prepared_source = nullcontext((archive, captured, None))
         with patch("vm_runner.controller.prepare_sources", return_value=prepared_source):
             with self.assertRaisesRegex(RuntimeError, "source setup remains incomplete"):
                 run_job(*args)
@@ -1693,6 +1697,7 @@ macAddress = "00:00:00:00:00:01"
         github.remove.assert_not_called()
         vm.launch_runner.assert_not_called()
         vm.install_sources.assert_called_once()
+        self.assertEqual(vm.install_sources.call_args.args[2], captured["sha256"])
         self.assertEqual(events, ["vm-stop-restore", "cancel"])
         receipt = json.loads(
             next(Path(self.config["host"]["state"]).glob("jobs/*/receipt.json")).read_text()

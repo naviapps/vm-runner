@@ -413,10 +413,10 @@ host-authenticated fetches to the URLs approved by the enrollment.
 
 The host reads this file at the job's exact commit, verifies the enrolled
 repository identities and exports up to four Git packs concurrently using host
-`gh` authentication. Each pack contains the pinned commit and its tree. The host
-records the packs in manifest order and publishes the archive after every export
-succeeds. A failed export stops the pending Git processes and removes their
-staging directory.
+`gh` authentication. Each pack contains the pinned commit and its tree. The Rust
+host companion writes the packs in manifest order and records the ZIP's checksum.
+The controller publishes the archive after every export succeeds. A failed
+export stops the pending Git processes and removes their staging directory.
 
 The guest checks archive and source hashes and restores each pinned commit to a
 job-private bare repository. It rewrites each enrolled GitHub URL to that

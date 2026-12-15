@@ -1,5 +1,6 @@
 //! Pack workspace TARs, inspect retained archives, and safely extract Tart artifacts.
 
+pub(super) mod sources;
 pub(super) mod trees;
 pub(super) mod workspace;
 mod workspace_git;

@@ -28,8 +28,8 @@ from vm_runner.sources import (
 
 
 def prepare(config, repository, head, github, directory):
-    with prepared(config, repository, head, github, directory) as (archive, manifest, _):
-        return archive, manifest
+    with prepared(config, repository, head, github, directory) as (archive, receipt, _):
+        return archive, receipt["manifest"]
 
 
 def repository_file(content):
@@ -51,6 +51,12 @@ def source_config(allowed):
 
 
 class SourcesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.enterClassContext(
+            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())})
+        )
+
     def test_manifest_requires_each_enrolled_repository_once_at_its_immutable_commit(self):
         allowed = {"test/source": {"id": 2}}
         revision = "a" * 40
@@ -362,7 +368,9 @@ class SourcesTests(unittest.TestCase):
                         timeout=5,
                     )
                     self.assertEqual(result.returncode, 1)
-                    self.assertIn("Offline source archive must be a regular file", result.stderr)
+                    self.assertIn(
+                        "Offline source archive: requires a readable regular file", result.stderr
+                    )
                     self.assertFalse(frozen.exists())
 
     def test_source_fetches_are_bounded_and_preserve_serial_checks_and_pin_order(self):
@@ -429,6 +437,29 @@ class SourcesTests(unittest.TestCase):
                 prepare(config, "test/consumer", "c" * 40, github, root)
             self.assertEqual(existing.read_bytes(), b"previous complete archive")
             self.assertEqual(list(root.iterdir()), [existing])
+
+    def test_actions_archive_can_exceed_the_offline_manifest_limit(self):
+        names = [f"test/source-{index:02d}" for index in range(80)]
+        config = source_config({name: {"id": index} for index, name in enumerate(names, 1)})
+        github = Mock()
+        pins = {f"https://github.com/{name}.git": "a" * 40 for name in names}
+        github.request.return_value = repository_file(json.dumps(pins).encode())
+
+        def export(source, path, **kwargs):
+            content = source["repository"].encode()
+            path.write_bytes(content)
+            return hashlib.sha256(content).hexdigest()
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("vm_runner.sources.pack_source", side_effect=export),
+        ):
+            archive, manifest = prepare(config, "test/consumer", "c" * 40, github, Path(temporary))
+            with zipfile.ZipFile(archive) as packed:
+                payload = packed.read("manifest.json")
+            self.assertGreater(len(payload), 16 * 1024)
+            self.assertEqual(manifest, json.loads(payload))
+            self.assertEqual(names, [entry["repository"] for entry in manifest])
 
     def test_later_pack_failure_cancels_git_and_keeps_existing_archive(self):
         pins = {"test/first": "a" * 40, "test/second": "b" * 40}

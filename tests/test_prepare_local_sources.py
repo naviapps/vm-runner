@@ -13,13 +13,11 @@ from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
 from tests._receipt_fixture import receipt_binary
-from vm_runner.artifacts import MAXIMUM_BYTES, copy_with_digest
 from vm_runner.git_pack import restore_git_pack
 from vm_runner.prepare_local_sources import _pack, _pack_repository, main, prepare, prepare_windows
 from vm_runner.sources import (
     MAXIMUM_PIN_BYTES,
     _offline_git,
-    _validate_source_zip,
     validate_archive,
 )
 
@@ -150,18 +148,9 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
     def test_windows_preparation_retains_the_same_validated_archive_for_upload(self):
         repositories = {self.tooling_url: self.source}
-        with (
-            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}),
-            patch("vm_runner.sources._validate_source_zip", wraps=_validate_source_zip) as validate,
-            patch(
-                "vm_runner.prepare_local_sources.copy_with_digest", wraps=copy_with_digest
-            ) as digest,
-            prepare_windows(
-                self.workspace, repositories, self.output, source_manifest=self.source_manifest
-            ) as (receipt, snapshot),
-        ):
-            validate.assert_called_once_with(snapshot.stream, maximum_bytes=MAXIMUM_BYTES)
-            digest.assert_called_once_with(snapshot.stream, None, maximum_bytes=MAXIMUM_BYTES)
+        with prepare_windows(
+            self.workspace, repositories, self.output, source_manifest=self.source_manifest
+        ) as (receipt, snapshot):
             snapshot.verify()
             self.assertEqual(self.output.stat().st_ino, os.fstat(snapshot.stream.fileno()).st_ino)
             content = self.output.read_bytes()
@@ -276,9 +265,42 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             self.assertRaises(SystemExit),
         ):
             main(self.arguments(f"{self.tooling_url}={self.source}"))
-        self.assertIn("Source archive members differ from its manifest", stderr.getvalue())
+        self.assertIn("Source archive changed after writing", stderr.getvalue())
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
+
+    def test_import_rejects_extra_members_and_pack_digest_drift_before_git(self):
+        payload = b"unverified pack bytes"
+        entry = {
+            "repository": self.tooling_url,
+            "revision": self.revision,
+            "url": self.tooling_url,
+            "pack": "0.pack",
+            "sha256": hashlib.sha256(b"other pack bytes").hexdigest(),
+        }
+        destination = self.root / "verified.zip"
+        for extra, expected_error in (
+            (True, "Source archive members differ from its manifest"),
+            (False, "Source pack checksum changed"),
+        ):
+            with zipfile.ZipFile(self.output, "w", zipfile.ZIP_DEFLATED) as packed:
+                packed.writestr("manifest.json", json.dumps([entry]))
+                packed.writestr(entry["pack"], payload)
+                if extra:
+                    packed.writestr("extra.pack", b"unlisted bytes")
+            with (
+                self.subTest(extra=extra),
+                patch("vm_runner.sources.restore_git_pack") as restore,
+                self.assertRaisesRegex(ValueError, expected_error),
+            ):
+                validate_archive(
+                    self.output,
+                    self.workspace,
+                    destination,
+                    source_manifest=self.source_manifest,
+                )
+            restore.assert_not_called()
+            self.assertFalse(destination.exists())
 
     def test_rejects_a_pack_changed_between_git_verification_and_archiving(self):
         def change_pack(repository, source, path):
@@ -303,30 +325,24 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
     def test_rejects_same_size_archive_corruption_with_or_without_rewritten_manifest(self):
         for rewrite in (False, True):
-            expected_error = "manifest differs" if rewrite else "pack checksum changed"
 
             def change_archive(expected, repositories, pending, *, maximum_bytes):
                 verified = _pack(expected, repositories, pending, maximum_bytes=maximum_bytes)
-                size = pending.stat().st_size
+                raw = pending.read_bytes()
                 with zipfile.ZipFile(pending) as packed:
-                    members = {entry.filename: entry for entry in packed.infolist()}
                     content = packed.read("0.pack")
-                    manifest = packed.read("manifest.json")
                 changed = b"!" + content[1:]
+                raw = raw.replace(content, changed, 1)
                 if rewrite:
-                    manifest = json.dumps(
-                        [verified[0] | {"sha256": hashlib.sha256(changed).hexdigest()}]
-                    ).encode()
-                with zipfile.ZipFile(pending, "w") as packed:
-                    packed.writestr(members["0.pack"], changed)
-                    packed.writestr(members["manifest.json"], manifest)
-                self.assertEqual(pending.stat().st_size, size)
+                    old = verified["manifest"][0]["sha256"].encode()
+                    raw = raw.replace(old, hashlib.sha256(changed).hexdigest().encode(), 1)
+                pending.write_bytes(raw)
                 return verified
 
             with (
                 self.subTest(rewrite=rewrite),
                 patch("vm_runner.prepare_local_sources._pack", side_effect=change_archive),
-                self.assertRaisesRegex(ValueError, expected_error),
+                self.assertRaisesRegex(ValueError, "Source archive changed after writing"),
             ):
                 prepare(
                     self.workspace,

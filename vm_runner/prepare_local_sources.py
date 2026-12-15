@@ -2,21 +2,14 @@
 
 import argparse
 import os
+import stat
 import subprocess
-import zipfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
 from .git_pack import export_git_pack
-from .sources import (
-    _offline_git,
-    _verified_source_zip,
-    _verify_pack_bytes,
-    _write_archive,
-    pinned_sources,
-    read_pins,
-)
+from .sources import _offline_git, _write_archive, pinned_sources, read_pins
 from .workspace_source import _identity
 
 
@@ -36,9 +29,9 @@ def _pack(expected, local_repositories, pending, *, maximum_bytes):
         for index, (url, source) in enumerate(sorted(expected.items())):
             path = pending.parent / f"{index}.pack"
             verified = _pack_repository(local_repositories[url], source, path)
-            yield source, path, zipfile.ZipInfo(path.name), verified
+            yield source, path, verified
 
-    return _write_archive(pending, packs(), remaining=maximum_bytes)
+    return _write_archive(pending, packs(), maximum_bytes=maximum_bytes, offline=True)
 
 
 def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=MAXIMUM_BYTES):
@@ -101,24 +94,22 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
         raise ValueError("Local repositories must match the source manifest exactly")
     with ExitStack() as opened:
         with staged_output(output, prefix=".local-sources-") as pending:
-            verified = _pack(expected, local, pending, maximum_bytes=maximum_bytes)
-            pending.chmod(0o600)
-            # The validator can seek and read this descriptor in a subprocess.
-            stream = opened.enter_context(pending.open("rb", buffering=0))
+            receipt = _pack(expected, local, pending, maximum_bytes=maximum_bytes)
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+            stream = opened.enter_context(os.fdopen(os.open(pending, flags), "rb", buffering=0))
             initial = os.fstat(stream.fileno())
+            if not stat.S_ISREG(initial.st_mode):
+                raise ValueError("Expected an ordinary source ZIP")
+            # Bind the retained descriptor to the exact ZIP bytes written from Git's verified packs.
             size, digest = copy_with_digest(stream, None, maximum_bytes=maximum_bytes)
-            # Re-read the private archive and bind its bytes to the packs already
-            # verified by Git. Imported archives still require their own restores.
-            with _verified_source_zip(stream, expected, maximum_bytes) as (packed, manifest):
-                if manifest != verified:
-                    raise ValueError("Source archive manifest differs from the verified packs")
-                for item in manifest:
-                    _verify_pack_bytes(packed, item)
+            if (size, digest) != (receipt["bytes"], receipt["sha256"]):
+                raise ValueError("Source archive changed after writing")
+            stream.seek(0)
             if read_pins(workspace, source_manifest) != pins:
                 raise ValueError("Workspace pins changed while preparing offline sources")
             if size != initial.st_size or _identity(pending.lstat()) != _identity(initial):
                 raise ValueError("Source archive changed while preparing offline sources")
-        yield {"sha256": digest, "bytes": size, "manifest": manifest}, stream, initial
+        yield receipt, stream, initial
 
 
 def main(argv=None):
@@ -144,8 +135,8 @@ def main(argv=None):
         prepare(args.workspace, repositories, output, source_manifest=args.source_manifest)
         print(output)
     except subprocess.TimeoutExpired:
-        parser.error("Git source preparation timed out")
-    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as error:
+        parser.error("Source preparation timed out")
+    except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
 
 

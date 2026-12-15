@@ -140,6 +140,19 @@ impl<W: Write> ZipWriter<W> {
         Ok(io::copy(&mut source, &mut self.0)?)
     }
 
+    pub(super) fn stored_file(
+        &mut self,
+        path: &str,
+        size: u64,
+        mut source: impl Read,
+    ) -> Result<u64> {
+        let options = Self::options(0o600)?
+            .compression_method(zip::CompressionMethod::Stored)
+            .large_file(size >= u32::MAX.into());
+        self.0.start_file(path, options)?;
+        Ok(io::copy(&mut source, &mut self.0)?)
+    }
+
     pub(super) fn finish(self) -> Result<(u64, String)> {
         self.0.finish()?.into_inner().finish()
     }

@@ -304,6 +304,47 @@ fn run() -> Check<()> {
             let input = File::from(rustix::io::dup(io::stdin())?);
             return archive::validate_source_zip(input, maximum_bytes, &reserved);
         }
+        Some("--write-source-packs-v1" | "--read-source-packs-v1") => {
+            let extract = arguments.next().as_deref() == Some(OsStr::new("--read-source-packs-v1"));
+            let path = arguments.next().ok_or("Expected a source ZIP path")?;
+            let limit = arguments
+                .next()
+                .and_then(|value| value.to_str()?.parse::<u64>().ok())
+                .ok_or("Invalid source ZIP size limit")?;
+            let commands = io::stdin().lock();
+            let output = BufWriter::new(io::stdout().lock());
+            if extract {
+                use rustix::fs::{Mode, OFlags, open};
+
+                let staging = arguments
+                    .next()
+                    .ok_or("Expected a source pack staging directory")?;
+                if arguments.next().is_some() {
+                    return Err(
+                        "--read-source-packs-v1 requires ARCHIVE MAXIMUM_BYTES STAGING".into(),
+                    );
+                }
+                let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                let archive = File::from(open(Path::new(&path), flags, Mode::empty())?);
+                return archive::sources::read(
+                    archive,
+                    Path::new(&staging),
+                    limit,
+                    commands,
+                    output,
+                );
+            }
+            let offline =
+                match (arguments.next().as_deref(), arguments.next()) {
+                    (Some(mode), None) if mode == "offline" => true,
+                    (Some(mode), None) if mode == "actions" => false,
+                    _ => return Err(
+                        "--write-source-packs-v1 requires ARCHIVE MAXIMUM_BYTES actions|offline"
+                            .into(),
+                    ),
+                };
+            return archive::sources::write(Path::new(&path), limit, offline, commands, output);
+        }
         _ => {}
     }
     let mut output = io::stdout().lock();

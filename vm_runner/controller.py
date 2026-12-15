@@ -423,7 +423,7 @@ def run_job(config, repository, run, job, profile, github):
             if not still_queued():
                 return directory
             with phase(receipt, "sources"):
-                source_archive, sources, snapshot = inputs.enter_context(
+                source_archive, source_receipt, snapshot = inputs.enter_context(
                     prepare_sources(
                         config,
                         repository,
@@ -433,7 +433,7 @@ def run_job(config, repository, run, job, profile, github):
                         windows_upload=vm.runner_platform == "windows",
                     )
                 )
-            receipt["gitSources"] = sources
+            receipt["gitSources"] = source_receipt["manifest"]
             save()
             with phase(receipt, "runner-archive"):
                 runner_archive, runner_digest, runner_version = inputs.enter_context(
@@ -454,11 +454,8 @@ def run_job(config, repository, run, job, profile, github):
                 destination = vm.install_runner(runner_archive, runner_digest, log)
             if source_archive is not None:
                 options = {}
-                if snapshot is None:
-                    with source_archive.open("rb") as stream:
-                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                else:
-                    digest = snapshot.sha256
+                digest = source_receipt["sha256"]
+                if snapshot is not None:
                     options["verified_archive"] = snapshot
                 with phase(receipt, "install-sources"):
                     vm.install_sources(destination, source_archive, digest, log, **options)

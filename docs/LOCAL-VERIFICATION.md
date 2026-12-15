@@ -173,10 +173,10 @@ python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
   --output /absolute/path/to/sources.zip
 ```
 
-The command uses the matching Rust host companion to check the ZIP layout
-and size limits before publishing to a new path outside the workspace and
-dependency repositories. Keep archives containing private source in private
-storage.
+The matching Rust host companion builds the ZIP from verified Git packs and
+records its exact checksum. The command verifies those bytes before publishing
+to a new path outside the workspace and dependency repositories. Keep archives
+containing private source in private storage.
 
 Python callers that prepare sources locally can call
 `vm_runner.prepare_local_sources.prepare(workspace, repositories, output, source_manifest=...)`.
@@ -198,11 +198,12 @@ vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
 ```
 
 Like controller preparation, the ZIP contains `manifest.json` and numbered Git
-packs. Before VM work, the host freezes the ZIP and checks size, hashes and exact
-pins from the captured pin file, including dirty edits. It imports each pack into
-a temporary bare repository to verify its commit and tree. The workspace and ZIP
-must each fit `--maximum-bytes`. Regenerate older bundle archives from their original
-pins and local repositories using the command above.
+packs. Offline archives use Stored or Deflated ZIP members, and the manifest can
+be up to 16 KiB. Before VM work, the host freezes the ZIP and checks size, hashes and exact
+pins from the captured pin file, including dirty edits. The companion extracts one
+verified pack at a time, and Git checks its commit and tree in a temporary bare
+repository. The workspace and ZIP must each fit `--maximum-bytes`. Regenerate older
+bundle archives from their original pins and local repositories using the command above.
 
 Under the lease, each provider installs the archive before execution. The local
 mirrors resolve canonical URLs using job-private `GIT_CONFIG_GLOBAL`,

@@ -4,26 +4,27 @@ import base64
 import json
 import os
 import re
+import select
 import shlex
-import stat
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
-import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote
 
 from .archive_paths import MAXIMUM_BYTES
-from .artifacts import copy_with_digest, staged_output
-from .git_pack import export_git_pack, restore_git_pack, source_artifact, valid_source_url
+from .artifacts import staged_output
+from .git_pack import export_git_pack, restore_git_pack, valid_source_url
 from .state import run_cancellable
 from .workspace_source import _safe_name
 
 SOURCE_PACK_WORKERS = 4
 MAXIMUM_PIN_BYTES = 1024 * 1024
+SOURCE_ZIP_TIMEOUT = 300
 
 
 def _upload_remaining(deadline):
@@ -154,26 +155,85 @@ def pack_source(source, destination, *, cancel=None, gh="gh"):
     return export_git_pack(git, source["url"], destination, source["revision"], capture_sha256=True)
 
 
-def _write_archive(pending, packs, *, remaining=None):
-    """Store compressed Git packs in pin order and describe the exact bytes written."""
-    manifest = []
-    with closing(packs), zipfile.ZipFile(pending, "x") as archive:
-        for source, path, member, verified in packs:
-            with path.open("rb") as stream, archive.open(member, "w") as output:
-                size, digest = copy_with_digest(
-                    stream,
-                    output,
-                    maximum_bytes=remaining,
-                    overflow_message="Expanded source archive exceeds size limit",
+@contextmanager
+def _source_zip(companion, *arguments):
+    """Keep one companion process open for the ZIP, with one request in flight."""
+    companion.verify()
+    with (
+        tempfile.TemporaryFile() as errors,
+        subprocess.Popen(
+            [companion.path, *arguments],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+        ) as process,
+    ):
+
+        def receive():
+            ready, _, _ = select.select([process.stdout], [], [], SOURCE_ZIP_TIMEOUT)
+            if not ready:
+                raise subprocess.TimeoutExpired(process.args, SOURCE_ZIP_TIMEOUT)
+            line = process.stdout.readline()
+            if not line:
+                check()
+                raise ValueError("Missing dependency source ZIP response")
+            return json.loads(line)
+
+        def check():
+            if process.wait(timeout=SOURCE_ZIP_TIMEOUT):
+                errors.seek(0)
+                diagnostic = (
+                    errors.read()
+                    .decode(errors="replace")
+                    .strip()
+                    .removeprefix("vm-runner-receipt: ")
                 )
-            if digest != verified:
-                raise ValueError("Source pack changed after Git verification")
-            if remaining is not None:
-                remaining -= size
-            manifest.append(source | {"pack": member.filename, "sha256": digest})
+                if diagnostic == f"Unrecognized argument {arguments[0]}":
+                    raise ValueError("Install the matching host vm-runner-receipt for source ZIPs")
+                raise ValueError(diagnostic or "Source ZIP failed")
+
+        def request(line):
+            try:
+                process.stdin.write(line)
+                process.stdin.flush()
+            except BrokenPipeError:
+                check()
+                raise
+            return receive()
+
+        try:
+            yield process.stdin, request, receive
+            check()
+            companion.verify()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            with suppress(BrokenPipeError):
+                process.stdin.close()
+
+
+def _write_archive(pending, packs, *, maximum_bytes=None, offline=False):
+    """Stream verified packs in pin order and return the Rust writer's receipt."""
+    from .local import _archive_tool
+
+    limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
+    mode = "offline" if offline else "actions"
+    with (
+        closing(packs),
+        _source_zip(_archive_tool(), "--write-source-packs-v1", pending, str(limit), mode) as (
+            commands,
+            request,
+            receive,
+        ),
+    ):
+        receive()
+        for source, path, verified in packs:
+            item = source | {"pack": path.name, "sha256": verified}
+            request(json.dumps(item, separators=(",", ":")).encode() + b"\n")
             path.unlink()
-        archive.writestr("manifest.json", json.dumps(manifest))
-    return manifest
+        commands.close()
+        return receive()
 
 
 def _download_packs(staging, sources, github, allowed, *, gh):
@@ -191,7 +251,7 @@ def _download_packs(staging, sources, github, allowed, *, gh):
             for task in as_completed(batch):
                 task.result()
             for task, (source, path) in batch.items():
-                yield source, path, zipfile.ZipInfo.from_file(path, path.name), task.result()
+                yield source, path, task.result()
     finally:
         cancel.set()
         pool.shutdown(wait=True, cancel_futures=True)
@@ -203,7 +263,7 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
     identity = config["repositories"][repository]
     allowed = identity.get("sources", {})
     if not allowed:
-        yield None, [], None
+        yield None, {"manifest": []}, None
         return
     if not re.fullmatch(r"[a-f0-9]{40}", head):
         raise RuntimeError("Source job must have an exact Git commit")
@@ -227,13 +287,17 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
             staging = Path(temporary)
             pending = staging / archive.name
             packs = _download_packs(staging, list(sources.values()), github, allowed, gh=gh)
-            manifest = _write_archive(pending, packs)
+            receipt = _write_archive(
+                pending, packs, maximum_bytes=MAXIMUM_BYTES if windows_upload else None
+            )
             if windows_upload:
                 from .local_windows import _source_snapshot
 
-                snapshot = resources.enter_context(_source_snapshot(pending))
+                snapshot = resources.enter_context(
+                    _source_snapshot(pending, expected_digest=receipt["sha256"])
+                )
             pending.replace(archive)
-        yield archive, manifest, snapshot
+        yield archive, receipt, snapshot
 
 
 def _offline_git(*options, path, timeout, error):
@@ -289,91 +353,54 @@ def validate_archive(
 
 def validate_pinned_archive(archive, destination, *, pin_bytes, maximum_bytes=MAXIMUM_BYTES):
     """Freeze and verify offline Git sources against previously captured pin bytes."""
+    from .local import _archive_tool, _capture_file
+
     expected = pinned_sources(pin_bytes)
+    companion = _archive_tool()
     with staged_output(destination, prefix=".source-intake-") as staged:
-        descriptor = os.open(archive, os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise ValueError("Offline source archive must be a regular file")
-            with os.fdopen(descriptor, "rb", closefd=False) as stream, staged.open("xb") as output:
-                size, digest = copy_with_digest(stream, output, maximum_bytes=maximum_bytes)
-        finally:
-            os.close(descriptor)
-        manifest = _verify_archive(staged, expected, maximum_bytes=maximum_bytes)
-    return {"sha256": digest, "bytes": size, "manifest": manifest}
-
-
-def _archive_manifest(packed, expected):
-    if (
-        "manifest.json" not in packed.namelist()
-        or packed.getinfo("manifest.json").file_size > 16384
-    ):
-        raise ValueError("Source archive requires a bounded manifest")
-    manifest = json.loads(packed.read("manifest.json"))
-    if not isinstance(manifest, list) or not manifest:
-        raise ValueError("Source manifest must be a nonempty list")
-    seen = set()
-    payloads = set()
-    for index, item in enumerate(manifest):
-        payloads.add(source_artifact(item, index))
-        url = item["url"]
-        identity = {key: item[key] for key in ("repository", "revision", "url")}
-        if url in seen or expected.get(url) != identity:
-            raise ValueError("Source manifest differs from captured pins")
-        seen.add(url)
-    if seen != expected.keys():
-        raise ValueError("Source archive omits captured pins")
-    if set(packed.namelist()) != {"manifest.json", *payloads}:
-        raise ValueError("Source archive members differ from its manifest")
-    return manifest
-
-
-@contextmanager
-def _verified_source_zip(stream, expected, maximum_bytes):
-    # Both prepared and imported packs use the host's ZIP admission rules.
-    _validate_source_zip(stream, maximum_bytes=maximum_bytes)
-    try:
-        with zipfile.ZipFile(stream) as packed:
-            yield packed, _archive_manifest(packed, expected)
-    finally:
-        stream.seek(0)
-
-
-def _verify_pack_bytes(packed, item, output=None):
-    member = packed.getinfo(item["pack"])
-    with packed.open(member) as stream:
-        size, digest = copy_with_digest(
-            stream,
-            output,
-            maximum_bytes=member.file_size,
-            overflow_message="Source pack exceeds its declared size",
+        capture = _capture_file(
+            Path(archive).resolve(strict=True),
+            staged,
+            maximum_bytes,
+            companion,
+            label="Offline source archive",
         )
-    if size != member.file_size or digest != item["sha256"]:
-        raise ValueError("Source pack checksum changed")
+        manifest = _verify_archive(staged, expected, maximum_bytes, companion)
+    return capture | {"manifest": manifest}
 
 
-def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
+def _verify_archive(archive, expected, maximum_bytes, companion):
     """Verify every Git source in a ZIP already held in private staging."""
+    git = _offline_git(
+        "-c",
+        "protocol.allow=never",
+        path=os.environ.get("PATH"),
+        timeout=30,
+        error="Offline source pack verification failed",
+    )
     with (
-        archive.open("rb", buffering=0) as stream,
-        _verified_source_zip(stream, expected, maximum_bytes) as (packed, manifest),
+        tempfile.TemporaryDirectory(prefix="source-check-", dir=archive.parent) as temporary,
+        _source_zip(
+            companion, "--read-source-packs-v1", archive, str(maximum_bytes), temporary
+        ) as (_, request, receive),
     ):
-        git = _offline_git(
-            "-c",
-            "protocol.allow=never",
-            path=os.environ.get("PATH"),
-            timeout=30,
-            error="Offline source pack verification failed",
-        )
+        manifest = receive()
+        seen = set()
         for item in manifest:
-            # Release each source's scratch before importing the next one.
-            with tempfile.TemporaryDirectory(
-                prefix="source-check-", dir=archive.parent
-            ) as temporary:
-                staging = Path(temporary)
-                payload = staging / item["pack"]
-                with payload.open("xb") as output:
-                    _verify_pack_bytes(packed, item, output)
-                with payload.open("rb") as stream:
-                    restore_git_pack(git, stream, staging / "verify.git", item["revision"])
+            url = item["url"]
+            identity = {key: item[key] for key in ("repository", "revision", "url")}
+            if url in seen or expected.get(url) != identity:
+                raise ValueError("Source manifest differs from captured pins")
+            seen.add(url)
+        if seen != expected.keys():
+            raise ValueError("Source archive omits captured pins")
+        staging = Path(temporary)
+        mirror = staging / "verify.git"
+        for item in manifest:
+            request(b"\n")
+            payload = staging / item["pack"]
+            with payload.open("rb") as stream:
+                restore_git_pack(git, stream, mirror, item["revision"])
+            payload.unlink()
+            shutil.rmtree(mirror)
     return manifest

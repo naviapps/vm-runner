@@ -234,7 +234,7 @@ class WorkspaceTests(unittest.TestCase):
             json.dumps({"https://forge.example.test/team/tooling.git": self.commit})
         )
         archive = self.root / "sources.zip"
-        with zipfile.ZipFile(archive, "w") as packed:
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
             packed.writestr("manifest.json", json.dumps([item]))
             packed.writestr(item["pack"], data)
         return archive, item, data
@@ -763,7 +763,7 @@ class WorkspaceTests(unittest.TestCase):
         archive, item, data = self.source_archive()
         with zipfile.ZipFile(archive, "a") as packed:
             packed.comment = b"x" * 40000
-        with self.assertRaisesRegex(ValueError, "Source archive exceeds size limit"):
+        with self.assertRaisesRegex(ValueError, "Offline source archive: exceeds --maximum-bytes"):
             self.verify(sources=archive, source_manifest="source-pins.json", maximum_bytes=32768)
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
             packed.writestr("manifest.json", json.dumps([item]))
