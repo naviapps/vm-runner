@@ -5,7 +5,7 @@ use super::{Kind, MAXIMUM_BYTES, Paths, Result, SourceMember, exact_parts, open_
 use crate::receipt::lower_hex;
 use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,8 @@ struct Request {
     trees: Vec<Tree>,
     #[serde(default)]
     files: Vec<AliasedFile>,
+    #[serde(default)]
+    include_members: bool,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +43,54 @@ pub(crate) struct Archive {
     sha256: String,
     trees: Vec<BTreeMap<String, String>>,
     files: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    members: Option<Members>,
+}
+
+type Members = BTreeMap<String, Member>;
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Member {
+    Directory,
+    File { size: u64, offset: u64 },
+    Symlink { target: String, destination: String },
+}
+
+fn link_destination(path: &str, members: &Members) -> Result<String> {
+    let mut resolved = PathBuf::from(path);
+    let mut seen = BTreeSet::new();
+    let mut directory_required = false;
+    'resolve: loop {
+        let mut prefix = PathBuf::new();
+        for component in resolved.components() {
+            prefix.push(component.as_os_str());
+            if let Some((name, Member::Symlink { target, .. })) =
+                members.get_key_value(prefix.to_str().expect("UTF-8 TAR path"))
+            {
+                if !seen.insert(name) {
+                    return Err(format!("Cyclic Tart tree link: {path}").into());
+                }
+                let remaining = resolved.strip_prefix(&prefix)?;
+                if remaining.as_os_str().is_empty() {
+                    directory_required |= target.ends_with('/') || target.ends_with("/.");
+                }
+                let mut replacement = prefix
+                    .parent()
+                    .expect("TAR link has a parent")
+                    .to_path_buf();
+                replacement.extend(target.split('/').filter(|part| !matches!(*part, "" | ".")));
+                resolved = replacement.join(remaining);
+                continue 'resolve;
+            }
+        }
+        let destination = prefix.to_str().expect("UTF-8 TAR path");
+        match members.get(destination) {
+            Some(Member::Directory) => return Ok(destination.to_owned()),
+            Some(Member::File { .. }) if !directory_required => return Ok(destination.to_owned()),
+            _ => return Err(format!("Dangling Tart tree link: {path}").into()),
+        }
+    }
 }
 
 fn permission_bits(mode: impl Into<u32>) -> u32 {
@@ -52,18 +102,25 @@ fn write_file(
     path: &str,
     member: &SourceMember<'_>,
     mode: u32,
-) -> Result<String> {
-    let (_, digest) = member.read_file(
+) -> Result<(Member, String)> {
+    let (size, digest) = member.read_file(
         "Tart tree member changed during capture",
-        |size, content| Ok(archive.file(path, mode, size, content)?),
+        |size, content| {
+            archive.file(path, mode, size, content)?;
+            Ok(size)
+        },
     )?;
-    Ok(digest)
+    // Start at the emitted entry's end, after the payload length has been verified.
+    let padding = (512 - size % 512) % 512;
+    let offset = archive.position() - size - padding;
+    Ok((Member::File { size, offset }, digest))
 }
 
 fn write_aliased_file(
     file: AliasedFile,
     paths: &mut Paths,
     archive: &mut TarWriter<impl Write>,
+    members: &mut Option<Members>,
 ) -> Result<(String, String)> {
     let AliasedFile {
         source,
@@ -95,9 +152,12 @@ fn write_aliased_file(
         return Err("Tart source files must be regular files".into());
     }
     let mode = mode.unwrap_or_else(|| permission_bits(member.before.st_mode));
-    let digest = write_file(archive, &name, &member, mode)?;
+    let (entry, digest) = write_file(archive, &name, &member, mode)?;
     if digest != sha256 {
         return Err("Tart source file SHA-256 does not match the expected digest".into());
+    }
+    if let Some(members) = members {
+        members.insert(name.clone(), entry);
     }
     Ok((name, digest))
 }
@@ -117,13 +177,14 @@ fn write_link(
         return Err("Tart tree links require a relative target within the archive".into());
     }
     archive.link(path, target.as_bytes())?;
-    Ok(format!("link:{literal}"))
+    Ok(literal.to_owned())
 }
 
 fn write_tree(
     tree: Tree,
     paths: &mut Paths,
     archive: &mut TarWriter<impl Write>,
+    inventory: &mut Option<Members>,
 ) -> Result<BTreeMap<String, String>> {
     let Tree {
         root,
@@ -134,6 +195,9 @@ fn write_tree(
     if !prefix.is_empty() {
         paths.add(&prefix, true, Kind::Tar)?;
         archive.directory(&prefix, permission_bits(root.metadata()?.mode()))?;
+        if let Some(inventory) = inventory {
+            inventory.insert(prefix.clone(), Member::Directory);
+        }
     }
     members.sort_unstable();
     let mut states = BTreeMap::new();
@@ -148,20 +212,33 @@ fn write_tree(
         let mode = permission_bits(member.before.st_mode);
         let kind = FileType::from_raw_mode(member.before.st_mode);
         paths.add(&path, kind == FileType::Directory, Kind::Tar)?;
-        let state = match kind {
+        let entry = match kind {
             FileType::Directory => {
                 archive.directory(&path, mode)?;
-                continue;
+                Member::Directory
             }
-            FileType::RegularFile => write_file(archive, &path, &member, mode)?,
-            FileType::Symlink => write_link(archive, &path, &member)?,
+            FileType::RegularFile => {
+                let (entry, digest) = write_file(archive, &path, &member, mode)?;
+                states.insert(name, digest);
+                entry
+            }
+            FileType::Symlink => {
+                let target = write_link(archive, &path, &member)?;
+                states.insert(name, format!("link:{target}"));
+                Member::Symlink {
+                    target,
+                    destination: String::new(),
+                }
+            }
             _ => {
                 return Err(
                     "Tart tree members must be files, directories, or symbolic links".into(),
                 );
             }
         };
-        states.insert(name, state);
+        if let Some(inventory) = inventory {
+            inventory.insert(path, entry);
+        }
     }
     Ok(states)
 }
@@ -176,22 +253,36 @@ pub(crate) fn write(input: impl Read, output: impl Write, limit: u64) -> Result<
     drop(inventory);
     let mut paths = Paths::default();
     let mut archive = TarWriter::new(output, limit);
+    let mut members = request.include_members.then(Members::new);
     let trees = request
         .trees
         .into_iter()
-        .map(|tree| write_tree(tree, &mut paths, &mut archive))
+        .map(|tree| write_tree(tree, &mut paths, &mut archive, &mut members))
         .collect::<Result<_>>()?;
     let files = request
         .files
         .into_iter()
-        .map(|file| write_aliased_file(file, &mut paths, &mut archive))
+        .map(|file| write_aliased_file(file, &mut paths, &mut archive, &mut members))
         .collect::<Result<_>>()?;
+    if let Some(members) = &mut members {
+        let mut destinations = members
+            .iter()
+            .filter(|(_, entry)| matches!(entry, Member::Symlink { .. }))
+            .map(|(path, _)| Ok((path.clone(), link_destination(path, members)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        for (path, entry) in members {
+            if let Member::Symlink { destination, .. } = entry {
+                *destination = destinations.remove(path).expect("resolved TAR link");
+            }
+        }
+    }
     let (bytes, sha256) = archive.finish()?;
     Ok(Archive {
         bytes,
         sha256,
         trees,
         files,
+        members,
     })
 }
 
@@ -352,6 +443,122 @@ mod tests {
             assert_eq!(bytes, b"contents");
         }
         assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn inventories_exact_tar_entries_and_resolves_framework_links() {
+        let root = TestRoot::new();
+        let framework = root.0.join("Example.framework");
+        let resources = framework.join("Versions/A/Resources");
+        fs::create_dir_all(&resources).unwrap();
+        let long_path = "r".repeat(180);
+        fs::write(framework.join("Versions/A/Example"), vec![42; 512]).unwrap();
+        fs::write(resources.join(&long_path), vec![21; 513]).unwrap();
+        fs::write(resources.join("blank"), []).unwrap();
+        symlink(&long_path, resources.join("Long")).unwrap();
+        symlink("A", framework.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/Example", framework.join("Example")).unwrap();
+        symlink("Versions/Current/Resources/", framework.join("Resources")).unwrap();
+        symlink(
+            "./Build//Products/Example.framework/Example",
+            root.0.join("selected"),
+        )
+        .unwrap();
+        let source = root.0.join("receipt");
+        fs::write(&source, b"x").unwrap();
+        let prefix = "Build/Products/Example.framework";
+        let mut plan = json!({
+            "trees": [tree(&framework, prefix, &[
+                "Example", "Resources", "Versions", "Versions/A", "Versions/A/Example",
+                "Versions/A/Resources", "Versions/A/Resources/Long", "Versions/A/Resources/blank",
+                &format!("Versions/A/Resources/{long_path}"), "Versions/Current",
+            ]), tree(&root.0, "", &["selected"])],
+            "files": [alias(&source, "implicit/receipt", &digest(b"x"))],
+        });
+        let mut legacy = Vec::new();
+        let legacy_receipt = write(plan.to_string().as_bytes(), &mut legacy, 64 * 1024).unwrap();
+        assert!(legacy_receipt.members.is_none());
+        plan["include_members"] = json!(true);
+        let mut captured = Vec::new();
+        let receipt = write(plan.to_string().as_bytes(), &mut captured, 64 * 1024).unwrap();
+        assert_eq!(captured, legacy);
+        assert_eq!(receipt.bytes, captured.len() as u64);
+        assert_eq!(receipt.sha256, legacy_receipt.sha256);
+        assert_eq!(receipt.sha256, digest(&captured));
+        assert_eq!(receipt.trees, legacy_receipt.trees);
+        assert_eq!(receipt.files, legacy_receipt.files);
+
+        let mut inventory = receipt.members.unwrap();
+        let links = BTreeMap::from([
+            (
+                format!("{prefix}/Example"),
+                format!("{prefix}/Versions/A/Example"),
+            ),
+            (
+                format!("{prefix}/Resources"),
+                format!("{prefix}/Versions/A/Resources"),
+            ),
+            (
+                format!("{prefix}/Versions/Current"),
+                format!("{prefix}/Versions/A"),
+            ),
+            (
+                format!("{prefix}/Versions/A/Resources/Long"),
+                format!("{prefix}/Versions/A/Resources/{long_path}"),
+            ),
+            ("selected".into(), format!("{prefix}/Versions/A/Example")),
+        ]);
+        let mut archive = tar::Archive::new(captured.as_slice());
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().into_owned();
+            let path = path.to_str().unwrap();
+            let member = inventory.remove(path).expect(path);
+            match member {
+                Member::Directory => assert!(entry.header().entry_type().is_dir()),
+                Member::File { size, offset } => {
+                    assert!(entry.header().entry_type().is_file());
+                    assert_eq!(size, entry.size());
+                    assert_eq!(offset, entry.raw_file_position());
+                    let mut contents = Vec::new();
+                    entry.read_to_end(&mut contents).unwrap();
+                    assert_eq!(
+                        &captured[offset as usize..(offset + size) as usize],
+                        contents
+                    );
+                }
+                Member::Symlink {
+                    target,
+                    destination,
+                } => {
+                    assert!(entry.header().entry_type().is_symlink());
+                    assert_eq!(entry.link_name_bytes().unwrap().as_ref(), target.as_bytes());
+                    assert_eq!(links[path], destination);
+                }
+            }
+        }
+        assert!(inventory.is_empty());
+    }
+
+    #[test]
+    fn inventory_rejects_missing_and_cyclic_link_destinations() {
+        let root = TestRoot::new();
+        fs::write(root.0.join("file"), b"data").unwrap();
+        symlink("file/.", root.0.join("requires-dir")).unwrap();
+        symlink("missing", root.0.join("dangling")).unwrap();
+        symlink("two/file", root.0.join("one")).unwrap();
+        symlink("one", root.0.join("two")).unwrap();
+        for (selected, diagnostic) in [
+            (vec!["file", "requires-dir"], "Dangling"),
+            (vec!["dangling"], "Dangling"),
+            (vec!["one", "two"], "Cyclic"),
+        ] {
+            let mut plan = json!({"trees": [tree(&root.0, "", &selected)]});
+            write(plan.to_string().as_bytes(), io::sink(), 64 * 1024).unwrap();
+            plan["include_members"] = json!(true);
+            let error = write(plan.to_string().as_bytes(), io::sink(), 64 * 1024).unwrap_err();
+            assert!(error.to_string().contains(diagnostic), "{error}");
+        }
     }
 
     #[test]

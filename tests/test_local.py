@@ -1003,6 +1003,7 @@ class LocalTests(unittest.TestCase):
                         "mode": 0o600,
                     }
                 ],
+                include_members=True,
             )
             target.seek(0)
             data = target.read()
@@ -1020,7 +1021,18 @@ class LocalTests(unittest.TestCase):
         )
         self.assertEqual(receipt["files"], {"private/manifest.json": file_digest})
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
-            self.assertEqual(archive.getmember("output/program").mode, 0o700)
+            self.assertEqual(receipt["members"].keys(), set(archive.getnames()))
+            self.assertEqual(receipt["members"]["output"], {"kind": "directory"})
+            self.assertEqual(
+                receipt["members"]["output/current"],
+                {"kind": "symlink", "target": "program", "destination": "output/program"},
+            )
+            program = archive.getmember("output/program")
+            self.assertEqual(
+                receipt["members"][program.name],
+                {"kind": "file", "size": program.size, "offset": program.offset_data},
+            )
+            self.assertEqual(program.mode, 0o700)
             self.assertEqual(archive.getmember("output/current").linkname, "program")
             self.assertEqual(archive.extractfile("receipt.json").read(), b"{}")
             self.assertEqual(archive.getmember("private/manifest.json").mode, 0o600)

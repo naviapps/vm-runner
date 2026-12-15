@@ -234,7 +234,26 @@ def validate_tart_paths(members):
     )
 
 
-def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=()):
+def _valid_tart_member(member, archive_size):
+    if not isinstance(member, dict):
+        return False
+    match member.get("kind"):
+        case "file":
+            offset = member.get("offset")
+            size = member.get("size")
+            return (
+                type(offset) is int
+                and type(size) is int
+                and 0 <= offset <= offset + size <= archive_size
+            )
+        case "symlink":
+            return all(isinstance(member.get(key), str) for key in ("target", "destination"))
+        case "directory":
+            return True
+    return False
+
+
+def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=(), include_members=False):
     """Write trees and named files, returning the exact archive and member identities."""
     output.flush()
     descriptor = output.fileno()
@@ -245,6 +264,8 @@ def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=()):
     files = list(files)
     if files:
         request["files"] = files
+    if include_members:
+        request["include_members"] = True
     result = _archive_tool().run(
         ["--write-tart-trees-v1", str(maximum_bytes)],
         input=json.dumps(request, ensure_ascii=False).encode(),
@@ -263,6 +284,11 @@ def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=()):
         or len(states) != len(trees)
         or any(not isinstance(state, dict) for state in states)
         or receipt.get("files", {}) != {file["name"]: file["sha256"] for file in files}
+        or include_members
+        and (
+            not isinstance(members := receipt.get("members"), dict)
+            or not all(_valid_tart_member(member, size) for member in members.values())
+        )
     ):
         raise ValueError("Invalid Tart source archive receipt")
     receipt.setdefault("files", {})

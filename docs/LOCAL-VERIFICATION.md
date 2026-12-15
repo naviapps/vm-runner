@@ -344,6 +344,13 @@ input contract before publishing the archive.
 Use `files=` for individual regular files with a resolved `source`, archive
 `name`, expected `sha256`, and optional permission `mode`. The writer matches
 each emitted digest and includes it in the receipt's `files` map.
+Pass `include_members=True` to receive the archive's `members` map keyed by
+exact relative path. Each entry has a `kind` of `directory`, `file`, or `symlink`.
+File entries include the payload's byte `offset` and `size` in the emitted TAR.
+Symbolic link entries include their literal `target` and fully resolved
+archive-relative `destination`. This option requires all link destinations to
+resolve to an emitted file or directory and includes only explicitly emitted
+members.
 An optional `prepare(session)` executes under the host lease before VM creation;
 returning `False` permits reuse of a caller-validated cache without booting a VM.
 Pass `guest_offline=True` to `execute_job` to apply the same Tart Ethernet isolation

@@ -90,6 +90,10 @@ impl<W: Write> TarWriter<W> {
             .append_data(&mut header(EntryType::Regular, mode, size), path, source)
     }
 
+    pub(super) fn position(&self) -> u64 {
+        self.0.get_ref().bytes
+    }
+
     pub(super) fn link(&mut self, path: &str, target: &[u8]) -> io::Result<()> {
         let mut link = header(EntryType::Symlink, 0o777, 0);
         if target.len() <= 100 {
