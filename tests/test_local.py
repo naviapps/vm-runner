@@ -986,13 +986,20 @@ class LocalTests(unittest.TestCase):
         (source / "program").write_bytes(b"captured executable")
         (source / "program").chmod(0o700)
         (source / "current").symlink_to("program")
+        long_target = "a" * 180
+        (source / long_target).write_bytes(b"long file")
+        (source / "long-link").symlink_to(long_target)
         (source / "receipt.json").write_bytes(b"{}")
         file_digest = hashlib.sha256(b"{}").hexdigest()
         with tempfile.TemporaryFile() as target:
             receipt = local.write_tart_trees(
                 target,
                 [
-                    {"root": str(source), "prefix": "output", "members": ["program", "current"]},
+                    {
+                        "root": str(source),
+                        "prefix": "output",
+                        "members": ["program", "current", "long-link", long_target],
+                    },
                     {"root": str(source), "prefix": "", "members": ["receipt.json"]},
                 ],
                 files=[
@@ -1015,6 +1022,8 @@ class LocalTests(unittest.TestCase):
                 {
                     "program": hashlib.sha256(b"captured executable").hexdigest(),
                     "current": "link:program",
+                    "long-link": f"link:{long_target}",
+                    long_target: hashlib.sha256(b"long file").hexdigest(),
                 },
                 {"receipt.json": file_digest},
             ],
@@ -1037,6 +1046,66 @@ class LocalTests(unittest.TestCase):
             self.assertEqual(archive.extractfile("receipt.json").read(), b"{}")
             self.assertEqual(archive.getmember("private/manifest.json").mode, 0o600)
             self.assertEqual(archive.extractfile("private/manifest.json").read(), b"{}")
+        payload = self.root / "payload.tar"
+        payload.write_bytes(data)
+        with local.stage_tart_source_archive(payload, expect_sha256=receipt["sha256"]) as staged:
+            self.assertEqual(local.read_tart_source_members(staged), receipt["members"])
+
+    def test_tart_reader_resolves_pax_names_and_reads_exact_ranges(self):
+        payload = self.root / "payload.tar"
+        name = '説明 "report"'
+        data = b"file contents"
+        with tarfile.open(payload, "w") as archive:
+            directory = tarfile.TarInfo("reports")
+            directory.type = tarfile.DIRTYPE
+            archive.addfile(directory)
+            file = tarfile.TarInfo(f"reports/{name}")
+            file.size = len(data)
+            file.pax_headers = {"mtime": "1.25", "size": str(file.size)}
+            archive.addfile(file, io.BytesIO(data))
+            link = tarfile.TarInfo("reports/current")
+            link.type = tarfile.SYMTYPE
+            link.linkname = name
+            archive.addfile(link)
+            archive.addfile(tarfile.TarInfo("manifest.json"))
+
+        with local.stage_tart_source_archive(payload) as staged:
+            members = local.read_tart_source_members(staged)
+            self.assertEqual(members["reports"], {"kind": "directory"})
+            self.assertEqual(
+                members["reports/current"],
+                {"kind": "symlink", "target": name, "destination": f"reports/{name}"},
+            )
+            file = members[f"reports/{name}"]
+            self.assertEqual(file["size"], len(data))
+            self.assertEqual(members["manifest.json"]["size"], 0)
+            with staged.open_verified() as stream:
+                stream.seek(file["offset"])
+                self.assertEqual(stream.read(file["size"]), data)
+
+    def test_tart_reader_rejects_corrupt_framing_and_unsupported_members(self):
+        payload = self.root / "payload.tar"
+        raw = archive_bytes([("data", b"x", tarfile.REGTYPE)])
+        compressed = io.BytesIO()
+        with tarfile.open(fileobj=compressed, mode="w:gz") as archive:
+            archive.addfile(tarfile.TarInfo("data"))
+        cases = [
+            (b"X" + raw[1:], "checksum"),
+            (raw[:513] + b"X" + raw[514:], "padding"),
+            (raw[:1536], "end marker"),
+            (raw + raw, "trailing bytes"),
+            (compressed.getvalue(), "uncompressed TAR"),
+            (archive_bytes([("hardlink", b"", tarfile.LNKTYPE)]), "ordinary files"),
+            (archive_bytes([("file", b"", tarfile.GNUTYPE_SPARSE)]), "ordinary files"),
+        ]
+        for data, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                payload.write_bytes(data)
+                with (
+                    local.stage_tart_source_archive(payload) as staged,
+                    self.assertRaisesRegex(ValueError, diagnostic),
+                ):
+                    local.read_tart_source_members(staged)
 
     def test_tart_collection_requires_the_host_companion_before_creating_the_vm(self):
         legacy = self.root / "legacy-helper"

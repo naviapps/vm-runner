@@ -129,7 +129,7 @@ def _archive_tool(*, timeout=5):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"13":
+    if result.returncode or result.stdout.strip() != b"14":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper
@@ -251,6 +251,24 @@ def _valid_tart_member(member, archive_size):
         case "directory":
             return True
     return False
+
+
+def read_tart_source_members(source: TartSourceArchive) -> dict:
+    """Index explicit members and file ranges in a sealed, uncompressed source TAR."""
+    if not isinstance(source, TartSourceArchive):
+        raise ValueError("Tart source member validation requires a sealed TartSourceArchive")
+    with source.open_verified() as stream:
+        result = _archive_tool().run(
+            ["--read-tart-source-members-v1"],
+            stdin=stream,
+            failure="Invalid Tart source archive",
+        )
+    members = json.loads(result.stdout)
+    if not isinstance(members, dict) or not all(
+        _valid_tart_member(member, source.size) for member in members.values()
+    ):
+        raise ValueError("Invalid Tart source archive member inventory")
+    return members
 
 
 def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=(), include_members=False):

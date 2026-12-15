@@ -351,6 +351,13 @@ Symbolic link entries include their literal `target` and fully resolved
 archive-relative `destination`. This option requires all link destinations to
 resolve to an emitted file or directory and includes only explicitly emitted
 members.
+Use `vm_runner.local.read_tart_source_members(archive)` to obtain the same
+`members` map from a sealed source TAR. It validates the member headers,
+paths, links, padding and end marker, seeking over ordinary file contents.
+It accepts uncompressed USTAR and GNU TAR with ordinary files, directories,
+symbolic links, GNU long names and local PAX path, linkpath and basic metadata.
+The file header and PAX size must agree. `archive.open_verified()` opens the
+sealed file for bounded reads of the recorded file ranges.
 An optional `prepare(session)` executes under the host lease before VM creation;
 returning `False` permits reuse of a caller-validated cache without booting a VM.
 Pass `guest_offline=True` to `execute_job` to apply the same Tart Ethernet isolation

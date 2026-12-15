@@ -198,7 +198,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("13");
+            println!("14");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -313,6 +313,17 @@ fn run() -> Check<()> {
                 limit,
             )?;
             writeln!(io::stderr().lock(), "{}", serde_json::to_string(&archive)?)?;
+            return Ok(());
+        }
+        Some("--read-tart-source-members-v1") => {
+            if arguments.count() != 1 {
+                return Err("--read-tart-source-members-v1 takes no arguments".into());
+            }
+            let input = File::from(rustix::io::dup(io::stdin())?);
+            let members = archive::tart_source::read(input)?;
+            let mut output = BufWriter::new(io::stdout().lock());
+            serde_json::to_writer(&mut output, &members)?;
+            output.flush()?;
             return Ok(());
         }
         Some("--validate-tart-paths-v1") => {

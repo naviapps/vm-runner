@@ -47,11 +47,11 @@ pub(crate) struct Archive {
     members: Option<Members>,
 }
 
-type Members = BTreeMap<String, Member>;
+pub(super) type Members = BTreeMap<String, Member>;
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Member {
+pub(super) enum Member {
     Directory,
     File { size: u64, offset: u64 },
     Symlink { target: String, destination: String },
@@ -91,6 +91,39 @@ fn link_destination(path: &str, members: &Members) -> Result<String> {
             _ => return Err(format!("Dangling Tart tree link: {path}").into()),
         }
     }
+}
+
+pub(super) fn resolve_links(members: &mut Members) -> Result<()> {
+    let mut bytes = 0;
+    let mut destinations = members
+        .iter()
+        .filter(|(_, entry)| matches!(entry, Member::Symlink { .. }))
+        .map(|(path, _)| {
+            let destination = link_destination(path, members)?;
+            bytes += destination.len() as u64;
+            if bytes > MAXIMUM_BYTES {
+                return Err("Tart tree link inventory exceeds size limit".into());
+            }
+            Ok((path.clone(), destination))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    for (path, entry) in members {
+        if let Member::Symlink { destination, .. } = entry {
+            *destination = destinations.remove(path).expect("resolved TAR link");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_link_target(target: &str) -> Result<()> {
+    if target.starts_with('/')
+        || target.contains(['\\', '\0'])
+        || target.split('/').any(|part| part == "..")
+        || target.split('/').all(|part| matches!(part, "" | "."))
+    {
+        return Err("Tart tree links require a relative target within the archive".into());
+    }
+    Ok(())
 }
 
 fn permission_bits(mode: impl Into<u32>) -> u32 {
@@ -169,13 +202,7 @@ fn write_link(
 ) -> Result<String> {
     let target = member.read_link("Tart tree link changed during capture")?;
     let literal = target.to_str()?;
-    if literal.starts_with('/')
-        || literal.contains('\\')
-        || literal.split('/').any(|part| part == "..")
-        || literal.split('/').all(|part| matches!(part, "" | "."))
-    {
-        return Err("Tart tree links require a relative target within the archive".into());
-    }
+    validate_link_target(literal)?;
     archive.link(path, target.as_bytes())?;
     Ok(literal.to_owned())
 }
@@ -265,16 +292,7 @@ pub(crate) fn write(input: impl Read, output: impl Write, limit: u64) -> Result<
         .map(|file| write_aliased_file(file, &mut paths, &mut archive, &mut members))
         .collect::<Result<_>>()?;
     if let Some(members) = &mut members {
-        let mut destinations = members
-            .iter()
-            .filter(|(_, entry)| matches!(entry, Member::Symlink { .. }))
-            .map(|(path, _)| Ok((path.clone(), link_destination(path, members)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        for (path, entry) in members {
-            if let Member::Symlink { destination, .. } = entry {
-                *destination = destinations.remove(path).expect("resolved TAR link");
-            }
-        }
+        resolve_links(members)?;
     }
     let (bytes, sha256) = archive.finish()?;
     Ok(Archive {

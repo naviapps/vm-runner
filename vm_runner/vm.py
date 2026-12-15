@@ -118,6 +118,21 @@ class TartSourceArchive:
             raise ValueError("Tart source archive or private directory changed after validation")
 
     @contextmanager
+    def open_verified(self):
+        """Open the sealed file and verify the descriptor before and after use."""
+        self.verify()
+        descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            before = os.fstat(descriptor)
+            if before.st_nlink != 1 or self._fingerprint(before) != self._identity[1:]:
+                raise ValueError("Opened Tart archive does not match the sealed file")
+            yield stream
+            after = os.fstat(descriptor)
+            if after.st_ctime_ns != before.st_ctime_ns or after.st_nlink != 1:
+                raise ValueError("Opened Tart archive changed during use")
+        self.verify()
+
+    @contextmanager
     def publish_in(self, directory):
         self.verify()
         _empty_source_share(directory)
