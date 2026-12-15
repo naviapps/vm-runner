@@ -557,8 +557,10 @@ Windows session methods:
   the caller's ZIP into a private file and validate it before transfer. When
   the caller created a fresh ZIP in a private directory for the job,
   `vm_runner.local_windows.prepare_owned_source_archive(path)` opens and
-  validates it in place. Inside that context, inspect the returned ZIP and pass
-  its prepared source to `upload_archive`. The prepared source provides
+  validates it in place. Pass `read_members=` with the exact archive-relative
+  file names needed for preflight. The context yields a dictionary of those
+  names to bytes and the prepared source. With no selections the dictionary is
+  empty. Pass the prepared source to `upload_archive` inside the context. It provides
   `size` and `sha256` for provenance and `verify()` to check file identity before
   reusing the retained path. See [Windows source transfer](WINDOWS-TRANSPORT.md#source-transfer)
   for archive limits, ownership checks and bounded recovery.

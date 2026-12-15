@@ -67,6 +67,13 @@ checks the recorded range against the same bytes. Extraction claims the ZIP
 once and requires every range to be complete. The guest independently checks
 the SHA-256, byte count and ZIP members before writing to the workspace.
 
+For a caller-owned local ZIP, `prepare_owned_source_archive` uses the same open
+private file for validation, SHA-256 and upload. It can read up to 64 exact
+archive-relative paths supplied in `read_members`, with at most 16 KiB of UTF-8
+path names in total. Selected members must be regular Stored or Deflated files.
+The Rust companion checks their declared lengths and checksums before returning
+up to 4 MiB of combined member bytes.
+
 Workspace initialization permits at most three creation submissions. After
 exit 255, read-only inspection can acknowledge a complete empty workspace or
 prove both exact directories absent, which permits another creation attempt.

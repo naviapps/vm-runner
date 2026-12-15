@@ -29,6 +29,9 @@ type Digests = HashMap<String, (u64, String)>;
 
 pub(super) const MAXIMUM_BYTES: u64 = 64 * 1024 * 1024;
 const MAXIMUM_ZIP_ENTRIES: usize = 100_000;
+const MAXIMUM_SELECTED_ZIP_BYTES: usize = 4 * 1024 * 1024;
+const MAXIMUM_SELECTED_ZIP_NAMES: usize = 64;
+const MAXIMUM_SELECTED_ZIP_NAME_BYTES: usize = 16 * 1024;
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -629,7 +632,7 @@ fn visit_windows_zip<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     maximum_bytes: u64,
     invalid: impl Fn(zip::result::ZipError) -> String,
-    mut visit: impl FnMut(usize, &str, bool, zip::CompressionMethod) -> Result<()>,
+    mut visit: impl FnMut(usize, &str, bool, &zip::read::ZipFile<'_, R>) -> Result<()>,
 ) -> Result<()> {
     if archive.has_duplicate_names() {
         return Err("Duplicate Windows source archive path".into());
@@ -663,7 +666,7 @@ fn visit_windows_zip<R: Read + Seek>(
             .checked_add(entry.size())
             .filter(|&bytes| bytes <= maximum_bytes)
             .ok_or("Expanded source archive exceeds size limit")?;
-        visit(index, name, directory, entry.compression())?;
+        visit(index, name, directory, &entry)?;
     }
     Ok(())
 }
@@ -673,28 +676,131 @@ pub(super) fn validate_source_zip(
     maximum_bytes: u64,
     reserved: &[String],
 ) -> Result<()> {
-    let metadata = file.metadata()?;
+    check_source_zip_size(&file.metadata()?, maximum_bytes)?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(invalid_source_zip)?;
+    visit_source_zip(&mut archive, maximum_bytes, reserved, |_, _, _, _| Ok(()))
+}
+
+fn check_source_zip_size(metadata: &Metadata, maximum_bytes: u64) -> Result<()> {
     if !metadata.is_file() || metadata.len() == 0 {
         return Err("Expected an ordinary source ZIP".into());
     }
     if metadata.len() > maximum_bytes {
         return Err("Source archive exceeds size limit".into());
     }
-    let invalid = |error| format!("Invalid source ZIP: {error}");
-    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(invalid)?;
-    visit_windows_zip(&mut archive, maximum_bytes, invalid, |_, name, _, _| {
-        let root = name
-            .split('/')
-            .next()
-            .expect("validated relative member path");
-        if reserved
-            .iter()
-            .any(|reserved| case_fold(root.chars()).eq(reserved.chars()))
-        {
-            return Err("Source archive collides with a workspace ownership record".into());
+    Ok(())
+}
+
+fn invalid_source_zip(error: impl std::fmt::Display) -> String {
+    format!("Invalid source ZIP: {error}")
+}
+
+fn visit_source_zip<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    maximum_bytes: u64,
+    reserved: &[String],
+    mut visit: impl FnMut(usize, &str, bool, &zip::read::ZipFile<'_, R>) -> Result<()>,
+) -> Result<()> {
+    visit_windows_zip(
+        archive,
+        maximum_bytes,
+        invalid_source_zip,
+        |index, name, directory, entry| {
+            let root = name
+                .split('/')
+                .next()
+                .expect("validated relative member path");
+            if reserved
+                .iter()
+                .any(|reserved| case_fold(root.chars()).eq(reserved.chars()))
+            {
+                return Err("Source archive collides with a workspace ownership record".into());
+            }
+            visit(index, name, directory, entry)
+        },
+    )
+}
+
+pub(super) fn prepare_source_zip(
+    file: File,
+    maximum_bytes: u64,
+    reserved: &[String],
+    requested: &[String],
+    mut output: impl Write,
+) -> Result<Value> {
+    if requested.len() > MAXIMUM_SELECTED_ZIP_NAMES
+        || requested.iter().map(String::len).sum::<usize>() > MAXIMUM_SELECTED_ZIP_NAME_BYTES
+    {
+        return Err("Source ZIP member selection exceeds size limit".into());
+    }
+    let mut selected = HashMap::with_capacity(requested.len());
+    for name in requested {
+        let _ = exact_parts(name)
+            .map_err(|_| "Source ZIP selections require exact relative POSIX paths")?;
+        if selected.insert(name.as_str(), None).is_some() {
+            return Err("Select distinct source ZIP files".into());
         }
-        Ok(())
-    })
+    }
+
+    let before = file.metadata()?;
+    check_source_zip_size(&before, maximum_bytes)?;
+    let mut archive = ZipArchive::new(BufReader::new(&file)).map_err(invalid_source_zip)?;
+    visit_source_zip(
+        &mut archive,
+        maximum_bytes,
+        reserved,
+        |index, name, directory, entry| {
+            if let Some(selected) = selected.get_mut(name) {
+                let attributes = entry.external_attributes();
+                // DOS directory and volume-label bits can describe a non-file without a slash.
+                if directory || attributes & 0x18 != 0 || (attributes >> 16) & 0o170000 == 0o040000
+                {
+                    return Err(format!("Expected a regular source ZIP member: {name}").into());
+                }
+                if !matches!(
+                    entry.compression(),
+                    zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+                ) {
+                    return Err(format!("Unsupported source ZIP compression: {name}").into());
+                }
+                *selected = Some(index);
+            }
+            Ok(())
+        },
+    )?;
+
+    let mut members = Vec::with_capacity(requested.len());
+    let mut remaining = MAXIMUM_SELECTED_ZIP_BYTES;
+    for name in requested {
+        let index = selected[name.as_str()]
+            .ok_or_else(|| format!("Requested source ZIP member is missing: {name}"))?;
+        let mut entry = archive.by_index(index).map_err(invalid_source_zip)?;
+        let size = usize::try_from(entry.size())?;
+        remaining = remaining
+            .checked_sub(size)
+            .ok_or("Selected source ZIP members exceed size limit")?;
+        let mut data = vec![0; size];
+        entry.read_exact(&mut data).map_err(invalid_source_zip)?;
+        // The ZIP reader checks CRC when read to EOF. A further byte also detects an oversized entry.
+        if entry.read(&mut [0]).map_err(invalid_source_zip)? != 0 {
+            return Err("Invalid source ZIP: selected member exceeds its declared size".into());
+        }
+        members.push(data);
+    }
+
+    let mut reader = archive.into_inner();
+    reader.rewind()?;
+    let size = before.len();
+    let digest = DigestReader::new(&mut reader, size).finish()?;
+    if file_identity(&file.metadata()?) != file_identity(&before) {
+        return Err("Owned Windows source archive changed after opening".into());
+    }
+
+    for member in &members {
+        output.write_all(member)?;
+    }
+    let sizes: Vec<_> = members.iter().map(Vec::len).collect();
+    Ok(json!({ "bytes": size, "sha256": digest, "sizes": sizes }))
 }
 
 fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) -> Result<Digests> {
@@ -705,13 +811,13 @@ fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) 
         &mut archive,
         MAXIMUM_BYTES,
         invalid,
-        |index, name, directory, compression| {
+        |index, name, directory, entry| {
             if requested.contains(name) {
                 if directory {
                     return Err("Expected a regular Windows artifact member".into());
                 }
                 if !matches!(
-                    compression,
+                    entry.compression(),
                     zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
                 ) {
                     return Err("Unsupported retained Windows artifact compression".into());

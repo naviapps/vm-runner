@@ -4,6 +4,7 @@ import io
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -191,15 +192,11 @@ class WindowsSessionTests(unittest.TestCase):
         expected = self.payload.read_bytes()
         with (
             patch.object(local_windows.tempfile, "TemporaryFile", side_effect=AssertionError),
-            patch.object(
-                local_windows, "copy_with_digest", wraps=local_windows.copy_with_digest
-            ) as digest,
-            local_windows.prepare_owned_source_archive(self.payload) as (archive, source),
+            local_windows.prepare_owned_source_archive(self.payload) as (members, source),
         ):
             self.assertTrue(os.path.samestat(self.payload.stat(), os.fstat(source.stream.fileno())))
-            self.assertEqual(archive.namelist(), zipfile.ZipFile(io.BytesIO(expected)).namelist())
+            self.assertEqual(members, {})
             self.session.upload_archive(source)
-            digest.assert_called_once_with(source.stream, None, maximum_bytes=MAXIMUM_BYTES)
 
         specifications = [
             json.loads(call.kwargs["input"])
@@ -216,6 +213,93 @@ class WindowsSessionTests(unittest.TestCase):
                 "complete": True,
             },
         )
+
+    def test_owned_source_archive_reads_only_the_exact_requested_members(self):
+        with zipfile.ZipFile(self.payload, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("dir/日本語.txt", b"deflated\0\x80")
+            archive.writestr("stored", b"stored bytes", compress_type=zipfile.ZIP_STORED)
+            archive.writestr("empty", b"")
+            archive.writestr("ignored", b"unused bytes")
+        self.payload.chmod(0o600)
+        requested = ("empty", "stored", "dir/日本語.txt")
+        with local_windows.prepare_owned_source_archive(self.payload, read_members=requested) as (
+            members,
+            source,
+        ):
+            self.assertEqual(
+                members,
+                {"empty": b"", "stored": b"stored bytes", "dir/日本語.txt": b"deflated\0\x80"},
+            )
+            self.assertEqual(source.sha256, hashlib.sha256(self.payload.read_bytes()).hexdigest())
+
+    def test_owned_source_archive_rejects_invalid_member_selection(self):
+        with zipfile.ZipFile(self.payload, "w") as archive:
+            archive.writestr("ordinary", b"fixture")
+            archive.writestr("dir/", b"")
+            directory = zipfile.ZipInfo("directory-without-slash")
+            directory.external_attr = stat.S_IFDIR << 16
+            archive.writestr(directory, b"")
+            label = zipfile.ZipInfo("label")
+            label.create_system = 0
+            label.external_attr = 0x08
+            archive.writestr(label, b"")
+            archive.writestr("bzip2", b"other compression", compress_type=zipfile.ZIP_BZIP2)
+        self.payload.chmod(0o600)
+        for names, diagnostic in (
+            (("ordinary", "missing"), "member is missing"),
+            (("Ordinary",), "member is missing"),
+            (("./ordinary",), "exact relative POSIX paths"),
+            (("ordinary", "ordinary"), "distinct source ZIP files"),
+            (("dir",), "regular source ZIP member"),
+            (("directory-without-slash",), "regular source ZIP member"),
+            (("label",), "regular source ZIP member"),
+            (("bzip2",), "Unsupported source ZIP compression"),
+            (("name",) * 65, "selection exceeds size limit"),
+            (("a" * (16 * 1024 + 1),), "selection exceeds size limit"),
+        ):
+            with (
+                self.subTest(names=tuple(name[:40] for name in names)),
+                self.assertRaisesRegex(ValueError, diagnostic),
+                local_windows.prepare_owned_source_archive(self.payload, read_members=names),
+            ):
+                self.fail("Invalid member selection passed preflight")
+
+    def test_owned_source_archive_limits_combined_selected_bytes(self):
+        limit = 4 * 1024 * 1024
+        write_zip(self.payload, [("a", b"a" * limit), ("b", b"b")])
+        self.payload.chmod(0o600)
+        with local_windows.prepare_owned_source_archive(self.payload, read_members=("a",)) as (
+            members,
+            _,
+        ):
+            self.assertEqual(members, {"a": b"a" * limit})
+        with (
+            self.assertRaisesRegex(ValueError, "Selected source ZIP members exceed size limit"),
+            local_windows.prepare_owned_source_archive(self.payload, read_members=("b", "a")),
+        ):
+            self.fail("Oversized selection passed preflight")
+
+    def test_owned_source_archive_checks_selected_crc_and_exact_size(self):
+        selected = "member"
+        write_zip(self.payload, [(selected, b"fixture")])
+        self.payload.chmod(0o600)
+        raw = self.payload.read_bytes()
+        central = raw.index(b"PK\x01\x02")
+        for local_offset, central_offset, value, diagnostic in (
+            (14, 16, 0, "Invalid checksum"),
+            (22, 24, 6, "Invalid source ZIP"),
+            (22, 24, 8, "Invalid source ZIP"),
+        ):
+            data = bytearray(raw)
+            struct.pack_into("<I", data, local_offset, value)
+            struct.pack_into("<I", data, central + central_offset, value)
+            self.payload.write_bytes(data)
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, diagnostic),
+                local_windows.prepare_owned_source_archive(self.payload, read_members=(selected,)),
+            ):
+                self.fail("Corrupt source ZIP passed preflight")
 
     def test_owned_source_archive_rejects_path_replacement_before_guest_use(self):
         self.payload.chmod(0o600)

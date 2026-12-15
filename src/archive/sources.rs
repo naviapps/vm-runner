@@ -128,23 +128,18 @@ pub(crate) fn read(
     let invalid = |error| format!("Invalid source ZIP: {error}");
     let mut archive = ZipArchive::new(BufReader::new(archive)).map_err(invalid)?;
     let mut members = HashSet::new();
-    visit_windows_zip(
-        &mut archive,
-        limit,
-        invalid,
-        |_, name, directory, compression| {
-            if directory
-                || !matches!(
-                    compression,
-                    CompressionMethod::Stored | CompressionMethod::Deflated
-                )
-            {
-                return Err("Unsupported source ZIP member".into());
-            }
-            members.insert(name.to_owned());
-            Ok(())
-        },
-    )?;
+    visit_windows_zip(&mut archive, limit, invalid, |_, name, directory, entry| {
+        if directory
+            || !matches!(
+                entry.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            )
+        {
+            return Err("Unsupported source ZIP member".into());
+        }
+        members.insert(name.to_owned());
+        Ok(())
+    })?;
     let manifest: Vec<Pack> = {
         let mut entry = archive
             .by_name(MANIFEST)
