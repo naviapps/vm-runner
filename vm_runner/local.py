@@ -129,7 +129,7 @@ def _archive_tool(*, timeout=5):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"8":
+    if result.returncode or result.stdout.strip() != b"9":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper

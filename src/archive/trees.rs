@@ -199,39 +199,14 @@ pub(crate) fn write(input: impl Read, output: impl Write, limit: u64) -> Result<
 mod tests {
     use super::*;
     use crate::archive::hex_digest;
+    use crate::archive::test_support::TestRoot;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::fs;
     use std::io::{self, Cursor};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    struct TestRoot(PathBuf);
-
-    impl TestRoot {
-        fn new() -> Self {
-            static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
-            let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "vm-runner-tar-test-{}-{stamp}-{sequence}",
-                std::process::id(),
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path.canonicalize().unwrap())
-        }
-    }
-
-    impl Drop for TestRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn tree(root: &Path, prefix: &str, members: &[&str]) -> Value {
         json!({"root": root, "prefix": prefix, "members": members})
@@ -243,55 +218,6 @@ mod tests {
 
     fn digest(bytes: &[u8]) -> String {
         hex_digest(&Sha256::digest(bytes))
-    }
-
-    #[test]
-    fn workspace_rejects_same_bytes_replacement_during_streaming() {
-        struct ReplaceOnFileHeader<'a>(Option<(&'a Path, &'a Path)>);
-
-        impl Write for ReplaceOnFileHeader<'_> {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if (bytes.starts_with(b"source/body.txt\0") || bytes.starts_with(b"PK\x03\x04"))
-                    && let Some((original, replacement)) = self.0.take()
-                {
-                    fs::rename(replacement, original)?;
-                }
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let root = TestRoot::new();
-        let metadata = root.0.metadata().unwrap();
-        let original = root.0.join("body.txt");
-        let replacement = root.0.join("replacement");
-        let plan = json!({
-            "root": (metadata.dev(), metadata.ino()),
-            "files": {"body.txt": {"bytes": 4, "sha256": digest(b"data"), "mode": "100644"}},
-            "missing": [],
-            "selection": "{\"version\":1,\"files\":[\"body.txt\"]}\n",
-        });
-        for format in ["tar", "zip"] {
-            fs::write(&original, b"data").unwrap();
-            fs::write(&replacement, b"data").unwrap();
-            let mut output = ReplaceOnFileHeader(Some((&original, &replacement)));
-            let error = crate::archive::workspace::write(
-                &root.0,
-                plan.to_string().as_bytes(),
-                &mut output,
-                64 * 1024,
-                format,
-            )
-            .unwrap_err();
-            assert!(output.0.is_none(), "{format}: did not replace the file");
-            assert!(
-                error.to_string().contains("file metadata changed"),
-                "{format}: {error}"
-            );
-        }
     }
 
     fn alias(source: &Path, name: &str, sha256: &str) -> Value {

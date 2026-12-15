@@ -1,11 +1,12 @@
 import hashlib
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from vm_runner import workspace, workspace_source
+from vm_runner import workspace_source
 
 
 @unittest.skipUnless(os.name == "posix", "The selected source guard uses POSIX directory FDs")
@@ -27,11 +28,13 @@ class SelectedSourceTests(unittest.TestCase):
                 records[name] = workspace_source._read(descriptor, name, 1024, "sha1")
         finally:
             os.close(descriptor)
-        self.selection = self.root / workspace.SOURCE_FILES_NAME
-        self.selection.write_bytes(workspace._source_files_manifest(records, []))
+        self.selection = self.root / workspace_source.SOURCE_FILES_NAME
+        self.selection.write_text(
+            json.dumps({"version": 1, "files": sorted(records)}, separators=(",", ":")) + "\n"
+        )
         self.arguments = {
             "commit": "a" * 40,
-            "content_sha256": workspace._digest(records),
+            "content_sha256": workspace_source._digest(records),
             "selection_sha256": hashlib.sha256(self.selection.read_bytes()).hexdigest(),
             "maximum_bytes": sum(row["bytes"] for row in records.values()),
         }

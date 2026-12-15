@@ -166,7 +166,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("8");
+            println!("9");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -194,12 +194,12 @@ fn run() -> Check<()> {
             )?;
             return Ok(());
         }
-        Some("--capture-workspace-v2") => {
+        Some("--snapshot-workspace-v3") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [source, limit] = args.as_slice() else {
-                return Err("--capture-workspace-v2 requires SOURCE MAXIMUM_BYTES".into());
+                return Err("--snapshot-workspace-v3 requires SOURCE MAXIMUM_BYTES".into());
             };
-            let captured = archive::workspace::capture(
+            let captured = archive::workspace::snapshot(
                 Path::new(source),
                 io::stdin().lock(),
                 workspace_limit(limit)?,
@@ -209,30 +209,19 @@ fn run() -> Check<()> {
             output.flush()?;
             return Ok(());
         }
-        Some("--verify-workspace-state-v1") => {
-            let args: Vec<_> = arguments.skip(1).collect();
-            let [source] = args.as_slice() else {
-                return Err("--verify-workspace-state-v1 requires SOURCE".into());
-            };
-            return archive::workspace::verify_state(Path::new(source), io::stdin().lock());
-        }
-        Some("--write-workspace-v1") => {
+        Some("--prepare-workspace-v3") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [source, limit, format] = args.as_slice() else {
-                return Err("--write-workspace-v1 requires SOURCE MAXIMUM_BYTES tar|zip".into());
+                return Err("--prepare-workspace-v3 requires SOURCE MAXIMUM_BYTES tar|zip".into());
             };
-            let (bytes, sha256) = archive::workspace::write(
+            let receipt = archive::workspace::prepare(
                 Path::new(source),
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),
                 workspace_limit(limit)?,
                 format.to_str().ok_or("Invalid workspace archive format")?,
             )?;
-            writeln!(
-                io::stderr().lock(),
-                "{}",
-                serde_json::json!({ "bytes": bytes, "sha256": sha256 })
-            )?;
+            writeln!(io::stderr().lock(), "{receipt}")?;
             return Ok(());
         }
         Some("--write-tart-trees-v1") => {

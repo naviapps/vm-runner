@@ -31,13 +31,7 @@ from .local_windows import _ValidatedSource
 from .sources import manifest_path, read_pins, validate_pinned_archive
 from .tart import Tart
 from .vm import DEFAULT_JOB_TIMEOUT
-from .workspace_source import (
-    MAXIMUM_SOURCE_FILES_BYTES,
-    SOURCE_FILES_NAME,
-    _check_links,
-    _digest,
-    _identity,
-)
+from .workspace_source import _identity
 
 MAXIMUM_COMMAND_TIMEOUT = 86400
 SOURCE_BYTES_RANGE = f"1..{MAXIMUM_BYTES} bytes ({MAXIMUM_BYTES // (1024 * 1024)} MiB maximum)"
@@ -61,50 +55,6 @@ def _root_identity(info):
     return info.st_dev, info.st_ino
 
 
-def _capture(root, maximum_bytes, root_identity, companion, *, confirmation_state=None):
-    result = companion.run(
-        ["--capture-workspace-v2", root, str(maximum_bytes)],
-        input=json.dumps({"root": root_identity, "boundary": confirmation_state}).encode(),
-        failure="Workspace source capture failed",
-    )
-    captured = json.loads(result.stdout)
-    boundary = captured.pop("boundary")
-    return {
-        "commit": boundary["commit"],
-        "indexSha256": boundary["indexSha256"],
-        "tracked": list(boundary["indexEntries"]),
-        "indexEntries": boundary["indexEntries"],
-        "untracked": boundary["untracked"],
-        **captured,
-    }, boundary
-
-
-def _source_provenance(provenance):
-    files = provenance["files"]
-    _check_links(files)
-    provenance["contentSha256"] = _digest(files)
-    return provenance
-
-
-def _verified_capture(root, maximum_bytes):
-    root_identity = _root_identity(root.lstat())
-    companion = local._archive_tool()
-    provenance, boundary = _capture(root, maximum_bytes, root_identity, companion)
-    # Each scan rechecks Git metadata. They share the observation between them.
-    confirmation, _ = _capture(
-        root, maximum_bytes, root_identity, companion, confirmation_state=boundary
-    )
-    # Compare physical member data. The Git blob ID derives from the same bytes and size.
-    for key in ("indexDirty", "dirty"):
-        confirmation[key] = provenance[key]
-    for name, record in confirmation["files"].items():
-        if name in provenance["files"]:
-            record["gitBlob"] = provenance["files"][name]["gitBlob"]
-    if provenance != confirmation:
-        raise ValueError("Source changed while snapshotting; retry with a stable workspace")
-    return _source_provenance(provenance)
-
-
 def _require_workspace_root(root):
     root_error = "Select the root of a Git worktree (the directory containing .git)"
     try:
@@ -115,48 +65,18 @@ def _require_workspace_root(root):
         raise WorkspacePathError(error.errno, error.strerror, error.filename) from error
 
 
-def _source_files_manifest(files, omitted):
-    selection = {"version": 1, "files": sorted(files.keys() - set(omitted))}
-    data = bytearray()
-    for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(selection):
-        encoded = chunk.encode("utf-8")
-        if len(data) + len(encoded) + 1 > MAXIMUM_SOURCE_FILES_BYTES:
-            raise ValueError("Source file selection exceeds size limit")
-        data.extend(encoded)
-    data.append(10)
-    return bytes(data)
-
-
 def snapshot_workspace(workspace, *, maximum_bytes=MAXIMUM_BYTES):
     """Read the source identity that direct Tart verification would capture."""
     if type(maximum_bytes) is not int or not 1 <= maximum_bytes <= MAXIMUM_BYTES:
         raise ValueError("An explicit bounded source size is required")
     root = Path(workspace).resolve(strict=True)
     _require_workspace_root(root)
-    return _snapshot_summary(_verified_capture(root, maximum_bytes))
-
-
-def _selection_summary(selection):
-    return {
-        "file": SOURCE_FILES_NAME,
-        "sha256": hashlib.sha256(selection).hexdigest(),
-        "bytes": len(selection),
-    }
-
-
-def _snapshot_summary(provenance, *, selection_record=None):
-    files = provenance["files"]
-    if selection_record is None:
-        selection_record = _selection_summary(_source_files_manifest(files, []))
-    summary = {
-        "commit": provenance["commit"],
-        "dirty": provenance["dirty"],
-        "contentSha256": provenance["contentSha256"],
-        "fileCount": len(files),
-        "sourceBytes": provenance["bytes"],
-        "sourceFiles": selection_record,
-    }
-    return dict(summary, snapshotSha256=_digest(summary))
+    result = local._archive_tool().run(
+        ["--snapshot-workspace-v3", root, str(maximum_bytes)],
+        input=json.dumps({"root": _root_identity(root.lstat())}).encode(),
+        failure="Workspace source capture failed",
+    )
+    return json.loads(result.stdout)
 
 
 def _capture_command_input(path, destination, maximum_bytes):
@@ -195,42 +115,21 @@ def _capture_command_input(path, destination, maximum_bytes):
     return {"bytes": size, "sha256": digest}
 
 
-def _windows_omitted_links(files):
-    omitted = []
-    for name, info in sorted(files.items()):
-        if "link" in info:
-            if not any(part.endswith(".framework") for part in PurePosixPath(name).parts[:-1]):
-                raise ValueError("Windows source links outside macOS frameworks are unsupported")
-            omitted.append(name)
-    return omitted
-
-
 def _payload(root, archive_file, maximum_bytes, request, archive_format, companion):
     result = companion.run(
-        ["--write-workspace-v1", root, str(maximum_bytes), archive_format],
+        ["--prepare-workspace-v3", root, str(maximum_bytes), archive_format],
         input=json.dumps(request, ensure_ascii=False).encode(),
         stdout=archive_file,
         failure="Workspace source archive creation failed",
     )
-    receipt = json.loads(result.stderr)
-    size, digest = receipt["bytes"], receipt["sha256"]
+    provenance = json.loads(result.stderr)
+    size = provenance["archive"]["bytes"]
     if size != os.fstat(archive_file.fileno()).st_size:
         raise ValueError("Workspace source archive size differs from its receipt")
     if size > maximum_bytes:
         raise ValueError("Source archive exceeds size limit")
     archive_file.seek(0)
-    return size, digest
-
-
-def _captured_pins(root, source_manifest, files):
-    path = manifest_path(os.fspath(source_manifest)).as_posix()
-    record = files.get(path)
-    if record is None or "link" in record:
-        raise ValueError("Source manifest must be a selected regular file")
-    data = read_pins(root, path)
-    if len(data) != record["bytes"] or hashlib.sha256(data).hexdigest() != record["sha256"]:
-        raise ValueError("Source manifest changed after capturing source")
-    return data
+    return provenance
 
 
 def verify_workspace(
@@ -351,69 +250,29 @@ def verify_workspace(
             if guest_stdin is not None
             else None
         )
-        root_identity = _root_identity(root.lstat())
-        companion = local._archive_tool()
-        provenance, boundary = _capture(root, maximum_bytes, root_identity, companion)
-        provenance = _source_provenance(provenance)
-        if (
-            expect_content_sha256 is not None
-            and provenance["contentSha256"] != expect_content_sha256
-        ):
-            raise ValueError(
-                f"Workspace content SHA-256 differs: expected {expect_content_sha256}, "
-                f"captured {provenance['contentSha256']}. "
-                "Use workspace.source.contentSha256 from the lease receipt."
-            )
-        files = provenance["files"]
-        omitted = _windows_omitted_links(files) if windows else []
-        selection = _source_files_manifest(files, omitted)
-        selection_record = _selection_summary(selection)
-        snapshot_sha256 = None
-        if not windows:
-            snapshot_sha256 = _snapshot_summary(provenance, selection_record=selection_record)[
-                "snapshotSha256"
-            ]
-            if expect_snapshot_sha256 is not None and snapshot_sha256 != expect_snapshot_sha256:
-                raise ValueError(
-                    f"Workspace snapshot SHA-256 differs: expected {expect_snapshot_sha256}, "
-                    f"captured {snapshot_sha256}. "
-                    "Use workspace.source.snapshotSha256 from the lease receipt."
-                )
-        provenance["fingerprint"] = _digest(provenance)
-        if snapshot_sha256 is not None:
-            provenance["snapshotSha256"] = snapshot_sha256
-        pin_bytes = _captured_pins(root, source_manifest, files) if sources is not None else None
+        request = {
+            "root": _root_identity(root.lstat()),
+            "expectContentSha256": expect_content_sha256,
+            "expectSnapshotSha256": expect_snapshot_sha256,
+        }
+        pin_bytes = None
+        if sources is not None:
+            pin_path = manifest_path(os.fspath(source_manifest)).as_posix()
+            pin_bytes = read_pins(root, pin_path)
+            request["pins"] = {
+                "name": pin_path,
+                "bytes": len(pin_bytes),
+                "sha256": hashlib.sha256(pin_bytes).hexdigest(),
+            }
         # Keep one private archive for generation, validation and transfer.
         # The companion writes to its unbuffered descriptor.
         archive = resources.enter_context(tempfile.TemporaryFile(dir=staging, buffering=0))
         archive_format = "zip" if windows else "tar"
-        payload_size, payload_hash = _payload(
-            root,
-            archive,
-            maximum_bytes,
-            {
-                "root": root_identity,
-                "files": files,
-                "missing": provenance["missing"],
-                "selection": selection.decode(),
-            },
-            archive_format,
-            companion,
-        )
-        companion.run(
-            ["--verify-workspace-state-v1", root],
-            input=json.dumps({"root": root_identity, "boundary": boundary}).encode(),
-            failure="Git selection or source directory changed while capturing source",
-        )
-        # This is fixed selection metadata, not source bytes or a later content attestation.
-        provenance["sourceFiles"] = selection_record
-        selection_hash = selection_record["sha256"]
-        provenance["archive"] = {
-            "sha256": payload_hash,
-            "bytes": payload_size,
-            "format": archive_format,
-            "omittedLinks": omitted,
-        }
+        companion = local._archive_tool()
+        provenance = _payload(root, archive, maximum_bytes, request, archive_format, companion)
+        selection = provenance["sourceFiles"]
+        payload_size = provenance["archive"]["bytes"]
+        payload_hash = provenance["archive"]["sha256"]
         context = {
             "kind": "direct-workspace",
             "profile": profile,
@@ -499,8 +358,8 @@ def verify_workspace(
                         "VM_RUNNER_ARTIFACTS_DIR": artifacts,
                         "VM_RUNNER_SOURCE_COMMIT": provenance["commit"],
                         "VM_RUNNER_SOURCE_FINGERPRINT": provenance["contentSha256"],
-                        "VM_RUNNER_SOURCE_FILES": str(path_type(guest) / SOURCE_FILES_NAME),
-                        "VM_RUNNER_SOURCE_FILES_SHA256": selection_hash,
+                        "VM_RUNNER_SOURCE_FILES": str(path_type(guest) / selection["file"]),
+                        "VM_RUNNER_SOURCE_FILES_SHA256": selection["sha256"],
                         "VM_RUNNER_SOURCE_MANIFEST": (
                             str(path_type(directory) / "sources/manifest.json")
                             if sources is not None

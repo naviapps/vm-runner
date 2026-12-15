@@ -717,3 +717,36 @@ pub(super) fn verify(
         verified,
     ))
 }
+
+#[cfg(test)]
+mod test_support {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub(super) struct TestRoot(pub PathBuf);
+
+    impl TestRoot {
+        pub(super) fn new() -> Self {
+            static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
+            let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "vm-runner-archive-test-{}-{stamp}-{sequence}",
+                std::process::id(),
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}

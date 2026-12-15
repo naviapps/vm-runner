@@ -99,11 +99,11 @@ python3 -m vm_runner --config local.toml verify-workspace macos-26 \
 The runner compares that digest with its fresh capture before packaging or
 acquiring the lease. The preview's byte limit applies to captured source files.
 The run also checks the archive and VM profile.
-Before acquiring the lease, the Rust companion reads the selected files directly
-from the workspace and writes one checksummed archive, a TAR for Tart or a ZIP
-for Parallels. It checks file bytes, permissions, links, missing tracked files and
-selection metadata against the capture. The runner checks Git and index state
-again before handing the archive to the VM transport.
+Before acquiring the lease, the Rust companion captures and validates the
+selection, creates its manifest and writes one checksummed archive, a TAR for
+Tart or a ZIP for Parallels. Packaging rechecks bytes, permissions, links and
+missing tracked files against the capture. The companion checks Git and index
+state again before returning the archive and its provenance to the runner.
 Creating the guest artifacts directory shares the guest command's timeout.
 
 For a repeat run, use `workspace.source.snapshotSha256` from a trusted, finished

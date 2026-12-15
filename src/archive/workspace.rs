@@ -3,19 +3,22 @@
 use super::workspace_git as git;
 use super::writer::{TarWriter, ZipWriter};
 use super::{
-    Kind, MAXIMUM_BYTES, MAXIMUM_ZIP_ENTRIES, Paths, Result, SourceMember, case_fold, exact_parts,
-    hex_digest, open_root,
+    Kind, MAXIMUM_ZIP_ENTRIES, Paths, Result, SourceMember, case_fold, exact_parts, hex_digest,
+    open_root,
 };
 use rustix::fs::{Dir, FileType};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+const SELECTION_LIMIT: usize = 16 * 1024 * 1024;
 const SELECTION_NAME: &str = ".vm-runner-source-files.json";
 const WINDOWS_RESERVED_ROOTS: &[&str] = &[
     "lease.json",
@@ -23,15 +26,7 @@ const WINDOWS_RESERVED_ROOTS: &[&str] = &[
     ".source-upload.json.pending",
 ];
 
-#[derive(Deserialize)]
-struct Request {
-    root: (u64, u64),
-    files: BTreeMap<String, CapturedMember>,
-    missing: Vec<String>,
-    selection: String,
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 struct CapturedMember {
     bytes: u64,
     sha256: String,
@@ -48,16 +43,23 @@ pub(super) enum GitFormat {
 }
 
 #[derive(Deserialize)]
-struct CaptureRequest {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Request {
     root: (u64, u64),
-    boundary: Option<git::Selection>,
+    expect_content_sha256: Option<String>,
+    expect_snapshot_sha256: Option<String>,
+    pins: Option<PinFile>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Observation {
+#[derive(Deserialize)]
+struct PinFile {
+    name: String,
+    bytes: u64,
+    sha256: String,
+}
+
+struct Observation {
     boundary: git::Selection,
-    #[serde(flatten)]
     capture: Capture,
     dirty: bool,
     index_dirty: bool,
@@ -71,17 +73,11 @@ struct CaptureRecord {
     git_blob: Option<String>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct Capture {
     files: BTreeMap<String, CaptureRecord>,
     missing: Vec<String>,
     bytes: u64,
-}
-
-#[derive(Deserialize)]
-struct Selection {
-    version: u8,
-    files: Vec<String>,
 }
 
 enum WorkspaceArchive<W: Write> {
@@ -191,11 +187,12 @@ fn write_file(
     Ok(())
 }
 
-fn read_inventory<T: serde::de::DeserializeOwned>(input: impl Read) -> Result<T> {
+fn read_request(input: impl Read) -> Result<Request> {
+    const REQUEST_LIMIT: u64 = 64 * 1024;
     let mut bytes = Vec::new();
-    input.take(2 * MAXIMUM_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > 2 * MAXIMUM_BYTES {
-        return Err("Workspace inventory exceeds size limit".into());
+    input.take(REQUEST_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > REQUEST_LIMIT {
+        return Err("Workspace capture request exceeds size limit".into());
     }
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -345,17 +342,14 @@ fn reject_private_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn capture(source: &Path, input: impl Read, limit: u64) -> Result<Observation> {
-    let request: CaptureRequest = read_inventory(input)?;
-    let root = checked_root(source, request.root)?;
-    check_collision(&root)?;
-    let confirmation = request.boundary.is_some();
-    let boundary = if let Some(boundary) = request.boundary {
-        boundary
-    } else {
-        git::validate_root(source)?;
-        git::state(source)?
-    };
+fn observe(
+    source: &Path,
+    root: &File,
+    expected_root: (u64, u64),
+    boundary: &git::Selection,
+    limit: u64,
+    format: Option<&GitFormat>,
+) -> Result<Capture> {
     let names: BTreeSet<_> = boundary
         .index_entries
         .keys()
@@ -364,13 +358,13 @@ pub(crate) fn capture(source: &Path, input: impl Read, limit: u64) -> Result<Obs
     if names.len() > MAXIMUM_ZIP_ENTRIES {
         return Err("Source has too many entries".into());
     }
+    check_collision(root)?;
     for name in &names {
         reject_private_name(name)?;
     }
-    let format = (!confirmation).then_some(&boundary.object_format);
     let mut captured = Capture::default();
     for name in names {
-        match SourceMember::open(&root, name) {
+        match SourceMember::open(root, name) {
             Ok(member) => {
                 let record = capture_member(member, limit - captured.bytes, format)?;
                 captured.bytes += record.member.bytes;
@@ -386,90 +380,390 @@ pub(crate) fn capture(source: &Path, input: impl Read, limit: u64) -> Result<Obs
         }
     }
     for name in &captured.missing {
-        check_missing(&root, name)?;
+        check_missing(root, name)?;
     }
-    if git::state(source)? != boundary {
+    if git::state(source)? != *boundary {
         return Err("Git selection changed while capturing source".into());
     }
-    let _ = checked_root(source, request.root)?;
-    let (dirty, index_dirty) = if confirmation {
-        // The caller only compares this observation's physical member data.
-        (false, false)
-    } else {
-        let committed = git::committed(source, &boundary.commit)?;
-        let index_dirty = committed != boundary.index_entries;
-        let content_dirty = committed.len() != captured.files.len()
-            || committed.iter().any(|(name, entry)| {
-                captured.files.get(name).is_none_or(|file| {
-                    file.member.mode != entry.mode
-                        || file.git_blob.as_deref() != Some(&entry.git_blob)
-                })
-            });
-        (index_dirty || content_dirty, index_dirty)
-    };
+    let _ = checked_root(source, expected_root)?;
+    Ok(captured)
+}
+
+fn capture(
+    source: &Path,
+    root: &File,
+    expected_root: (u64, u64),
+    limit: u64,
+) -> Result<Observation> {
+    git::validate_root(source)?;
+    let boundary = git::state(source)?;
+    let captured = observe(
+        source,
+        root,
+        expected_root,
+        &boundary,
+        limit,
+        Some(&boundary.object_format),
+    )?;
+    let committed = git::committed(source, &boundary.commit)?;
+    let index_dirty = committed != boundary.index_entries;
+    let content_dirty = committed.len() != captured.files.len()
+        || committed.iter().any(|(name, entry)| {
+            captured.files.get(name).is_none_or(|file| {
+                file.member.mode != entry.mode || file.git_blob.as_deref() != Some(&entry.git_blob)
+            })
+        });
     Ok(Observation {
         boundary,
         capture: captured,
-        dirty,
+        dirty: index_dirty || content_dirty,
         index_dirty,
     })
 }
 
-pub(crate) fn verify_state(source: &Path, input: impl Read) -> Result<()> {
-    let request: CaptureRequest = read_inventory(input)?;
-    let boundary = request
-        .boundary
-        .ok_or("Missing Git selection for source verification")?;
-    let _ = checked_root(source, request.root)?;
-    if git::state(source)? != boundary {
+fn verify_state(source: &Path, root: (u64, u64), boundary: &git::Selection) -> Result<()> {
+    let _ = checked_root(source, root)?;
+    if git::state(source)? != *boundary {
         return Err("Git selection or source directory changed while capturing source".into());
     }
-    check_collision(&checked_root(source, request.root)?)
+    check_collision(&checked_root(source, root)?)
 }
 
-pub(crate) fn write(
-    source: &Path,
-    input: impl Read,
-    output: impl Write,
-    limit: u64,
-    format: &str,
-) -> Result<(u64, String)> {
-    let kind = match format {
-        "tar" => Kind::Tar,
-        "zip" => Kind::Zip,
-        _ => return Err("Invalid workspace archive format".into()),
-    };
-    let Request {
-        root: expected_root,
-        files,
-        missing,
-        selection,
-    } = read_inventory(input)?;
-    if files.len().saturating_add(missing.len()) > MAXIMUM_ZIP_ENTRIES {
-        return Err("Workspace inventory has too many entries".into());
+fn confirm(first: &Capture, second: &Capture) -> Result<()> {
+    if first.missing != second.missing
+        || first.files.len() != second.files.len()
+        || !first
+            .files
+            .iter()
+            .zip(&second.files)
+            .all(|((name, first), (other, second))| name == other && first.member == second.member)
+    {
+        return Err("Source changed while snapshotting; retry with a stable workspace".into());
     }
-    let mut paths = Paths::default();
-    paths.add(SELECTION_NAME, false, kind)?;
-    let mut directories = BTreeSet::new();
-    let selected: Selection = serde_json::from_str(&selection)?;
-    let mut members = selected.files.iter();
-    let mut expanded = selection.len() as u64;
-    for (name, captured) in &files {
-        let mut parts = source_parts(name)?;
-        if kind == Kind::Zip && captured.link.is_some() {
+    Ok(())
+}
+
+fn link_target<'a>(name: &'a str, target: &'a str) -> Result<Vec<&'a str>> {
+    if !(1..=4096).contains(&target.len())
+        || target.starts_with('/')
+        || target.contains('\\')
+        || matches!(target.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', ..])
+    {
+        return Err("Source link must have a bounded internal relative target".into());
+    }
+    let mut parts: Vec<_> = name
+        .rsplit_once('/')
+        .map(|(p, _)| p.split('/').collect())
+        .unwrap_or_default();
+    let mut descended = false;
+    for part in target.split('/').filter(|p| !matches!(*p, "" | ".")) {
+        if part == ".." {
+            if descended || parts.pop().is_none() {
+                return Err("Source link escapes the workspace".into());
+            }
+        } else {
+            descended = true;
+            reject_private_name(part)?;
+            parts.push(part);
+        }
+    }
+    if parts.is_empty() {
+        return Err("Source link targets the workspace root".into());
+    }
+    reject_private_name(&parts.join("/"))?;
+    Ok(parts)
+}
+
+fn check_links(files: &BTreeMap<String, CaptureRecord>) -> Result<()> {
+    let mut paths = BTreeSet::from([""]);
+    let mut links = BTreeMap::new();
+    if files.is_empty() {
+        return Ok(());
+    }
+    for (name, record) in files {
+        paths.insert(name);
+        for (index, _) in name.match_indices('/') {
+            let parent = &name[..index];
+            if files.contains_key(parent) {
+                return Err("Source entry has a file or symlink parent".into());
+            }
+            paths.insert(parent);
+        }
+        if paths.len() > MAXIMUM_ZIP_ENTRIES {
+            return Err("Source has too many entries".into());
+        }
+        if let Some(target) = record.member.link.as_deref() {
+            links.insert(name.as_str(), link_target(name, target)?);
+        }
+    }
+    for (name, target) in &links {
+        let mut destination = target.clone();
+        let mut seen = BTreeSet::from([name.to_string()]);
+        for step in 0..40 {
+            let mut prefix = String::new();
+            let mut found = None;
+            for (index, part) in destination.iter().enumerate() {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                if let Some(target) = links.get(prefix.as_str()) {
+                    found = Some((index + 1, target));
+                    break;
+                }
+            }
+            if let Some((length, target)) = found {
+                if !seen.insert(prefix) {
+                    return Err("Cyclic source link".into());
+                }
+                if step == 39 {
+                    return Err("Source link chain exceeds limit".into());
+                }
+                destination.splice(..length, target.iter().copied());
+            } else {
+                if !paths.contains(prefix.as_str()) {
+                    return Err("Dangling or unselected source link target".into());
+                }
+                if prefix == *name
+                    || name
+                        .strip_prefix(&prefix)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                {
+                    return Err("Cyclic source directory link".into());
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+// The source receipt and guest verifier share Python's ASCII JSON wire format.
+// Strings are UTF-16 escaped for non-ASCII Unicode, including the DEL code point.
+fn ascii_json(value: &(impl Serialize + ?Sized)) -> Result<String> {
+    let json = serde_json::to_string(value)?;
+    if json.is_ascii() && !json.contains('\u{7f}') {
+        return Ok(json);
+    }
+    let mut ascii = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if ch < '\u{7f}' {
+            ascii.push(ch);
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                write!(ascii, "\\u{unit:04x}")?;
+            }
+        }
+    }
+    Ok(ascii)
+}
+
+fn digest(value: &mut Value) -> Result<String> {
+    value.sort_all_objects();
+    Ok(hex_digest(&Sha256::digest(ascii_json(value)?)))
+}
+
+fn select(files: &BTreeMap<String, CaptureRecord>, kind: Kind) -> Result<(String, Vec<&str>)> {
+    let mut selection = String::from(r#"{"version":1,"files":["#);
+    let tail = "]}\n";
+    let mut omitted = Vec::new();
+    let mut separator = "";
+    for (name, record) in files {
+        if kind == Kind::Zip && record.member.link.is_some() {
             let framework = name.rsplit_once('/').is_some_and(|(parent, _)| {
                 parent.split('/').any(|part| part.ends_with(".framework"))
             });
             if !framework {
                 return Err("Windows source links outside macOS frameworks are unsupported".into());
             }
+            omitted.push(name.as_str());
+        } else {
+            let encoded = ascii_json(name)?;
+            if selection.len() + separator.len() + encoded.len() + tail.len() > SELECTION_LIMIT {
+                return Err("Source file selection exceeds size limit".into());
+            }
+            selection.push_str(separator);
+            selection.push_str(&encoded);
+            separator = ",";
+        }
+    }
+    selection.push_str(tail);
+    Ok((selection, omitted))
+}
+
+fn selection_summary(selection: &str) -> Value {
+    json!({
+        "file": SELECTION_NAME,
+        "sha256": hex_digest(&Sha256::digest(selection)),
+        "bytes": selection.len(),
+    })
+}
+
+fn summary(observation: &Observation, content_sha256: &str, selection: Value) -> Result<Value> {
+    let mut summary = json!({
+        "commit": observation.boundary.commit,
+        "dirty": observation.dirty,
+        "contentSha256": content_sha256,
+        "fileCount": observation.capture.files.len(),
+        "sourceBytes": observation.capture.bytes,
+        "sourceFiles": selection,
+    });
+    summary["snapshotSha256"] = json!(digest(&mut summary)?);
+    Ok(summary)
+}
+
+fn expect(expected: Option<&str>, actual: &str, kind: &str, field: &str) -> Result<()> {
+    if let Some(expected) = expected
+        && expected != actual
+    {
+        return Err(format!(
+            "Workspace {kind} SHA-256 differs: expected {expected}, captured {actual}. \
+             Use workspace.source.{field} from the lease receipt."
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn snapshot(source: &Path, input: impl Read, limit: u64) -> Result<Value> {
+    let request = read_request(input)?;
+    let root = checked_root(source, request.root)?;
+    let observation = capture(source, &root, request.root, limit)?;
+    let confirmation = observe(
+        source,
+        &root,
+        request.root,
+        &observation.boundary,
+        limit,
+        None,
+    )?;
+    confirm(&observation.capture, &confirmation)?;
+    let files = &observation.capture.files;
+    check_links(files)?;
+    let content_sha256 = digest(&mut serde_json::to_value(files)?)?;
+    let (selection, _) = select(files, Kind::Tar)?;
+    summary(&observation, &content_sha256, selection_summary(&selection))
+}
+
+pub(crate) fn prepare(
+    source: &Path,
+    input: impl Read,
+    output: impl Write,
+    limit: u64,
+    format: &str,
+) -> Result<Value> {
+    let kind = match format {
+        "tar" => Kind::Tar,
+        "zip" => Kind::Zip,
+        _ => return Err("Invalid workspace archive format".into()),
+    };
+    let request = read_request(input)?;
+    let root = checked_root(source, request.root)?;
+    let observation = capture(source, &root, request.root, limit)?;
+    prepare_observed(source, request, observation, output, limit, kind)
+}
+
+fn prepare_observed(
+    source: &Path,
+    request: Request,
+    observation: Observation,
+    output: impl Write,
+    limit: u64,
+    kind: Kind,
+) -> Result<Value> {
+    let files = &observation.capture.files;
+    check_links(files)?;
+    let mut file_value = serde_json::to_value(files)?;
+    let content_sha256 = digest(&mut file_value)?;
+    expect(
+        request.expect_content_sha256.as_deref(),
+        &content_sha256,
+        "content",
+        "contentSha256",
+    )?;
+    let (selection, omitted) = select(files, kind)?;
+    let selection_record = selection_summary(&selection);
+    let snapshot = if kind == Kind::Tar {
+        let summary = summary(&observation, &content_sha256, selection_record.clone())?;
+        let sha256 = summary["snapshotSha256"]
+            .as_str()
+            .ok_or("Missing snapshot digest")?;
+        expect(
+            request.expect_snapshot_sha256.as_deref(),
+            sha256,
+            "snapshot",
+            "snapshotSha256",
+        )?;
+        Some(sha256.to_string())
+    } else {
+        None
+    };
+    if let Some(pins) = request.pins {
+        let member = files
+            .get(&pins.name)
+            .map(|record| &record.member)
+            .filter(|member| member.link.is_none())
+            .ok_or("Source manifest must be a selected regular file")?;
+        if member.bytes != pins.bytes || member.sha256 != pins.sha256 {
+            return Err("Source manifest changed after capturing source".into());
+        }
+    }
+    let root = checked_root(source, request.root)?;
+    let (bytes, sha256) = write(
+        &root,
+        &observation.capture,
+        &selection,
+        &omitted,
+        output,
+        limit,
+        kind,
+    )?;
+    verify_state(source, request.root, &observation.boundary)?;
+    let format = if kind == Kind::Tar { "tar" } else { "zip" };
+    let mut source = json!({
+        "commit": observation.boundary.commit,
+        "indexSha256": observation.boundary.index_sha256,
+        "tracked": observation.boundary.index_entries.keys().collect::<Vec<_>>(),
+        "indexEntries": observation.boundary.index_entries,
+        "untracked": observation.boundary.untracked,
+        "files": file_value,
+        "missing": observation.capture.missing,
+        "bytes": observation.capture.bytes,
+        "dirty": observation.dirty,
+        "indexDirty": observation.index_dirty,
+        "contentSha256": content_sha256,
+    });
+    source["fingerprint"] = json!(digest(&mut source)?);
+    if let Some(snapshot) = snapshot {
+        source["snapshotSha256"] = json!(snapshot);
+    }
+    source["sourceFiles"] = selection_record;
+    source["archive"] =
+        json!({ "sha256": sha256, "bytes": bytes, "format": format, "omittedLinks": omitted });
+    Ok(source)
+}
+
+fn write(
+    root: &File,
+    capture: &Capture,
+    selection: &str,
+    omitted: &[&str],
+    output: impl Write,
+    limit: u64,
+    kind: Kind,
+) -> Result<(u64, String)> {
+    let files = &capture.files;
+    let mut paths = Paths::default();
+    paths.add(SELECTION_NAME, false, kind)?;
+    let mut directories = BTreeSet::new();
+    let mut expanded = selection.len() as u64;
+    for (name, record) in files {
+        if omitted.binary_search(&name.as_str()).is_ok() {
             continue;
         }
-        if members.next() != Some(name) {
-            return Err("Source file selection metadata changed".into());
-        }
+        let mut parts = source_parts(name)?;
         paths.add(name, false, kind)?;
-        expanded = expanded.saturating_add(captured.bytes);
+        expanded = expanded.saturating_add(record.member.bytes);
         if kind == Kind::Tar {
             directories.extend(name.match_indices('/').map(|(index, _)| &name[..index]));
         } else if parts.next().is_some_and(|part| {
@@ -480,17 +774,13 @@ pub(crate) fn write(
             return Err("Source archive collides with a workspace ownership record".into());
         }
     }
-    if selected.version != 1 || members.next().is_some() {
-        return Err("Source file selection metadata changed".into());
-    }
-    if kind == Kind::Zip && selected.files.len() >= MAXIMUM_ZIP_ENTRIES {
+    if kind == Kind::Zip && files.len() - omitted.len() >= MAXIMUM_ZIP_ENTRIES {
         return Err("Source archive has too many entries".into());
     }
     if expanded > limit {
         return Err("Expanded source archive exceeds size limit".into());
     }
 
-    let root = checked_root(source, expected_root)?;
     let mut archive = match kind {
         Kind::Tar => {
             let mut archive = TarWriter::new(output, limit);
@@ -502,14 +792,15 @@ pub(crate) fn write(
         }
         Kind::Zip => WorkspaceArchive::Zip(Box::new(ZipWriter::new(output, limit))),
     };
-    for (name, captured) in files {
+    for (name, record) in files {
+        let captured = &record.member;
         if let Some(target) = &captured.link {
-            check_link(&root, &name, target, &captured)?;
+            check_link(root, name, target, captured)?;
             if let WorkspaceArchive::Tar(archive) = &mut archive {
                 archive.link(&format!("source/{name}"), target.as_bytes())?;
             }
         } else {
-            write_file(&root, &name, &captured, &mut archive)?;
+            write_file(root, name, captured, &mut archive)?;
         }
     }
     archive.file(
@@ -519,9 +810,11 @@ pub(crate) fn write(
         selection.as_bytes(),
     )?;
     let receipt = archive.finish()?;
-    for name in &missing {
-        check_missing(&root, name)?;
+    for name in &capture.missing {
+        check_missing(root, name)?;
     }
-    let _ = checked_root(source, expected_root)?;
     Ok(receipt)
 }
+
+#[cfg(test)]
+mod tests;
