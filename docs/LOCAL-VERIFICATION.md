@@ -297,13 +297,15 @@ Tart's `session.upload_archive(path, timeout=120)` creates the private guest
 directory, streams the tar to the guest extractor, and writes the lease marker in
 one command. Leave the guest workspace's top-level `lease.json` available for
 VM Runner. Pass a `timeout` of 1 to 86400 seconds to bound the entire upload.
-For larger Tart payloads, pass `tart_source_archive=TartSourceArchive(path, sha256)`
-to `execute_job` and use the same path in `session.upload_archive`. Prepare an
-ordinary archive with mode `0400` as the only file in a disposable directory
-with mode `0700`, both owned by the caller. The guest starts with an empty
-read-only mount. The upload exposes only the sealed file, copies it into private
-guest scratch, and checks the copied size and SHA-256 before extraction. The
-archive is withdrawn after transfer and the mount ends with the VM lease.
+For larger Tart payloads, use `vm_runner.local.stage_tart_source_archive(path)`
+as a context manager. Validate the returned `archive.path` and pass the archive
+as `tart_source_archive=archive` to `execute_job`, then use that path in
+`session.upload_archive`. Pass `expect_sha256=` to require the SHA-256 before
+caller validation. The Rust companion seals one private copy and removes it
+when the context ends. For an archive already sealed by the caller, use
+`TartSourceArchive(path, sha256)` directly with an ordinary `0400` file in its own
+caller-owned `0700` directory. The upload exposes only the sealed file through a
+read-only mount and the guest verifies size and SHA-256 before extraction.
 Use `vm_runner.local.write_tart_trees(output, trees)` to capture selected files
 and directories directly. Each tree supplies an absolute resolved `root`, an
 archive-relative `prefix` and its relative `members`. Pass an empty ordinary

@@ -129,10 +129,57 @@ def _archive_tool(*, timeout=5):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"12":
+    if result.returncode or result.stdout.strip() != b"13":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper
+
+
+def _capture_file(path, destination, maximum_bytes, companion, *, label):
+    with destination.open("xb") as output:
+        try:
+            capture = companion.run(
+                ["--capture-file-v1", os.fspath(path), str(maximum_bytes)],
+                stdout=output,
+                failure="Input capture failed",
+            )
+        except ValueError as error:
+            diagnostic = str(error).removeprefix("Input capture ")
+            raise ValueError(f"{label}: {diagnostic}") from error
+        receipt = json.loads(capture.stderr)
+        if (
+            not isinstance(receipt, dict)
+            or type(size := receipt.get("bytes")) is not int
+            or not 0 <= size <= maximum_bytes
+            or size != os.fstat(output.fileno()).st_size
+            or not isinstance(digest := receipt.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError(f"{label}: invalid file capture receipt")
+        os.fchmod(output.fileno(), 0o400)
+    return receipt
+
+
+@contextmanager
+def stage_tart_source_archive(path, *, expect_sha256=None):
+    """Freeze a caller's TAR before validation and remove the sealed copy on exit."""
+    if expect_sha256 is not None and (
+        not isinstance(expect_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expect_sha256)
+    ):
+        raise ValueError("Expected Tart source SHA-256 must use 64 lowercase hex digits")
+    with tempfile.TemporaryDirectory(prefix="tart-source-") as temporary:
+        staged = Path(temporary) / "source.tar"
+        receipt = _capture_file(
+            path, staged, 2**64 - 1, _archive_tool(), label="Tart source archive"
+        )
+        if receipt["bytes"] == 0:
+            raise ValueError("Tart source archive must be a nonempty regular file")
+        digest = receipt["sha256"]
+        if expect_sha256 is not None and digest != expect_sha256:
+            raise ValueError(
+                f"Tart source SHA-256 differs: expected {expect_sha256}, staged {digest}"
+            )
+        yield TartSourceArchive(staged, digest)
 
 
 def tart_archive_command(directory, root, *, exclude=()):

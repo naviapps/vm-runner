@@ -166,7 +166,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("12");
+            println!("13");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -238,17 +238,18 @@ fn run() -> Check<()> {
             writeln!(io::stderr().lock(), "{receipt}")?;
             return Ok(());
         }
-        Some("--capture-command-input-v1") => {
+        Some("--capture-file-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [path, limit] = args.as_slice() else {
-                return Err("--capture-command-input-v1 requires PATH MAXIMUM_BYTES".into());
+                return Err("--capture-file-v1 requires PATH MAXIMUM_BYTES".into());
             };
+            let limit = limit
+                .to_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|limit| *limit > 0)
+                .ok_or("Invalid input capture size limit")?;
             let mut output = BufWriter::new(io::stdout().lock());
-            let input = archive::capture_command_input(
-                Path::new(path),
-                workspace_limit(limit)?,
-                &mut output,
-            )?;
+            let input = archive::capture_file(Path::new(path), limit, &mut output)?;
             output.flush()?;
             writeln!(io::stderr().lock(), "{input}")?;
             return Ok(());

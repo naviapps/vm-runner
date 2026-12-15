@@ -462,12 +462,10 @@ class LocalTests(unittest.TestCase):
         self.assertEqual((workspace / "lease.json").read_text(), marker)
 
     def test_shared_source_is_visible_only_during_owned_transfer(self):
-        private = self.root / "archive"
-        private.mkdir(mode=0o700)
-        payload = private / "input.tar"
-        payload.write_bytes(archive_bytes())
-        payload.chmod(0o400)
-        archive = local.TartSourceArchive(payload, hashlib.sha256(payload.read_bytes()).hexdigest())
+        source = self.root / "input.tar"
+        data = archive_bytes()
+        source.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
         observed_mounts = []
 
         def operation(session):
@@ -481,18 +479,24 @@ class LocalTests(unittest.TestCase):
                     command[-4:],
                     (
                         "shared-tar",
-                        "/Volumes/My Shared Files/vm-runner-input/input.tar",
+                        "/Volumes/My Shared Files/vm-runner-input/source.tar",
                         str(archive.size),
                         archive.sha256,
                     ),
                 )
-                self.assertTrue((share / payload.name).samefile(payload))
+                self.assertTrue((share / archive.path.name).samefile(archive.path))
 
             session.vm.execute = execute
-            session.upload_archive(payload)
+            session.upload_archive(archive.path)
             self.assertEqual(list(share.iterdir()), [])
 
-        _, receipt = self.run_job(operation, tart_source_archive=archive)
+        with local.stage_tart_source_archive(source, expect_sha256=digest) as archive:
+            source.write_bytes(b"changed after capture")
+            self.assertEqual(archive.path.read_bytes(), data)
+            self.assertEqual(archive.size, len(data))
+            self.assertEqual(archive.sha256, digest)
+            _, receipt = self.run_job(operation, tart_source_archive=archive)
+        self.assertFalse(archive.path.parent.exists())
         self.assertEqual(receipt["exitCode"], 0)
         self.assertEqual(
             receipt["tartSourceArchive"],
@@ -504,6 +508,42 @@ class LocalTests(unittest.TestCase):
         )
         self.assertEqual(len(observed_mounts), 1)
         self.assertFalse(observed_mounts[0].exists())
+
+    def test_stage_tart_source_checks_large_file_and_cleans_up_on_caller_error(self):
+        source = self.root / "large.tar"
+        size = 64 * 1024**2 + 1
+        with source.open("wb") as stream:
+            stream.truncate(size)
+        with self.assertRaisesRegex(RuntimeError, "caller validation failed"):
+            with local.stage_tart_source_archive(source) as archive:
+                self.assertEqual(archive.size, size)
+                with source.open("rb") as stream:
+                    self.assertEqual(
+                        archive.sha256, hashlib.file_digest(stream, "sha256").hexdigest()
+                    )
+                raise RuntimeError("caller validation failed")
+        self.assertFalse(archive.path.parent.exists())
+
+    def test_stage_tart_source_rejects_invalid_input_before_transfer(self):
+        source = self.root / "valid.tar"
+        source.write_bytes(archive_bytes())
+        empty = self.root / "empty.tar"
+        empty.touch()
+        link = self.root / "link.tar"
+        link.symlink_to(source)
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo)
+        for path, digest, diagnostic in (
+            (source, "0" * 64, "SHA-256 differs"),
+            (source, "invalid", "64 lowercase hex digits"),
+            (empty, None, "nonempty regular file"),
+            (link, None, "requires a readable regular file"),
+            (fifo, None, "requires a readable regular file"),
+        ):
+            with self.subTest(path=path, diagnostic=diagnostic):
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    with local.stage_tart_source_archive(path, expect_sha256=digest):
+                        self.fail("Invalid input was offered to the caller")
 
     def test_archive_upload_rejects_invalid_timeout_before_guest_commands(self):
         session = local.Session(self.root, {"name": "fixture"}, Mock(), Mock(), io.BytesIO())

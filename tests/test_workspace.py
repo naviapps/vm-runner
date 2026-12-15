@@ -1130,13 +1130,13 @@ class WorkspaceTests(unittest.TestCase):
                 self.subTest(path=path.name),
                 patch.object(workspace, "_payload") as capture,
                 self.assertRaisesRegex(
-                    ValueError, "--guest-stdin requires a readable regular file"
+                    ValueError, "--guest-stdin: requires a readable regular file"
                 ),
             ):
                 self.verify(guest_stdin=path)
             capture.assert_not_called()
         for options, expected in (
-            ({"maximum_bytes": 1}, "--guest-stdin exceeds --maximum-bytes=1"),
+            ({"maximum_bytes": 1}, "--guest-stdin: exceeds --maximum-bytes=1"),
             ({"profile": "windows"}, "--guest-stdin requires Tart"),
         ):
             with (

@@ -77,17 +77,6 @@ def snapshot_workspace(workspace, *, maximum_bytes=MAXIMUM_BYTES):
     return json.loads(result.stdout)
 
 
-def _capture_command_input(path, destination, maximum_bytes, companion):
-    """Freeze explicitly supplied stdin separately from the source archive."""
-    with destination.open("xb") as output:
-        capture = companion.run(
-            ["--capture-command-input-v1", os.fspath(path), str(maximum_bytes)],
-            stdout=output,
-            failure="Cannot capture --guest-stdin",
-        )
-    return json.loads(capture.stderr)
-
-
 def _payload(root, archive_file, maximum_bytes, request, archive_format, companion):
     result = companion.run(
         ["--prepare-workspace-v3", root, str(maximum_bytes), archive_format],
@@ -220,7 +209,9 @@ def verify_workspace(
         companion = local._archive_tool()
         input_file = staging / "command.stdin"
         command_input = (
-            _capture_command_input(guest_stdin, input_file, maximum_bytes, companion)
+            local._capture_file(
+                guest_stdin, input_file, maximum_bytes, companion, label="--guest-stdin"
+            )
             if guest_stdin is not None
             else None
         )

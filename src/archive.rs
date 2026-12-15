@@ -198,9 +198,9 @@ pub(super) fn capture_pins(root: &Path, name: &str, limit: u64, output: impl Wri
     Ok(())
 }
 
-pub(super) fn capture_command_input(path: &Path, limit: u64, output: impl Write) -> Result<Value> {
-    const INVALID: &str = "--guest-stdin requires a readable regular file, without a symlink";
-    const CHANGED: &str = "--guest-stdin changed while being captured";
+pub(super) fn capture_file(path: &Path, limit: u64, output: impl Write) -> Result<Value> {
+    const INVALID: &str = "Input capture requires a readable regular file, without a symlink";
+    const CHANGED: &str = "Input capture changed while reading";
     let leaf = path.file_name().ok_or(INVALID)?;
     let parent = path
         .parent()
@@ -215,7 +215,7 @@ pub(super) fn capture_command_input(path: &Path, limit: u64, output: impl Write)
         output,
         limit,
         INVALID,
-        format!("--guest-stdin exceeds --maximum-bytes={limit}"),
+        format!("Input capture exceeds --maximum-bytes={limit}"),
         CHANGED,
     )?;
     let owned = directory.metadata()?;
