@@ -20,7 +20,6 @@ def copy_with_digest(
     maximum_bytes=None,
     overflow_message="Source archive exceeds size limit",
     overflow_error=ValueError,
-    after_chunk=None,
     secondary_digest=None,
 ):
     """Hash a bounded stream or chunks, optionally writing and updating a second digest."""
@@ -45,8 +44,6 @@ def copy_with_digest(
         checksum.update(chunk)
         if secondary_digest is not None:
             secondary_digest.update(chunk)
-        if after_chunk is not None:
-            after_chunk()
     return size, checksum.hexdigest()
 
 
