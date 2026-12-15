@@ -1064,7 +1064,6 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("PATH=/explicit/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", argv)
         self.assertFalse(any(value.startswith("CARGO_HOME=") for value in argv))
         self.assertNotIn(".cargo", script)
-        self.assertNotIn("DOTNET", script)
         self.assertEqual(options["timeout"], 19)
         self.assertNotIn("stdin", options)
         self.assertNotIn("commandInput", receipt["workspace"])
@@ -1222,7 +1221,6 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(env["CARGO_HOME"], r"C:\Tools\cargo")
         self.assertIn(r"C:\Tools\git\cmd", spec["path"])
         self.assertNotIn(r"C:\Tools\cargo\bin", spec["path"])
-        self.assertNotIn("DOTNET_BIN", env)
         registered = receipt["workspace"]["source"]["archive"]
         self.assertEqual(registered["format"], "zip")
         self.assertEqual(

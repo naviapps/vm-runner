@@ -137,7 +137,6 @@ class ParallelsTests(unittest.TestCase):
         self.assertIsNone(environment["GITHUB_TOKEN"])
         self.assertNotIn("VM_RUNNER_OWNED_VM", environment)
         self.assertNotIn("CARGO_HOME", environment)
-        self.assertNotIn("DOTNET_BIN", environment)
         self.assertNotIn("fixture-jit", repr(environment))
 
     def test_profile_cannot_override_reserved_runner_environment(self):

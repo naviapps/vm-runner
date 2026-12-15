@@ -48,8 +48,8 @@ def profile(root):
         "workspace_root": r"C:\w",
         "boot_timeout": 30,
         "job_timeout": 900,
-        "environment": {"RUSTUP_HOME": r"C:\Tools\rustup", "DOTNET_ROOT": r"C:\Tools\dotnet"},
-        "path": [r"C:\Tools\cargo\bin", r"C:\Tools\dotnet"],
+        "environment": {"RUSTUP_HOME": r"C:\Tools\rustup", "EXTRA_TOOL_ROOT": r"C:\Tools\extra"},
+        "path": [r"C:\Tools\cargo\bin", r"C:\Tools\extra"],
     }
 
 

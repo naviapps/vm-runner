@@ -543,7 +543,7 @@ class VMTests(unittest.TestCase):
         vendor = self.prepared_profile(os_major=26)
         vendor["tools_root"] = str(self.root / "prepared tool's root")
         vendor["path"] = ["/explicit/python", "/tool's bin"]
-        vendor["environment"] = {"DOTNET_BIN": "/explicit/dotnet", "REMOVE": None}
+        vendor["environment"] = {"EXTRA_TOOL_BIN": "/explicit/tool", "REMOVE": None}
         local = {key: value for key, value in vendor.items() if key != "image"}
         local["prepared_base"] = {
             key: value for key, value in vendor["prepared_base"].items() if key != "image"
@@ -560,8 +560,7 @@ class VMTests(unittest.TestCase):
         standard = [
             "PATH",
             "CARGO_HOME",
-            "DOTNET_ROOT",
-            "DOTNET_BIN",
+            "EXTRA_TOOL_BIN",
             "VM_RUNNER_OWNED_VM",
             "REMOVE",
             "GH_TOKEN",
@@ -625,7 +624,6 @@ class VMTests(unittest.TestCase):
                     base_path,
                     "unset",
                     "unset",
-                    "unset",
                     "1",
                     "inherited",
                     "unset",
@@ -633,8 +631,8 @@ class VMTests(unittest.TestCase):
                 ]
                 if tools:
                     expected_standard[0] = ":".join([*profile["path"], base_path])
-                    expected_standard[3] = "/explicit/dotnet"
-                    expected_standard[5] = "unset"
+                    expected_standard[2] = "/explicit/tool"
+                    expected_standard[4] = "unset"
                 actual = dict(zip(variables + standard, result.stdout.splitlines(), strict=True))
                 self.assertEqual(
                     actual,
