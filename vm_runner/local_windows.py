@@ -28,6 +28,7 @@ from .parallels import (
     python_stdin_script,
     validate_machine,
 )
+from .sources import _upload_remaining, _validate_source_zip
 from .state import _private_file, state_directory
 from .vm import DEFAULT_JOB_TIMEOUT
 from .windows_guest_files import SOURCE_RECORDS
@@ -51,13 +52,6 @@ def local_guest_source():
     )
 
 
-def _upload_remaining(deadline):
-    value = deadline - time.monotonic()
-    if value <= 0:
-        raise TimeoutError("Source upload exceeded its deadline")
-    return value
-
-
 @dataclass(frozen=True)
 class _ValidatedSource:
     """Private ZIP bytes that already passed the host path and size checks."""
@@ -72,26 +66,6 @@ class _ValidatedSource:
             self._check()
 
 
-def _validate_source_zip(snapshot, *, deadline=None):
-    from .local import _archive_tool
-
-    snapshot.seek(0)
-    try:
-        tool = _archive_tool(timeout=_upload_remaining(deadline) if deadline is not None else 5)
-        tool.run(
-            ["--validate-windows-source-zip-v1", *sorted(SOURCE_RECORDS)],
-            stdin=snapshot,
-            timeout=_upload_remaining(deadline) if deadline is not None else 30,
-            failure="Invalid Windows source ZIP",
-        )
-        if deadline is not None:
-            _upload_remaining(deadline)
-    except subprocess.TimeoutExpired:
-        raise TimeoutError("Source archive preflight exceeded its deadline") from None
-    finally:
-        snapshot.seek(0)
-
-
 @contextmanager
 def _source_snapshot(payload, *, deadline=None, expected_digest=None):
     """Freeze and validate the bytes before acquiring guest workspace ownership."""
@@ -103,7 +77,7 @@ def _source_snapshot(payload, *, deadline=None, expected_digest=None):
             )
         if expected_digest is not None and digest != expected_digest:
             raise RuntimeError("Source archive differs from its configured checksum")
-        _validate_source_zip(snapshot, deadline=deadline)
+        _validate_source_zip(snapshot, deadline=deadline, reserved_roots=SOURCE_RECORDS)
         yield _ValidatedSource(snapshot, size, digest)
 
 
@@ -151,7 +125,7 @@ def prepare_owned_source_archive(payload):
         size, digest = copy_with_digest(stream, None, maximum_bytes=MAXIMUM_BYTES)
         if size != initial.st_size:
             raise ValueError("Owned Windows source archive changed after opening")
-        _validate_source_zip(stream)
+        _validate_source_zip(stream, reserved_roots=SOURCE_RECORDS)
         with zipfile.ZipFile(stream) as archive:
             check()
             yield archive, _ValidatedSource(stream, size, digest, check)

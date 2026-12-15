@@ -166,7 +166,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("9");
+            println!("10");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -248,16 +248,20 @@ fn run() -> Check<()> {
             }
             return archive::validate_tart_paths(io::stdin().lock());
         }
-        Some("--validate-windows-source-zip-v1") => {
+        Some("--validate-source-zip-v1") => {
+            arguments.next();
+            let maximum_bytes = arguments
+                .next()
+                .and_then(|value| value.to_str()?.parse().ok())
+                .ok_or("Invalid source ZIP size limit")?;
             let reserved = arguments
-                .skip(1)
                 .map(|name| {
                     name.into_string()
                         .map_err(|_| "Reserved Windows ZIP name is not UTF-8")
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let input = File::from(rustix::io::dup(io::stdin())?);
-            return archive::validate_windows_source_zip(input, &reserved);
+            return archive::validate_source_zip(input, maximum_bytes, &reserved);
         }
         _ => {}
     }

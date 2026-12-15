@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing, contextmanager
@@ -16,7 +17,6 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .archive_paths import MAXIMUM_BYTES
-from .archive_paths import windows_zip_members as source_members
 from .artifacts import copy_with_digest, staged_output
 from .git_pack import export_git_pack, restore_git_pack, source_artifact, valid_source_url
 from .state import run_cancellable
@@ -24,6 +24,33 @@ from .workspace_source import _safe_name
 
 SOURCE_PACK_WORKERS = 4
 MAXIMUM_PIN_BYTES = 1024 * 1024
+
+
+def _upload_remaining(deadline):
+    value = deadline - time.monotonic()
+    if value <= 0:
+        raise TimeoutError("Source upload exceeded its deadline")
+    return value
+
+
+def _validate_source_zip(stream, *, deadline=None, maximum_bytes=MAXIMUM_BYTES, reserved_roots=()):
+    from .local import _archive_tool
+
+    stream.seek(0)
+    try:
+        tool = _archive_tool(timeout=_upload_remaining(deadline) if deadline is not None else 5)
+        tool.run(
+            ["--validate-source-zip-v1", str(maximum_bytes), *sorted(reserved_roots)],
+            stdin=stream,
+            timeout=_upload_remaining(deadline) if deadline is not None else 30,
+            failure="Invalid source ZIP",
+        )
+        if deadline is not None:
+            _upload_remaining(deadline)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("Source archive preflight exceeded its deadline") from None
+    finally:
+        stream.seek(0)
 
 
 def valid_repository(name):
@@ -286,8 +313,7 @@ def validate_pinned_archive(archive, destination, *, pin_bytes, maximum_bytes=MA
     return {"sha256": digest, "bytes": size, "manifest": manifest}
 
 
-def _archive_manifest(packed, expected, maximum_bytes):
-    members = source_members(packed, limit=maximum_bytes)
+def _archive_manifest(packed, expected):
     if (
         "manifest.json" not in packed.namelist()
         or packed.getinfo("manifest.json").file_size > 16384
@@ -307,9 +333,20 @@ def _archive_manifest(packed, expected, maximum_bytes):
         seen.add(url)
     if seen != expected.keys():
         raise ValueError("Source archive omits captured pins")
-    if {member.filename for member in members} != {"manifest.json", *payloads}:
+    if set(packed.namelist()) != {"manifest.json", *payloads}:
         raise ValueError("Source archive members differ from its manifest")
     return manifest
+
+
+@contextmanager
+def _verified_source_zip(stream, expected, maximum_bytes):
+    # Both prepared and imported packs use the host's ZIP admission rules.
+    _validate_source_zip(stream, maximum_bytes=maximum_bytes)
+    try:
+        with zipfile.ZipFile(stream) as packed:
+            yield packed, _archive_manifest(packed, expected)
+    finally:
+        stream.seek(0)
 
 
 def _verify_pack_bytes(packed, item, output=None):
@@ -327,8 +364,10 @@ def _verify_pack_bytes(packed, item, output=None):
 
 def _verify_archive(archive, expected, *, maximum_bytes=MAXIMUM_BYTES):
     """Verify every Git source in a ZIP already held in private staging."""
-    with zipfile.ZipFile(archive) as packed:
-        manifest = _archive_manifest(packed, expected, maximum_bytes)
+    with (
+        archive.open("rb", buffering=0) as stream,
+        _verified_source_zip(stream, expected, maximum_bytes) as (packed, manifest),
+    ):
         git = _offline_git(
             "-c",
             "protocol.allow=never",

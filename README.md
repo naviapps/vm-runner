@@ -42,8 +42,8 @@ Verify the installation.
 Use the executable's absolute path or activate the environment for the examples
 below. Follow [host and worker setup](docs/OPERATIONS.md#host-setup) for provider tools.
 
-Local workspace capture and packaging, Tart artifact collection, Windows source
-ZIP validation and offline receipt verification use the Rust companion
+Local workspace capture and packaging, Tart artifact collection, host source ZIP
+validation and offline receipt verification use the Rust companion
 `vm-runner-receipt`. Build it from the same reviewed VM Runner commit as the Python
 installation. To install it beside the host interpreter, run from that checkout:
 

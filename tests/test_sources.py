@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests._git_fixtures import git_line as fixture_git
+from tests._receipt_fixture import receipt_binary
 from vm_runner.config import load
 from vm_runner.git_pack import restore_git_pack, valid_source_url
 from vm_runner.sources import (
@@ -315,7 +316,8 @@ class SourcesTests(unittest.TestCase):
             manifest_path.parent.mkdir(parents=True)
             manifest_path.write_bytes(content)
             frozen = root / "validated.zip"
-            validated = validate_archive(archive, root, frozen, source_manifest=SOURCE_MANIFEST)
+            with patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}):
+                validated = validate_archive(archive, root, frozen, source_manifest=SOURCE_MANIFEST)
             self.assertEqual(validated["manifest"], sources)
             self.assertEqual(validated["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
             with zipfile.ZipFile(archive) as packed:

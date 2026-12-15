@@ -10,8 +10,8 @@ from pathlib import Path
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
 from .git_pack import export_git_pack
 from .sources import (
-    _archive_manifest,
     _offline_git,
+    _verified_source_zip,
     _verify_pack_bytes,
     _write_archive,
     pinned_sources,
@@ -57,7 +57,7 @@ def prepare_windows(
     Keep the context open through `install_sources(verified_archive=...)`. The
     output directory must be private and the ZIP remains there for inspection.
     """
-    from .local_windows import _source_guard, _validate_source_zip, _ValidatedSource
+    from .local_windows import _source_guard, _ValidatedSource
     from .state import state_directory
 
     output = output.parent.resolve(strict=True) / output.name
@@ -69,7 +69,6 @@ def prepare_windows(
             output,
             source_manifest,
             min(maximum_bytes, MAXIMUM_BYTES),
-            validate=_validate_source_zip,
         ) as (info, stream, before),
     ):
         after, check = _source_guard(output, stream)
@@ -85,7 +84,7 @@ def prepare_windows(
 
 
 @contextmanager
-def _prepare(workspace, repositories, output, source_manifest, maximum_bytes, *, validate=None):
+def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
     workspace = workspace.resolve(strict=True)
     if output.exists() or output.is_symlink():
         raise ValueError("Source archive output already exists")
@@ -110,14 +109,11 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes, *,
             size, digest = copy_with_digest(stream, None, maximum_bytes=maximum_bytes)
             # Re-read the private archive and bind its bytes to the packs already
             # verified by Git. Imported archives still require their own restores.
-            with zipfile.ZipFile(stream) as packed:
-                manifest = _archive_manifest(packed, expected, maximum_bytes)
+            with _verified_source_zip(stream, expected, maximum_bytes) as (packed, manifest):
                 if manifest != verified:
                     raise ValueError("Source archive manifest differs from the verified packs")
                 for item in manifest:
                     _verify_pack_bytes(packed, item)
-            if validate is not None:
-                validate(stream)
             if read_pins(workspace, source_manifest) != pins:
                 raise ValueError("Workspace pins changed while preparing offline sources")
             if size != initial.st_size or _identity(pending.lstat()) != _identity(initial):

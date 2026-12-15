@@ -173,9 +173,10 @@ python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
   --output /absolute/path/to/sources.zip
 ```
 
-The command verifies the archive and writes it to a new path outside the
-workspace and dependency repositories. Keep archives containing private source
-in private storage.
+The command uses the matching Rust host companion to check the ZIP layout
+and size limits before publishing to a new path outside the workspace and
+dependency repositories. Keep archives containing private source in private
+storage.
 
 Python callers that prepare sources locally can call
 `vm_runner.prepare_local_sources.prepare(workspace, repositories, output, source_manifest=...)`.

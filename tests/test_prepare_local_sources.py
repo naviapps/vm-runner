@@ -15,9 +15,8 @@ from tests._git_fixtures import git as fixture_git
 from tests._receipt_fixture import receipt_binary
 from vm_runner.artifacts import MAXIMUM_BYTES, copy_with_digest
 from vm_runner.git_pack import restore_git_pack
-from vm_runner.local_windows import _validate_source_zip
 from vm_runner.prepare_local_sources import _pack, _pack_repository, main, prepare, prepare_windows
-from vm_runner.sources import _offline_git, validate_archive
+from vm_runner.sources import _offline_git, _validate_source_zip, validate_archive
 
 
 class PrepareLocalSourcesTests(unittest.TestCase):
@@ -26,6 +25,9 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls.enterClassContext(
+            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())})
+        )
         source = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         cls.source_fixture = source
         cls.git(source, "init", "--template=")
@@ -145,9 +147,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         repositories = {self.tooling_url: self.source}
         with (
             patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}),
-            patch(
-                "vm_runner.local_windows._validate_source_zip", wraps=_validate_source_zip
-            ) as validate,
+            patch("vm_runner.sources._validate_source_zip", wraps=_validate_source_zip) as validate,
             patch(
                 "vm_runner.prepare_local_sources.copy_with_digest", wraps=copy_with_digest
             ) as digest,
@@ -155,7 +155,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 self.workspace, repositories, self.output, source_manifest=self.source_manifest
             ) as (receipt, snapshot),
         ):
-            validate.assert_called_once_with(snapshot.stream)
+            validate.assert_called_once_with(snapshot.stream, maximum_bytes=MAXIMUM_BYTES)
             digest.assert_called_once_with(snapshot.stream, None, maximum_bytes=MAXIMUM_BYTES)
             snapshot.verify()
             self.assertEqual(self.output.stat().st_ino, os.fstat(snapshot.stream.fileno()).st_ino)
@@ -170,6 +170,22 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 snapshot.verify()
         self.assertTrue(snapshot.stream.closed)
         self.assertFalse(list(self.root.glob(".local-sources-*")))
+
+    def test_import_caps_expanded_bytes_before_git_restore(self):
+        with zipfile.ZipFile(self.output, "w", compression=zipfile.ZIP_DEFLATED) as packed:
+            packed.writestr("0.pack", bytes(4096))
+        limit = self.output.stat().st_size
+        self.assertLess(limit, 4096)
+        destination = self.root / "validated.zip"
+        with self.assertRaisesRegex(ValueError, "Expanded source archive exceeds size limit"):
+            validate_archive(
+                self.output,
+                self.workspace,
+                destination,
+                source_manifest=self.source_manifest,
+                maximum_bytes=limit,
+            )
+        self.assertFalse(destination.exists())
 
     def restore_mirror(self, archive, source):
         name = source["pack"]

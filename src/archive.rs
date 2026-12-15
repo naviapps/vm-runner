@@ -504,6 +504,7 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
 
 fn visit_windows_zip<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
+    maximum_bytes: u64,
     invalid: impl Fn(zip::result::ZipError) -> String,
     mut visit: impl FnMut(usize, &str, bool, zip::CompressionMethod) -> Result<()>,
 ) -> Result<()> {
@@ -535,23 +536,30 @@ fn visit_windows_zip<R: Read + Seek>(
             return Err(format!("Unsafe Windows source archive member: {name}").into());
         }
         paths.add(name, directory, Kind::Zip)?;
-        total = total.saturating_add(entry.size());
-        if total > MAXIMUM_BYTES {
-            return Err("Expanded source archive exceeds size limit".into());
-        }
+        total = total
+            .checked_add(entry.size())
+            .filter(|&bytes| bytes <= maximum_bytes)
+            .ok_or("Expanded source archive exceeds size limit")?;
         visit(index, name, directory, entry.compression())?;
     }
     Ok(())
 }
 
-pub(super) fn validate_windows_source_zip(file: File, reserved: &[String]) -> Result<()> {
+pub(super) fn validate_source_zip(
+    file: File,
+    maximum_bytes: u64,
+    reserved: &[String],
+) -> Result<()> {
     let metadata = file.metadata()?;
-    if !metadata.is_file() || !(1..=MAXIMUM_BYTES).contains(&metadata.len()) {
-        return Err("Expected a bounded ordinary Windows source ZIP".into());
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err("Expected an ordinary source ZIP".into());
     }
-    let invalid = |error| format!("Invalid Windows source ZIP: {error}");
+    if metadata.len() > maximum_bytes {
+        return Err("Source archive exceeds size limit".into());
+    }
+    let invalid = |error| format!("Invalid source ZIP: {error}");
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(invalid)?;
-    visit_windows_zip(&mut archive, invalid, |_, name, _, _| {
+    visit_windows_zip(&mut archive, maximum_bytes, invalid, |_, name, _, _| {
         let root = name
             .split('/')
             .next()
@@ -572,6 +580,7 @@ fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) 
     let mut selected = Vec::new();
     visit_windows_zip(
         &mut archive,
+        MAXIMUM_BYTES,
         invalid,
         |index, name, directory, compression| {
             if requested.contains(name) {
