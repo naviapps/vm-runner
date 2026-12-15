@@ -10,7 +10,6 @@ import time
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO, Callable
 
@@ -69,16 +68,31 @@ class _ValidatedSource:
 @contextmanager
 def _source_snapshot(payload, *, deadline=None, expected_digest=None):
     """Freeze and validate the bytes before acquiring guest workspace ownership."""
-    after_chunk = partial(_upload_remaining, deadline) if deadline is not None else None
-    with tempfile.TemporaryFile() as snapshot:
-        with Path(payload).open("rb") as source:
-            size, digest = copy_with_digest(
-                source, snapshot, maximum_bytes=MAXIMUM_BYTES, after_chunk=after_chunk
+    from .local import _archive_tool, _capture_file_to
+
+    path = Path(payload).resolve(strict=True)
+    with tempfile.TemporaryFile(buffering=0) as snapshot:
+        try:
+            companion = _archive_tool(
+                timeout=_upload_remaining(deadline) if deadline is not None else 5
             )
+            receipt = _capture_file_to(
+                path,
+                snapshot,
+                MAXIMUM_BYTES,
+                companion,
+                label="Source archive",
+                timeout=_upload_remaining(deadline) if deadline is not None else None,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("Source archive capture exceeded its deadline") from None
+        digest = receipt["sha256"]
         if expected_digest is not None and digest != expected_digest:
             raise RuntimeError("Source archive differs from its configured checksum")
-        _validate_source_zip(snapshot, deadline=deadline, reserved_roots=SOURCE_RECORDS)
-        yield _ValidatedSource(snapshot, size, digest)
+        _validate_source_zip(
+            snapshot, deadline=deadline, reserved_roots=SOURCE_RECORDS, companion=companion
+        )
+        yield _ValidatedSource(snapshot, receipt["bytes"], digest)
 
 
 def _source_guard(path, stream):

@@ -180,7 +180,10 @@ impl<'a> SourceMember<'a> {
         if bytes > limit {
             return Err(oversized.into());
         }
-        self.read_file(changed, |_, file| Ok(io::copy(file, &mut output)?))
+        self.read_file(changed, |_, file| {
+            let mut input = BufReader::with_capacity(64 * 1024, file);
+            Ok(io::copy(&mut input, &mut output)?)
+        })
     }
 }
 

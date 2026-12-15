@@ -511,9 +511,10 @@ PY
 
 Windows session methods:
 
-- `upload_archive(path, timeout=300)` validates a private copy of the caller's ZIP
-  with the Rust host companion before transfer. When the caller created a fresh ZIP in a private directory for
-  the job, `vm_runner.local_windows.prepare_owned_source_archive(path)` opens and
+- `upload_archive(path, timeout=300)` uses the Rust host companion to capture
+  the caller's ZIP into a private file and validate it before transfer. When
+  the caller created a fresh ZIP in a private directory for the job,
+  `vm_runner.local_windows.prepare_owned_source_archive(path)` opens and
   validates it in place. Inside that context, inspect the returned ZIP and pass
   its prepared source to `upload_archive`. The prepared source provides
   `size` and `sha256` for provenance and `verify()` to check file identity before

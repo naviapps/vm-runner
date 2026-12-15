@@ -135,27 +135,33 @@ def _archive_tool(*, timeout=5):
     return helper
 
 
+def _capture_file_to(path, output, maximum_bytes, companion, *, label, timeout=None):
+    try:
+        capture = companion.run(
+            ["--capture-file-v1", os.fspath(path), str(maximum_bytes)],
+            stdout=output,
+            timeout=timeout,
+            failure="Input capture failed",
+        )
+    except ValueError as error:
+        diagnostic = str(error).removeprefix("Input capture ")
+        raise ValueError(f"{label}: {diagnostic}") from error
+    receipt = json.loads(capture.stderr)
+    if (
+        not isinstance(receipt, dict)
+        or type(size := receipt.get("bytes")) is not int
+        or not 0 <= size <= maximum_bytes
+        or size != os.fstat(output.fileno()).st_size
+        or not isinstance(digest := receipt.get("sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise ValueError(f"{label}: invalid file capture receipt")
+    return receipt
+
+
 def _capture_file(path, destination, maximum_bytes, companion, *, label):
     with destination.open("xb") as output:
-        try:
-            capture = companion.run(
-                ["--capture-file-v1", os.fspath(path), str(maximum_bytes)],
-                stdout=output,
-                failure="Input capture failed",
-            )
-        except ValueError as error:
-            diagnostic = str(error).removeprefix("Input capture ")
-            raise ValueError(f"{label}: {diagnostic}") from error
-        receipt = json.loads(capture.stderr)
-        if (
-            not isinstance(receipt, dict)
-            or type(size := receipt.get("bytes")) is not int
-            or not 0 <= size <= maximum_bytes
-            or size != os.fstat(output.fileno()).st_size
-            or not isinstance(digest := receipt.get("sha256"), str)
-            or not re.fullmatch(r"[0-9a-f]{64}", digest)
-        ):
-            raise ValueError(f"{label}: invalid file capture receipt")
+        receipt = _capture_file_to(path, output, maximum_bytes, companion, label=label)
         os.fchmod(output.fileno(), 0o400)
     return receipt
 

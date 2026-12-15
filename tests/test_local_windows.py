@@ -12,7 +12,7 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import guest_inspection, sealed_policy
 from tests._receipt_fixture import receipt_binary
@@ -140,16 +140,18 @@ class WindowsSessionTests(unittest.TestCase):
             actions,
         )
 
-    def test_upload_uses_bounded_stdin_chunks_and_records_transport_identity(self):
+    def test_upload_from_symlink_uses_bounded_stdin_chunks_and_records_transport_identity(self):
         with zipfile.ZipFile(self.payload, "w", zipfile.ZIP_STORED) as archive:
             archive.writestr("large-source.bin", b"x" * (guest.SOURCE_CHUNK_BYTES + 17))
+        link = self.root / "source-link.zip"
+        link.symlink_to(self.payload.name)
 
         def operation(script, **options):
             self.events.append((script, options))
             return subprocess.CompletedProcess([], 0)
 
         self.vm.powershell.side_effect = operation
-        self.session.upload_archive(self.payload)
+        self.session.upload_archive(link)
         specifications = [
             json.loads(options["input"])
             for script, options in self.events
@@ -286,7 +288,7 @@ class WindowsSessionTests(unittest.TestCase):
             self.assertNotIn("sourceArchive", self.receipt)
         with (
             patch.object(local_windows, "MAXIMUM_BYTES", 1),
-            self.assertRaisesRegex(ValueError, "size limit"),
+            self.assertRaisesRegex(ValueError, "Source archive: exceeds --maximum-bytes=1"),
         ):
             self.session.upload_archive(self.payload)
         self.vm.powershell.assert_not_called()
@@ -370,32 +372,33 @@ class WindowsSessionTests(unittest.TestCase):
                 self.session.upload_archive(self.payload, timeout=300)
         self.vm.powershell.assert_not_called()
 
-    def test_upload_deadline_expires_during_snapshot_copy(self):
-        contents = io.BytesIO(self.payload.read_bytes())
-        source = MagicMock()
-        source.__enter__.return_value = source
-        original_open = Path.open
+    def test_failed_source_capture_never_reaches_zip_preflight_or_guest(self):
+        for failure, error, diagnostic in (
+            (subprocess.TimeoutExpired("--capture-file-v1", 300), TimeoutError, "deadline"),
+            (
+                ValueError("Input capture changed while reading"),
+                ValueError,
+                "changed while reading",
+            ),
+        ):
 
-        def opening(path, *args, **options):
-            return source if path == self.payload else original_open(path, *args, **options)
+            def fail_capture(tool, arguments, *, stdout, timeout, **options):
+                self.assertEqual(arguments[0], "--capture-file-v1")
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 300)
+                stdout.write(self.payload.read_bytes())
+                raise failure
 
-        with patch.object(local_windows.time, "monotonic", return_value=0) as clock:
-
-            def read(size):
-                data = contents.read(size)
-                clock.return_value = 301
-                return data
-
-            source.read.side_effect = read
             with (
-                patch.object(Path, "open", opening),
+                self.subTest(failure=failure),
+                patch.object(local._ArchiveTool, "run", fail_capture),
                 patch.object(local_windows, "_validate_source_zip") as validate,
-                self.assertRaisesRegex(TimeoutError, "deadline"),
+                self.assertRaisesRegex(error, diagnostic),
             ):
                 self.session.upload_archive(self.payload, timeout=300)
-        source.read.assert_called_once_with(TRANSFER_BYTES)
-        validate.assert_not_called()
-        self.vm.powershell.assert_not_called()
+            validate.assert_not_called()
+            self.vm.powershell.assert_not_called()
+            self.assertNotIn("sourceArchive", self.receipt)
 
     def test_upload_deadline_expires_during_zip_preflight(self):
         original_run = local._ArchiveTool.run
@@ -403,7 +406,8 @@ class WindowsSessionTests(unittest.TestCase):
 
             def validate(tool, arguments, **options):
                 result = original_run(tool, arguments, **options)
-                clock.return_value = 301
+                if arguments[0] == "--validate-source-zip-v1":
+                    clock.return_value = 301
                 return result
 
             with (
@@ -417,11 +421,13 @@ class WindowsSessionTests(unittest.TestCase):
 
     def test_upload_deadline_retains_preflight_elapsed_time(self):
         original_run = local._ArchiveTool.run
+        preflight = []
         with patch.object(local_windows.time, "monotonic", return_value=0) as clock:
 
             def validate(tool, arguments, **options):
+                preflight.append((tool, arguments[0], options["timeout"]))
                 result = original_run(tool, arguments, **options)
-                clock.return_value = 7
+                clock.return_value = 2 if arguments[0] == "--capture-file-v1" else 7
                 return result
 
             with (
@@ -429,6 +435,11 @@ class WindowsSessionTests(unittest.TestCase):
                 patch.object(self.session, "_initialize") as initialize,
             ):
                 self.session.upload_archive(self.payload, timeout=10)
+        self.assertEqual(
+            [(action, timeout) for _, action, timeout in preflight],
+            [("--capture-file-v1", 10), ("--validate-source-zip-v1", 8)],
+        )
+        self.assertIs(preflight[0][0], preflight[1][0])
         initialize.assert_called_once_with(timeout=3)
         self.assertEqual(
             [call.kwargs["timeout"] for call in self.vm.powershell.call_args_list], [3, 3]

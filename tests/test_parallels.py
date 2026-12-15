@@ -760,8 +760,17 @@ class ParallelsTests(unittest.TestCase):
 
     def test_source_digest_failure_has_no_guest_effects_or_transfer_receipt(self):
         archive, _ = self.source_archive()
+        invalid_zip = b"not a ZIP"
+        archive.write_bytes(invalid_zip)
         with self.assertRaisesRegex(RuntimeError, "configured checksum"):
             self.vm.install_sources(self.runner_directory, archive, "0" * 64, io.BytesIO())
+        with self.assertRaisesRegex(ValueError, "(?i)zip"):
+            self.vm.install_sources(
+                self.runner_directory,
+                archive,
+                hashlib.sha256(invalid_zip).hexdigest(),
+                io.BytesIO(),
+            )
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceTransfer", self.receipt)
 
