@@ -1,8 +1,10 @@
 import base64
+import ctypes
 import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import guest_inspection, sealed_policy
 from tests._receipt_fixture import receipt_binary
-from vm_runner import windows_local_guest, windows_runner_guest
+from vm_runner import windows_input_desktop, windows_local_guest, windows_runner_guest
 from vm_runner.local_windows import _ValidatedSource, prepare_owned_source_archive
 from vm_runner.parallels import (
     STOP_OBSERVATION_SECONDS,
@@ -25,6 +27,42 @@ from vm_runner.parallels import (
     script_frame,
     validate_machine,
 )
+
+
+class InputDesktopTests(unittest.TestCase):
+    def test_native_desktop_name_uses_a_bounded_buffer_and_closes_the_handle(self):
+        user = Mock()
+        desktop = 0x100000123
+        user.OpenInputDesktop.return_value = desktop
+
+        def read_name(handle, field, name, capacity, _length):
+            self.assertEqual((handle, field), (desktop, 2))
+            self.assertEqual(capacity, ctypes.sizeof(ctypes.c_wchar) * 256)
+            name.value = "Winlogon"
+            return True
+
+        user.GetUserObjectInformationW.side_effect = read_name
+        with patch.object(ctypes, "WinDLL", return_value=user, create=True) as load:
+            self.assertEqual(windows_input_desktop.input_desktop(), "Winlogon")
+            user.GetUserObjectInformationW.side_effect = None
+            user.GetUserObjectInformationW.return_value = False
+            with self.assertRaisesRegex(OSError, "Cannot inspect input desktop"):
+                windows_input_desktop.input_desktop()
+        self.assertEqual(load.call_count, 2)
+        self.assertIs(user.OpenInputDesktop.restype, ctypes.c_void_p)
+        self.assertEqual(user.CloseDesktop.call_count, 2)
+        user.CloseDesktop.assert_called_with(desktop)
+
+    def test_unavailable_desktop_never_reads_or_closes_a_null_handle(self):
+        user = Mock()
+        user.OpenInputDesktop.return_value = None
+        with (
+            patch.object(ctypes, "WinDLL", return_value=user, create=True),
+            self.assertRaisesRegex(OSError, "locked or unavailable"),
+        ):
+            windows_input_desktop.input_desktop()
+        user.GetUserObjectInformationW.assert_not_called()
+        user.CloseDesktop.assert_not_called()
 
 
 class ParallelsTests(unittest.TestCase):
@@ -1192,10 +1230,10 @@ class ParallelsTests(unittest.TestCase):
 
         def times_out(script, **kwargs):
             nonlocal now
-            self.assertLess(script.index("V1 desktop"), script.index("OpenInputDesktop"))
+            self.assertLess(script.index("V1 desktop"), script.index(" -I -c "))
             self.assertEqual(kwargs["deadline"], 110)
             self.assertEqual(kwargs["timeout"], 10)
-            self.assertEqual(kwargs["stderr"], subprocess.PIPE)
+            self.assertTrue(kwargs["capture_output"])
             now = kwargs["deadline"]
             raise subprocess.TimeoutExpired(
                 ["private command"],
@@ -1232,6 +1270,32 @@ class ParallelsTests(unittest.TestCase):
         )
         self.vm.log.write.assert_not_called()
 
+    def test_boot_distinguishes_missing_python_from_an_unlocked_desktop(self):
+        self.receipt["vmIdentity"] = self.vm.identity()
+        self.vm.run = Mock()
+        for response in (b"ready\r\n", b"missing-python\r\n"):
+            with (
+                self.subTest(response=response),
+                patch(
+                    "vm_runner.parallels.subprocess.check_output",
+                    return_value="123 /prl_vm_app --uuid {designated}",
+                ),
+                patch("vm_runner.parallels.process_identity", return_value="owned"),
+                patch("vm_runner.parallels.time.sleep") as pause,
+            ):
+                self.vm.powershell = Mock(return_value=Mock(stdout=response))
+                if response.startswith(b"ready"):
+                    self.vm.start()
+                    self.assertNotIn("windowsGuestInspectionProfileMismatch", self.receipt)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "configured transport Python"):
+                        self.vm.start()
+                    self.assertEqual(
+                        self.receipt["windowsGuestInspectionProfileMismatch"], "toolsPythonPresent"
+                    )
+                self.vm.powershell.assert_called_once()
+                pause.assert_not_called()
+
     def test_info_retries_only_guest_transport_and_preserves_policy_failures(self):
         self.profile.update(
             workspace_root="C:\\w",
@@ -1254,10 +1318,15 @@ class ParallelsTests(unittest.TestCase):
             self.receipt["windowsGuestInspectionTransport"],
             {"exit255Count": 1, "recovered": True, "failureStages": {"unobserved": 1}},
         )
+        script = self.vm.powershell.call_args.args[0]
         self.assertIn(
             r"Test-Path -LiteralPath 'D:\CI tools'' [candidate]\python\python.exe' -PathType Leaf",
-            self.vm.powershell.call_args.args[0],
+            script,
         )
+        self.assertIn(r"& 'D:\CI tools'' [candidate]\python\python.exe' -I -c ", script)
+        [payload] = re.findall(r"b64decode\(''([A-Za-z0-9+/=]+)''\)", script)
+        self.assertIn(b"GetUserObjectInformationW", base64.b64decode(payload))
+        self.assertLess(script.index("$LASTEXITCODE -ne 0"), script.index("V1 workspace"))
         self.vm.powershell = Mock(
             return_value=Mock(stdout=json.dumps(dict(value, toolsPythonPresent=False)).encode())
         )

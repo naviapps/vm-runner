@@ -1388,11 +1388,12 @@ class ExistingParallelsLifecycleTests(unittest.TestCase):
 
                     vm.run = run
                     vm.powershell = Mock(
-                        side_effect=lambda script, **options: subprocess.CompletedProcess(
-                            [],
-                            0,
-                            stdout=json.dumps(guest_inspection()).encode(),
-                        )
+                        side_effect=[
+                            subprocess.CompletedProcess([], 0, stdout=b"ready\r\n"),
+                            subprocess.CompletedProcess(
+                                [], 0, stdout=json.dumps(guest_inspection()).encode()
+                            ),
+                        ]
                     )
                     return vm
 

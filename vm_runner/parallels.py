@@ -28,6 +28,7 @@ from .windows_runner_guest import (
 RUNNER_SOURCE = Path(__file__).with_name("windows_runner_guest.py")
 GIT_PACK_SOURCE = Path(__file__).with_name("git_pack.py")
 WINDOWS_GUEST_FILES = Path(__file__).with_name("windows_guest_files.py")
+WINDOWS_INPUT_DESKTOP_SOURCE = Path(__file__).with_name("windows_input_desktop.py")
 ARTIFACT_RECOVERY_SECONDS = 180
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
@@ -241,21 +242,8 @@ class WindowsRunner:
         self.vm.save()
 
 
-DESKTOP_CHECK = """Add-Type -TypeDefinition @'
-using System;using System.Text;using System.Runtime.InteropServices;
-public static class CIDesktop {
-[DllImport("user32.dll",SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint f,bool i,uint a);
-[DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool GetUserObjectInformation(IntPtr h,int n,StringBuilder s,int l,out int r);
-[DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr h);
-}
-'@;
-$h=[CIDesktop]::OpenInputDesktop(0,$false,1);if($h -eq [IntPtr]::Zero){throw 'Interactive desktop is locked or unavailable'};
-$d=[Text.StringBuilder]::new(256);$size=0;try {if(-not [CIDesktop]::GetUserObjectInformation($h,2,$d,512,[ref]$size)){throw 'Cannot inspect input desktop'}} finally {[void][CIDesktop]::CloseDesktop($h)};
-if($d.ToString() -ne 'Default'){throw 'Interactive desktop is not unlocked'};
-"""
-
-
 GUEST_PROBE_MARKER = "VM_RUNNER_GUEST_PROBE_V1 "
+MISSING_TRANSPORT_PYTHON = "Windows baseline lacks the configured transport Python"
 GUEST_PROBE_DIAGNOSTIC_LIMIT = 4096
 GUEST_PROBE_STAGES = {
     (GUEST_PROBE_MARKER + stage).encode(): stage
@@ -330,9 +318,25 @@ def transport_python(profile):
     return PureWindowsPath(profile["python"])
 
 
-def python_stdin_script(profile, source, *, isolated):
+def python_bootstrap(source):
     encoded = base64.b64encode(source).decode()
-    bootstrap = "exec(__import__('base64').b64decode('" + encoded + "'))"
+    return "exec(__import__('base64').b64decode('" + encoded + "'))"
+
+
+def desktop_probe(profile):
+    python = quote(transport_python(profile))
+    bootstrap = quote(python_bootstrap(WINDOWS_INPUT_DESKTOP_SOURCE.read_bytes()))
+    return (
+        guest_probe_marker("desktop")
+        + f"$pythonPresent=Test-Path -LiteralPath {python} -PathType Leaf;"
+        "$desktop=$null;if($pythonPresent){"
+        f"$desktop=& {python} -I -c {bootstrap};"
+        "if($LASTEXITCODE -ne 0){throw 'Cannot inspect input desktop'};"
+        "if($desktop -isnot [string] -or $desktop -ne 'Default'){throw 'Interactive desktop is not unlocked'};};"
+    )
+
+
+def python_stdin_script(profile, source, *, isolated):
     flags = " -I -c " if isolated else " -c "
     # Reuse the first frame's reader, which may already hold the remaining input.
     return (
@@ -340,7 +344,7 @@ def python_stdin_script(profile, source, *, isolated):
         "$data | & "
         + quote(transport_python(profile))
         + flags
-        + quote(bootstrap)
+        + quote(python_bootstrap(source))
         + ";exit $LASTEXITCODE"
     )
 
@@ -590,23 +594,27 @@ class Parallels:
         self.save()
         deadline = time.monotonic() + self.profile.get("boot_timeout", DEFAULT_BOOT_TIMEOUT)
         script = (
-            guest_probe_marker("desktop")
-            + DESKTOP_CHECK
-            + "Write-Output 'ready';"
+            desktop_probe(self.profile)
+            + "if($pythonPresent){Write-Output 'ready'}else{Write-Output 'missing-python'};"
             + guest_probe_marker("complete")
         )
         diagnostics = {"exit255Count": 0, "recovered": False}
         try:
             while (now := time.monotonic()) < deadline:
                 try:
-                    self.powershell(
+                    result = self.powershell(
                         script,
                         timeout=10,
                         deadline=min(now + 10, deadline),
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
+                        capture_output=True,
                     )
+                    response = result.stdout.strip()
+                    if response not in (b"ready", b"missing-python"):
+                        raise RuntimeError("Unexpected Windows guest readiness response")
                     diagnostics["recovered"] = True
+                    if response == b"missing-python":
+                        self.receipt["windowsGuestInspectionProfileMismatch"] = "toolsPythonPresent"
+                        raise RuntimeError(MISSING_TRANSPORT_PYTHON)
                     return
                 except subprocess.SubprocessError as error:
                     record_guest_probe_failure(diagnostics, error)
@@ -617,10 +625,8 @@ class Parallels:
                 self.receipt["windowsGuestReadinessTransport"] = diagnostics
 
     def info(self):
-        python = transport_python(self.profile)
         script = (
-            guest_probe_marker("desktop")
-            + DESKTOP_CHECK
+            desktop_probe(self.profile)
             + guest_probe_marker("workspace")
             + "$w="
             + quote(self.work_folder)
@@ -634,8 +640,8 @@ class Parallels:
             + guest_probe_marker("result")
             + "[pscustomobject]@{osVersion=$os.Version;build=$os.BuildNumber;"
             "architecture=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString();"
-            "session=(Get-Process -Id $PID).SessionId;user=[Environment]::UserName;activated=($null -ne $lic);desktop=$d.ToString();"
-            "toolsPythonPresent=(Test-Path -LiteralPath " + quote(python) + " -PathType Leaf);"
+            "session=(Get-Process -Id $PID).SessionId;user=[Environment]::UserName;activated=($null -ne $lic);desktop=$desktop;"
+            "toolsPythonPresent=$pythonPresent;"
             "workspaceEntries=$wc;workEntries=@(Get-ChildItem -LiteralPath "
             + quote(self.profile["work_root"])
             + " -Force).Count}"
@@ -676,7 +682,7 @@ class Parallels:
             )
         if value.get("toolsPythonPresent") is not True:
             self.receipt["windowsGuestInspectionProfileMismatch"] = "toolsPythonPresent"
-            raise RuntimeError("Windows baseline lacks the configured transport Python")
+            raise RuntimeError(MISSING_TRANSPORT_PYTHON)
         return value
 
     def is_running(self):
