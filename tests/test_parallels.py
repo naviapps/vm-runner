@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from tests._parallels_fixtures import guest_inspection, sealed_policy
 from tests._receipt_fixture import receipt_binary
 from vm_runner import windows_local_guest, windows_runner_guest
-from vm_runner.local_windows import _ValidatedSource
+from vm_runner.local_windows import _ValidatedSource, prepare_owned_source_archive
 from vm_runner.parallels import (
     STOP_OBSERVATION_SECONDS,
     STOP_PROBE_SECONDS,
@@ -750,24 +750,27 @@ class ParallelsTests(unittest.TestCase):
         self.assertTrue(transfer["setupComplete"])
         self.assertEqual(archive.read_bytes(), b"replacement after verification")
 
-    def test_verified_source_archive_still_requires_safe_zip_members(self):
+    def test_source_archive_path_requires_safe_zip_members(self):
         archive, _ = self.source_archive()
         with zipfile.ZipFile(archive, "w") as packed:
             packed.writestr("lease.json", b"owned by the workspace")
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
 
-        with (
-            archive.open("rb") as stream,
-            self.assertRaisesRegex(ValueError, "ownership record"),
-        ):
-            self.vm.install_sources(
-                self.runner_directory,
-                archive,
-                digest,
-                io.BytesIO(),
-                verified_archive=(stream, archive.stat().st_size, digest),
-            )
+        with self.assertRaisesRegex(ValueError, "ownership record"):
+            self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
 
+        self.vm.powershell.assert_not_called()
+        self.assertNotIn("sourceTransfer", self.receipt)
+
+    def test_owned_source_archive_change_rejected_before_creating_a_transfer(self):
+        archive, digest = self.source_archive()
+        archive.chmod(0o600)
+        with prepare_owned_source_archive(archive) as (_, source):
+            archive.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "Owned Windows source archive changed"):
+                self.vm.install_sources(
+                    self.runner_directory, archive, digest, io.BytesIO(), verified_archive=source
+                )
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceTransfer", self.receipt)
 

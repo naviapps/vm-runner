@@ -922,7 +922,6 @@ class Parallels:
         from .local_windows import (
             WindowsSession,
             _source_snapshot,
-            _validate_source_zip,
             _ValidatedSource,
         )
 
@@ -934,22 +933,19 @@ class Parallels:
             or "guestRunner" in self.receipt
         ):
             raise RuntimeError("Source setup requires its exact unused runner directory")
-        # A direct workspace can hand over an already verified, unlinked archive.
+        if verified_archive is not None and not isinstance(verified_archive, _ValidatedSource):
+            raise TypeError("Expected a VM Runner verified source archive")
+        # Local preparation can hand over a descriptor already verified before the lease.
         source = (
             _source_snapshot(archive, expected_digest=digest)
             if verified_archive is None
             else nullcontext(verified_archive)
         )
         with source as prepared:
-            if isinstance(prepared, _ValidatedSource):
-                snapshot, size, checksum = prepared.stream, prepared.size, prepared.sha256
-            else:
-                snapshot, size, checksum = prepared
-            if checksum != digest:
+            if prepared.sha256 != digest:
                 raise RuntimeError("Source archive differs from its configured checksum")
-            if not isinstance(prepared, _ValidatedSource):
-                _validate_source_zip(snapshot)
-                prepared = _ValidatedSource(snapshot, size, checksum)
+            prepared.verify()
+            size = prepared.size
             transfer = {"name": "vm-runner-" + str(uuid.uuid4()), "lease": str(uuid.uuid4())}
             self.receipt["sourceTransfer"] = transfer
             self.save()

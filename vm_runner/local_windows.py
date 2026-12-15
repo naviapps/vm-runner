@@ -107,6 +107,32 @@ def _source_snapshot(payload, *, deadline=None, expected_digest=None):
         yield _ValidatedSource(snapshot, size, digest)
 
 
+def _source_guard(path, stream):
+    """Check that an open archive remains private, named, and unchanged."""
+    initial = os.fstat(stream.fileno())
+    if not _private_file(initial):
+        raise ValueError("Expected a private regular Windows source archive")
+    if initial.st_size > MAXIMUM_BYTES:
+        raise ValueError("Source archive exceeds size limit")
+    identity = _identity(initial)
+
+    def check():
+        current = os.fstat(stream.fileno())
+        try:
+            named = path.lstat()
+        except FileNotFoundError:
+            raise ValueError("Owned Windows source archive changed after opening") from None
+        if (
+            not _private_file(current)
+            or _identity(current) != identity
+            or _identity(named) != identity
+        ):
+            raise ValueError("Owned Windows source archive changed after opening")
+
+    check()
+    return initial, check
+
+
 @contextmanager
 def prepare_owned_source_archive(payload):
     """Validate a retained ZIP created in a private directory for this job.
@@ -121,27 +147,7 @@ def prepare_owned_source_archive(payload):
         state_directory(None, path.parent, owned=True, private=True) as (directory, _),
         os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream,
     ):
-        initial = os.fstat(stream.fileno())
-        if not _private_file(initial):
-            raise ValueError("Expected a private regular Windows source archive")
-        if initial.st_size > MAXIMUM_BYTES:
-            raise ValueError("Source archive exceeds size limit")
-        identity = _identity(initial)
-
-        def check():
-            current = os.fstat(stream.fileno())
-            try:
-                named = path.lstat()
-            except FileNotFoundError:
-                raise ValueError("Owned Windows source archive changed after opening") from None
-            if (
-                not _private_file(current)
-                or _identity(current) != identity
-                or _identity(named) != identity
-            ):
-                raise ValueError("Owned Windows source archive changed after opening")
-
-        check()
+        initial, check = _source_guard(path, stream)
         size, digest = copy_with_digest(stream, None, maximum_bytes=MAXIMUM_BYTES)
         if size != initial.st_size:
             raise ValueError("Owned Windows source archive changed after opening")

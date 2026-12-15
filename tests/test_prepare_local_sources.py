@@ -12,8 +12,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
+from tests._receipt_fixture import receipt_binary
+from vm_runner.artifacts import MAXIMUM_BYTES, copy_with_digest
 from vm_runner.git_pack import restore_git_pack
-from vm_runner.prepare_local_sources import _pack, _pack_repository, main, prepare
+from vm_runner.local_windows import _validate_source_zip
+from vm_runner.prepare_local_sources import _pack, _pack_repository, main, prepare, prepare_windows
 from vm_runner.sources import _offline_git, validate_archive
 
 
@@ -140,6 +143,36 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 maximum_bytes=expanded_bytes,
             )
         self.assertFalse(limited.exists())
+        self.assertFalse(list(self.root.glob(".local-sources-*")))
+
+    def test_windows_preparation_retains_the_same_validated_archive_for_upload(self):
+        repositories = {self.tooling_url: self.source}
+        with (
+            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}),
+            patch(
+                "vm_runner.local_windows._validate_source_zip", wraps=_validate_source_zip
+            ) as validate,
+            patch(
+                "vm_runner.prepare_local_sources.copy_with_digest", wraps=copy_with_digest
+            ) as digest,
+            prepare_windows(
+                self.workspace, repositories, self.output, source_manifest=self.source_manifest
+            ) as (receipt, snapshot),
+        ):
+            validate.assert_called_once_with(snapshot.stream)
+            digest.assert_called_once_with(snapshot.stream, None, maximum_bytes=MAXIMUM_BYTES)
+            snapshot.verify()
+            self.assertEqual(self.output.stat().st_ino, os.fstat(snapshot.stream.fileno()).st_ino)
+            content = self.output.read_bytes()
+            self.assertEqual(snapshot.stream.read(), content)
+            self.assertEqual(receipt["sha256"], hashlib.sha256(content).hexdigest())
+            self.assertEqual((snapshot.size, snapshot.sha256), (len(content), receipt["sha256"]))
+            self.assertEqual(self.output.stat().st_nlink, 1)
+            self.output.rename(self.output.with_suffix(".original"))
+            self.output.write_bytes(content)
+            with self.assertRaisesRegex(ValueError, "Owned Windows source archive changed"):
+                snapshot.verify()
+        self.assertTrue(snapshot.stream.closed)
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
     def restore_mirror(self, archive, source):

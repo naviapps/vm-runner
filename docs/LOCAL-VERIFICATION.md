@@ -179,6 +179,10 @@ Python callers that prepare sources locally can call
 `vm_runner.prepare_local_sources.prepare(workspace, repositories, output, source_manifest=...)`.
 It accepts the repository mapping as clone URLs to checkout paths and returns
 the verified archive's `sha256`, `bytes`, and `manifest` after publication.
+For a Parallels session, `prepare_windows` accepts the same inputs and yields the
+receipt and a verified archive in a context. Use a private output directory and
+keep the context open through `install_sources(..., verified_archive=archive)`
+to send the verified file directly. The saved ZIP remains available afterward.
 
 Pass the archive and the same pin file together before `--`. Direct execution uses
 local mirrors without injecting credentials or fetching private dependencies.
