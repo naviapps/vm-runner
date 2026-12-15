@@ -4,7 +4,7 @@ mod receipt;
 use receipt::Location;
 use serde_json::Value;
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -151,6 +151,14 @@ fn inspect(location: Location, options: Options) -> Check<Value> {
     Ok(summary)
 }
 
+fn workspace_limit(limit: &OsStr) -> Check<u64> {
+    Ok(limit
+        .to_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|limit| (1..=archive::MAXIMUM_BYTES).contains(limit))
+        .ok_or("Invalid workspace size limit")?)
+}
+
 fn run() -> Check<()> {
     let mut arguments = std::env::args_os().skip(1).peekable();
     match arguments.peek().and_then(|argument| argument.to_str()) {
@@ -158,7 +166,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("6");
+            println!("7");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -186,21 +194,31 @@ fn run() -> Check<()> {
             )?;
             return Ok(());
         }
+        Some("--capture-workspace-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [source, limit] = args.as_slice() else {
+                return Err("--capture-workspace-v1 requires SOURCE MAXIMUM_BYTES".into());
+            };
+            let captured = archive::workspace::capture(
+                Path::new(source),
+                io::stdin().lock(),
+                workspace_limit(limit)?,
+            )?;
+            let mut output = BufWriter::new(io::stdout().lock());
+            serde_json::to_writer(&mut output, &captured)?;
+            output.flush()?;
+            return Ok(());
+        }
         Some("--write-workspace-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [source, limit, format] = args.as_slice() else {
                 return Err("--write-workspace-v1 requires SOURCE MAXIMUM_BYTES tar|zip".into());
             };
-            let limit = limit
-                .to_str()
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|limit| (1..=archive::MAXIMUM_BYTES).contains(limit))
-                .ok_or("Invalid workspace archive size limit")?;
             let (bytes, sha256) = archive::workspace::write(
                 Path::new(source),
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),
-                limit,
+                workspace_limit(limit)?,
                 format.to_str().ok_or("Invalid workspace archive format")?,
             )?;
             writeln!(

@@ -12,6 +12,7 @@ caseless = "0.2.2"
 rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha1 = "0.11.0"
 sha2 = "0.11.1"
 tar = { version = "0.4.46", default-features = false }
 unicode-normalization = "0.1.26"

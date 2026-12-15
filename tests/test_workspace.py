@@ -305,6 +305,27 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(source["dirty"])
         self.assertTrue(source["indexDirty"])
 
+    def test_sha256_git_capture_matches_git_for_executable_and_link(self):
+        self.source = self.root / "sha256-repository"
+        self.source.mkdir()
+        self.git("init", "-q", "--template=", "--object-format=sha256")
+        executable = self.source / "executable"
+        executable.write_bytes(b"workspace bytes\n" * 5000)
+        executable.chmod(0o755)
+        (self.source / "alias").symlink_to(executable.name)
+        self.git("add", ".")
+        self.git("commit", "-qm", "SHA-256 fixture")
+
+        snapshot = workspace.snapshot_workspace(self.source)
+        _, receipt = self.verify(expect_snapshot_sha256=snapshot["snapshotSha256"])
+        self.assertFalse(snapshot["dirty"])
+        files = receipt["workspace"]["source"]["files"]
+        for name, mode in (("executable", "100755"), ("alias", "120000")):
+            self.assertEqual(files[name]["mode"], mode)
+            self.assertEqual(
+                files[name]["gitBlob"], self.git("rev-parse", f"HEAD:{name}").decode().strip()
+            )
+
     def test_snapshot_digest_binds_the_commit_but_content_digest_allows_an_empty_commit(self):
         original = workspace.snapshot_workspace(self.source)
         self.git("commit", "--allow-empty", "-qm", "same source files")
@@ -1527,48 +1548,33 @@ class WorkspaceTests(unittest.TestCase):
             self.verify()
         self.execution.assert_not_called()
 
-    def test_regular_file_replaced_during_first_capture_never_reaches_execution(self):
-        replacement = self.root / "replacement.txt"
-        replacement.write_bytes(b"different inode")
-        stat = os.stat
-        reads = 0
+    def test_capture_rejects_a_replaced_source_directory_even_with_equal_bytes(self):
+        capture = workspace._capture
 
-        def replace_at_recheck(path, *args, **kwargs):
-            nonlocal reads
-            if path == "tracked.txt" and kwargs.get("dir_fd") is not None:
-                reads += 1
-                if reads == 2:
-                    replacement.replace(self.source / path)
-            return stat(path, *args, **kwargs)
+        def replace_root(*args):
+            previous = self.root / "previous"
+            self.source.rename(previous)
+            shutil.copytree(previous, self.source)
+            return capture(*args)
 
         with (
             patch.object(workspace, "_payload") as payload,
-            patch.object(workspace.os, "stat", side_effect=replace_at_recheck),
-            self.assertRaisesRegex(ValueError, "Source changed while being captured"),
+            patch.object(workspace, "_capture", side_effect=replace_root),
+            self.assertRaisesRegex(ValueError, "Workspace source directory changed"),
         ):
             self.verify()
         payload.assert_not_called()
         self.execution.assert_not_called()
 
-    def test_tracked_file_removed_during_capture_leaves_no_partial_archive_member(self):
+    def test_missing_tracked_file_leaves_no_partial_archive_member(self):
         nested = self.source / "nested"
         nested.mkdir()
         target = nested / "tracked.bin"
-        target.write_bytes(b"x" * (workspace.TRANSFER_BYTES + 1))
+        target.write_bytes(b"tracked source")
         self.git("add", "nested/tracked.bin")
-        stat = os.stat
-        reads = 0
-
-        def remove_at_recheck(path, *args, **kwargs):
-            nonlocal reads
-            if path == "tracked.bin" and kwargs.get("dir_fd") is not None:
-                reads += 1
-                if reads == 2:
-                    target.unlink()
-            return stat(path, *args, **kwargs)
-
-        with patch.object(workspace.os, "stat", side_effect=remove_at_recheck):
-            _, receipt = self.verify()
+        target.unlink()
+        nested.rmdir()
+        _, receipt = self.verify()
         self.assertEqual(receipt["workspace"]["source"]["missing"], ["nested/tracked.bin"])
         with tarfile.open(fileobj=io.BytesIO(self.uploads[0])) as archive:
             self.assertFalse(any(name.startswith("source/nested") for name in archive.getnames()))

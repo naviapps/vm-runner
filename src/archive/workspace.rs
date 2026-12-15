@@ -1,14 +1,16 @@
-//! Verify the captured inventory while streaming the original workspace.
+//! Capture and archive selected workspace files without following links.
 
 use super::writer::{TarWriter, ZipWriter};
 use super::{
     DigestReader, Kind, MAXIMUM_BYTES, MAXIMUM_ZIP_ENTRIES, Paths, Result, case_fold, exact_parts,
     hex_digest, open_file_at, open_member_parent, open_root, stat_identity,
 };
-use rustix::fs::{AtFlags, FileType, fstat, readlinkat, statat};
-use serde::Deserialize;
+use rustix::fs::{AtFlags, FileType, Stat, fstat, readlinkat, statat};
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -29,12 +31,42 @@ struct Request {
     selection: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct CapturedMember {
     bytes: u64,
     sha256: String,
     mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     link: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum GitFormat {
+    Sha1,
+    Sha256,
+}
+
+#[derive(Deserialize)]
+struct CaptureRequest {
+    root: (u64, u64),
+    names: Vec<String>,
+    object_format: Option<GitFormat>,
+}
+
+#[derive(Serialize)]
+struct CaptureRecord {
+    #[serde(flatten)]
+    member: CapturedMember,
+    #[serde(rename = "gitBlob")]
+    git_blob: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct Capture {
+    files: BTreeMap<String, CaptureRecord>,
+    missing: Vec<String>,
+    bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -84,28 +116,86 @@ fn source_parts(name: &str) -> Result<impl Iterator<Item = &str> + Clone> {
 
 fn check_missing(root: &File, name: &str) -> Result<()> {
     let _ = source_parts(name)?;
-    let observed = open_member_parent(root, name)
-        .and_then(|(parent, leaf)| Ok(statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?));
-    match observed {
+    match Member::open(root, name) {
         Ok(_) => Err("Missing workspace source appeared while capturing source".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
 
+struct Member<'a> {
+    name: &'a str,
+    parent: File,
+    leaf: &'a str,
+    before: Stat,
+}
+
+impl<'a> Member<'a> {
+    fn open(root: &File, name: &'a str) -> io::Result<Self> {
+        let (parent, leaf) = open_member_parent(root, name)?;
+        let before = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(Self {
+            name,
+            parent,
+            leaf,
+            before,
+        })
+    }
+
+    fn recheck(&self, root: &File, changed: &'static str) -> Result<()> {
+        let current = Self::open(root, self.name).map_err(|_| changed)?;
+        if stat_identity(&current.before) != stat_identity(&self.before) {
+            return Err(changed.into());
+        }
+        Ok(())
+    }
+
+    fn read_link(&self, root: &File, changed: &'static str) -> Result<CString> {
+        let target = readlinkat(&self.parent, self.leaf, Vec::new()).map_err(|_| changed)?;
+        self.recheck(root, changed)?;
+        Ok(target)
+    }
+
+    fn regular_mode(&self) -> Option<&'static str> {
+        if FileType::from_raw_mode(self.before.st_mode) != FileType::RegularFile
+            || self.before.st_nlink != 1
+        {
+            return None;
+        }
+        Some(if self.before.st_mode & 0o111 == 0 {
+            "100644"
+        } else {
+            "100755"
+        })
+    }
+
+    fn check_file(&self, file: &File, changed: &'static str) -> Result<()> {
+        if stat_identity(&fstat(file)?) != stat_identity(&self.before) {
+            return Err(changed.into());
+        }
+        Ok(())
+    }
+
+    fn open_file(&self, changed: &'static str) -> Result<File> {
+        let file = open_file_at(&self.parent, self.leaf).map_err(|_| changed)?;
+        self.check_file(&file, changed)?;
+        Ok(file)
+    }
+}
+
+fn link_digest(target: &str) -> String {
+    let digest = Sha256::new().chain_update(b"symlink:").chain_update(target);
+    hex_digest(&digest.finalize())
+}
+
 fn check_link(root: &File, name: &str, target: &str, captured: &CapturedMember) -> Result<()> {
     let changed = "Source archive link changed";
-    let (parent, leaf) = open_member_parent(root, name).map_err(|_| changed)?;
-    let before = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| changed)?;
-    let actual = readlinkat(&parent, leaf, Vec::new()).map_err(|_| changed)?;
-    let (parent, leaf) = open_member_parent(root, name).map_err(|_| changed)?;
-    let current = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| changed)?;
-    let digest = Sha256::new().chain_update(b"symlink:").chain_update(target);
+    let member = Member::open(root, name).map_err(|_| changed)?;
+    let actual = member.read_link(root, changed)?;
     if captured.mode != "120000"
         || actual.as_bytes() != target.as_bytes()
         || target.len() as u64 != captured.bytes
-        || hex_digest(&digest.finalize()) != captured.sha256
-        || stat_identity(&current) != stat_identity(&before)
+        || link_digest(target) != captured.sha256
     {
         return Err(changed.into());
     }
@@ -124,32 +214,136 @@ fn write_file(
         _ => return Err("Unexpected source archive file mode".into()),
     };
     let changed = "Source archive file metadata changed";
-    let (parent, leaf) = open_member_parent(root, name).map_err(|_| changed)?;
-    let before = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| changed)?;
-    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile
-        || before.st_nlink != 1
-        || u64::try_from(before.st_size)? != captured.bytes
-        || (before.st_mode & 0o111 != 0) != (mode & 0o111 != 0)
+    let member = Member::open(root, name).map_err(|_| changed)?;
+    if member.regular_mode() != Some(captured.mode.as_str())
+        || u64::try_from(member.before.st_size)? != captured.bytes
     {
         return Err(changed.into());
     }
-    let file = open_file_at(&parent, leaf).map_err(|_| changed)?;
-    if stat_identity(&fstat(&file)?) != stat_identity(&before) {
-        return Err(changed.into());
-    }
+    let file = member.open_file(changed)?;
     let mut content = DigestReader::new(&file, captured.bytes);
     archive.file(name, mode, captured.bytes, &mut content)?;
     if content.finish()? != captured.sha256 {
         return Err("Source archive file contents changed".into());
     }
-    let (parent, leaf) = open_member_parent(root, name).map_err(|_| changed)?;
-    let current = statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| changed)?;
-    if stat_identity(&fstat(&file)?) != stat_identity(&before)
-        || stat_identity(&current) != stat_identity(&before)
-    {
-        return Err(changed.into());
+    member.check_file(&file, changed)?;
+    member.recheck(root, changed)
+}
+
+fn read_inventory<T: serde::de::DeserializeOwned>(input: impl Read) -> Result<T> {
+    let mut bytes = Vec::new();
+    input.take(2 * MAXIMUM_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > 2 * MAXIMUM_BYTES {
+        return Err("Workspace inventory exceeds size limit".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn git_blob<D: Digest>(mut input: impl Read, size: u64) -> io::Result<String> {
+    let mut digest = D::new();
+    digest.update(format!("blob {size}\0").as_bytes());
+    let mut buffer = [0; 65536];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(hex_digest(&digest.finalize()))
+}
+
+fn blob_for(format: Option<&GitFormat>, input: impl Read, size: u64) -> io::Result<Option<String>> {
+    match format {
+        Some(GitFormat::Sha1) => git_blob::<Sha1>(input, size).map(Some),
+        Some(GitFormat::Sha256) => git_blob::<Sha256>(input, size).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn check_size(size: u64, remaining: u64) -> Result<()> {
+    if size > remaining {
+        return Err("Expanded source exceeds size limit".into());
     }
     Ok(())
+}
+
+fn capture_member(
+    root: &File,
+    member: Member<'_>,
+    remaining: u64,
+    format: Option<&GitFormat>,
+) -> Result<CaptureRecord> {
+    if FileType::from_raw_mode(member.before.st_mode) == FileType::Symlink {
+        let target = member.read_link(root, "Source link changed while being captured")?;
+        let target = target.to_str()?;
+        let bytes = target.len() as u64;
+        if !(1..=4096).contains(&bytes) {
+            return Err("Source link must have a bounded internal relative target".into());
+        }
+        check_size(bytes, remaining)?;
+        return Ok(CaptureRecord {
+            member: CapturedMember {
+                bytes,
+                sha256: link_digest(target),
+                mode: "120000".into(),
+                link: Some(target.into()),
+            },
+            git_blob: blob_for(format, target.as_bytes(), bytes)?,
+        });
+    }
+    let changed = "Source changed while being captured";
+    let mode = member.regular_mode().ok_or(
+        "Source requires regular files or bounded relative symlinks; hard links are not supported",
+    )?;
+    let bytes = u64::try_from(member.before.st_size)?;
+    check_size(bytes, remaining)?;
+    let file = member.open_file(changed)?;
+    let mut content = DigestReader::new(&file, bytes);
+    let git_blob = blob_for(format, &mut content, bytes)?;
+    let sha256 = content.finish()?;
+    member.check_file(&file, changed)?;
+    member.recheck(root, changed)?;
+    Ok(CaptureRecord {
+        member: CapturedMember {
+            bytes,
+            sha256,
+            mode: mode.into(),
+            link: None,
+        },
+        git_blob,
+    })
+}
+
+pub(crate) fn capture(source: &Path, input: impl Read, limit: u64) -> Result<Capture> {
+    let request: CaptureRequest = read_inventory(input)?;
+    if request.names.len() > MAXIMUM_ZIP_ENTRIES {
+        return Err("Source has too many entries".into());
+    }
+    let root = checked_root(source, request.root)?;
+    let mut captured = Capture::default();
+    for name in request.names {
+        let _ = source_parts(&name)?;
+        match Member::open(&root, &name) {
+            Ok(member) => {
+                let record = capture_member(
+                    &root,
+                    member,
+                    limit - captured.bytes,
+                    request.object_format.as_ref(),
+                )?;
+                captured.bytes += record.member.bytes;
+                captured.files.insert(name, record);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => captured.missing.push(name),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for name in &captured.missing {
+        check_missing(&root, name)?;
+    }
+    let _ = checked_root(source, request.root)?;
+    Ok(captured)
 }
 
 pub(crate) fn write(
@@ -164,18 +358,12 @@ pub(crate) fn write(
         "zip" => Kind::Zip,
         _ => return Err("Invalid workspace archive format".into()),
     };
-    let mut bytes = Vec::new();
-    input.take(2 * MAXIMUM_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > 2 * MAXIMUM_BYTES {
-        return Err("Workspace inventory exceeds size limit".into());
-    }
     let Request {
         root: expected_root,
         files,
         missing,
         selection,
-    } = serde_json::from_slice(&bytes)?;
-    drop(bytes);
+    } = read_inventory(input)?;
     if files.len().saturating_add(missing.len()) > MAXIMUM_ZIP_ENTRIES {
         return Err("Workspace inventory has too many entries".into());
     }

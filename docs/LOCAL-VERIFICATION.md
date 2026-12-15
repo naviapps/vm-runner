@@ -73,7 +73,8 @@ the dirty and index state and each captured file's hash. The guest receives the
 observed Git `HEAD` as `VM_RUNNER_SOURCE_COMMIT`. Producer reports can use that
 commit and `VM_RUNNER_SOURCE_FINGERPRINT` together without copying Git metadata.
 
-For a direct Tart run, preview the exact source identity:
+For a direct Tart run, preview the exact source identity with the
+[matching host companion](../README.md#install) installed:
 
 ```sh
 python3 -B -m vm_runner.workspace_snapshot /absolute/path/to/sdk
@@ -135,14 +136,14 @@ for private Git dependencies.
 An owned Tart acceptance check that verifies source integrity before and after a
 command can use `workspace_source.verify_selected_source`. Supply the exact
 commit and content and selection SHA-256 values from the frozen host plan.
-The standard-library module can be supplied with the worker's trusted Python
-code; it needs no installed tooling or Git metadata in the guest. It checks the
-selected bytes, executable bits and link targets with the same code as host
-capture. By default it rejects extra entries; after the command, allow only
-explicit generated directory roots such as `.build`. The helper still checks
-every selected file, and neither checks inside generated directories nor proves
-that a file was never changed between checks. Use it for Tart source snapshots;
-Windows transport can omit framework links and has a different filesystem contract.
+The standard-library Python module can accompany the worker's trusted code. It
+independently checks selected bytes, executable bits and link targets against the
+host capture without installed tooling or Git metadata in the guest. It rejects
+extra entries by default. After the command, allow only explicit generated
+directory roots such as `.build`. The helper still checks every selected file,
+and neither checks inside generated directories nor proves that a file was never
+changed between checks. Use it for Tart source snapshots. Windows transport can
+omit framework links and has a different filesystem contract.
 
 ## Prepare private source inputs
 

@@ -37,13 +37,7 @@ from .workspace_source import (
     _check_links,
     _digest,
     _identity,
-    _read,
-)
-from .workspace_source import (
-    TRANSFER_BYTES as TRANSFER_BYTES,
-)
-from .workspace_source import (
-    _link_target as _link_target,
+    _safe_name,
 )
 
 MAXIMUM_COMMAND_TIMEOUT = 86400
@@ -136,7 +130,7 @@ def _reject_source_marker(root):
         raise ValueError("Source collides with a workspace ownership record")
 
 
-def _capture(root, maximum_bytes, root_identity, *, confirmation_state=None):
+def _capture(root, maximum_bytes, root_identity, companion, *, confirmation_state=None):
     _reject_source_marker(root)
     initial_state = _state(root) if confirmation_state is None else confirmation_state
     before, object_format = initial_state
@@ -146,36 +140,31 @@ def _capture(root, maximum_bytes, root_identity, *, confirmation_state=None):
     names = sorted(untracked.union(before["tracked"]))
     if len(names) > 100000:
         raise ValueError("Source has too many entries")
-    files, missing, size = {}, [], 0
-    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        if _root_identity(os.fstat(descriptor)) != root_identity:
-            raise ValueError("Workspace source directory changed while capturing source")
-        for name in names:
-            try:
-                record = _read(descriptor, name, maximum_bytes - size, object_format)
-            except FileNotFoundError:
-                record = None
-            if record is None:
-                if name in untracked:
-                    raise ValueError("Untracked source changed while being captured")
-                missing.append(name)
-            else:
-                files[name] = record
-                size += record["bytes"]
-    finally:
-        os.close(descriptor)
+    for name in names:
+        _safe_name(name)
+    request = {"root": root_identity, "names": names, "object_format": object_format}
+    result = companion.run(
+        ["--capture-workspace-v1", root, str(maximum_bytes)],
+        input=json.dumps(request, ensure_ascii=False).encode(),
+        failure="Workspace source capture failed",
+    )
+    captured = json.loads(result.stdout)
+    if untracked.intersection(captured["missing"]):
+        raise ValueError("Untracked source changed while being captured")
     observed = _state(root)
     if initial_state != observed:
         raise ValueError("Git selection changed while capturing source")
-    return dict(before, files=files, missing=missing, bytes=size), observed
+    return dict(before, **captured), observed
 
 
 def _verified_capture(root, maximum_bytes):
     root_identity = _root_identity(root.lstat())
-    provenance, boundary = _capture(root, maximum_bytes, root_identity)
+    companion = local._archive_tool()
+    provenance, boundary = _capture(root, maximum_bytes, root_identity, companion)
     # Each scan rechecks Git metadata. They share the observation between them.
-    confirmation, _ = _capture(root, maximum_bytes, root_identity, confirmation_state=boundary)
+    confirmation, _ = _capture(
+        root, maximum_bytes, root_identity, companion, confirmation_state=boundary
+    )
     files = provenance["files"]
     # Independently confirm content SHA-256, mode and link target. The Git blob
     # ID is derived from the same bytes and size already covered by that check.
@@ -458,7 +447,8 @@ def verify_workspace(
             else None
         )
         root_identity = _root_identity(root.lstat())
-        provenance, boundary = _capture(root, maximum_bytes, root_identity)
+        companion = local._archive_tool()
+        provenance, boundary = _capture(root, maximum_bytes, root_identity, companion)
         provenance = _source_provenance(root, provenance)
         if (
             expect_content_sha256 is not None
@@ -491,7 +481,6 @@ def verify_workspace(
         # Keep one private archive for generation, validation and transfer.
         # The companion writes to its unbuffered descriptor.
         archive = resources.enter_context(tempfile.TemporaryFile(dir=staging, buffering=0))
-        companion = local._archive_tool()
         archive_format = "zip" if windows else "tar"
         payload_size, payload_hash = _payload(
             root,

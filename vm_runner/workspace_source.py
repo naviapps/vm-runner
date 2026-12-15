@@ -1,4 +1,4 @@
-"""Bounded byte transfer and canonical POSIX source records shared by host and guest."""
+"""Shared POSIX source policy and independent guest verification."""
 
 import hashlib
 import json

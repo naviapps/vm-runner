@@ -42,13 +42,13 @@ Verify the installation.
 Use the executable's absolute path or activate the environment for the examples
 below. Follow [host and worker setup](docs/OPERATIONS.md#host-setup) for provider tools.
 
-Local workspace packaging, Tart artifact collection, Windows source ZIP validation
-and offline receipt verification use the Rust companion `vm-runner-receipt`. Build it from
-the same reviewed VM Runner commit as the Python installation. To install it
-beside the host interpreter, run from that checkout:
+Local workspace capture and packaging, Tart artifact collection, Windows source
+ZIP validation and offline receipt verification use the Rust companion
+`vm-runner-receipt`. Build it from the same reviewed VM Runner commit as the Python
+installation. To install it beside the host interpreter, run from that checkout:
 
 ```sh
-mise exec -- cargo install --locked --path . --root "$vm_runner_environment"
+mise exec -- cargo install --locked --force --path . --root "$vm_runner_environment"
 ```
 
 On an offline execution host, place the corresponding verified host executable

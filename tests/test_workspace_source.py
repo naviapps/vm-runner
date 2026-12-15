@@ -24,7 +24,7 @@ class SelectedSourceTests(unittest.TestCase):
         descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
         try:
             for name in ("current", "src/main"):
-                records[name] = workspace._read(descriptor, name, 1024, "sha1")
+                records[name] = workspace_source._read(descriptor, name, 1024, "sha1")
         finally:
             os.close(descriptor)
         self.selection = self.root / workspace.SOURCE_FILES_NAME
