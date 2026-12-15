@@ -1,16 +1,14 @@
 """Install an archive of pinned Git sources in a Tart guest."""
 
-import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 
 if __package__:
-    from .git_pack import restore_git_pack, source_artifact
+    from .git_pack import restore_git_pack, source_artifact, verify_git_source_digest
 
 
 def git(*arguments, stdin=subprocess.DEVNULL):
@@ -30,13 +28,6 @@ def git(*arguments, stdin=subprocess.DEVNULL):
     ).strip()
 
 
-def sha256(stream):
-    digest = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-        digest.update(chunk)
-    return digest.hexdigest()
-
-
 def main():
     os.umask(0o077)
     location, expected, manifest = sys.argv[1:]
@@ -46,10 +37,10 @@ def main():
     entries = json.loads(manifest)
     names = [source_artifact(source, index) for index, source in enumerate(entries)]
     with archive.open("x+b") as stream:
-        shutil.copyfileobj(sys.stdin.buffer, stream)
+        verify_git_source_digest(
+            sys.stdin.buffer, expected, message="Source archive checksum mismatch", output=stream
+        )
         stream.seek(0)
-        if sha256(stream) != expected:
-            raise ValueError("Source archive checksum mismatch")
         sources.mkdir()
         with zipfile.ZipFile(stream) as packed:
             packed.extractall(sources, ["manifest.json", *names])
@@ -60,9 +51,9 @@ def main():
         mirror = payload.with_suffix(".git")
         revision = source["revision"]
         with payload.open("rb") as stream:
-            if sha256(stream) != source["sha256"]:
-                raise ValueError(f"Source pack checksum mismatch: {payload.name}")
-            stream.seek(0)
+            verify_git_source_digest(
+                stream, source["sha256"], message=f"Source pack checksum mismatch: {payload.name}"
+            )
             restore_git_pack(git, stream, mirror, revision)
         if git("-C", mirror, "rev-parse", "--verify", "HEAD^{commit}") != revision:
             raise ValueError(f"Source mirror revision differs: {payload.name}")

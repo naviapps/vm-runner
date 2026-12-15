@@ -29,18 +29,13 @@ def _pack_repository(local, source, destination):
 
 
 def _pack(expected, local_repositories, pending, *, maximum_bytes):
-    verified = {}
-
     def packs():
         for index, (url, source) in enumerate(sorted(expected.items())):
             path = pending.parent / f"{index}.pack"
-            verified[url] = _pack_repository(local_repositories[url], source, path)
-            yield source, path, zipfile.ZipInfo(path.name)
+            verified = _pack_repository(local_repositories[url], source, path)
+            yield source, path, zipfile.ZipInfo(path.name), verified
 
-    manifest = _write_archive(pending, packs(), remaining=maximum_bytes)
-    if any(item["sha256"] != verified[item["url"]] for item in manifest):
-        raise ValueError("Source pack changed after Git verification")
-    return manifest
+    return _write_archive(pending, packs(), remaining=maximum_bytes)
 
 
 def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=MAXIMUM_BYTES):

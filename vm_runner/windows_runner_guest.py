@@ -12,7 +12,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 if __package__:
-    from .git_pack import restore_git_pack, source_artifact
+    from .git_pack import restore_git_pack, source_artifact, verify_git_source_digest
     from .windows_guest_files import (
         command_environment,
         plain_metadata,
@@ -351,10 +351,10 @@ def prepare_sources(spec):
         mirror = payload.with_suffix(".git")
         revision = item["revision"]
         with payload.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
-                raise ValueError("Source archive checksum changed")
+            verify_git_source_digest(
+                stream, item["sha256"], message="Source archive checksum changed"
+            )
             if complete is None:
-                stream.seek(0)
                 restore_git_pack(git, stream, mirror, revision)
         plain(mirror, True)
         if plain(mirror / "shallow").read_bytes() != (revision + "\n").encode("ascii"):

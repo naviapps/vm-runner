@@ -134,14 +134,14 @@ def pack_source(source, destination, *, cancel=None, gh="gh"):
     def git(*args):
         return _git_output([*command, *map(str, args)], env, cancel)
 
-    export_git_pack(git, source["url"], destination, source["revision"])
+    return export_git_pack(git, source["url"], destination, source["revision"], capture_sha256=True)
 
 
 def _write_archive(pending, packs, *, remaining=None):
     """Store compressed Git packs in pin order and describe the exact bytes written."""
     manifest = []
     with closing(packs), zipfile.ZipFile(pending, "x") as archive:
-        for source, path, member in packs:
+        for source, path, member, verified in packs:
             with path.open("rb") as stream, archive.open(member, "w") as output:
                 size, digest = copy_with_digest(
                     stream,
@@ -149,6 +149,8 @@ def _write_archive(pending, packs, *, remaining=None):
                     maximum_bytes=remaining,
                     overflow_message="Expanded source archive exceeds size limit",
                 )
+            if digest != verified:
+                raise ValueError("Source pack changed after Git verification")
             if remaining is not None:
                 remaining -= size
             manifest.append(source | {"pack": member.filename, "sha256": digest})
@@ -171,8 +173,8 @@ def _download_packs(staging, sources, github, allowed, *, gh):
             # Observe all completed tasks before writing the members in pin order.
             for task in as_completed(batch):
                 task.result()
-            for source, path in batch.values():
-                yield source, path, zipfile.ZipInfo.from_file(path, path.name)
+            for task, (source, path) in batch.items():
+                yield source, path, zipfile.ZipInfo.from_file(path, path.name), task.result()
     finally:
         cancel.set()
         pool.shutdown(wait=True, cancel_futures=True)

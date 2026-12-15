@@ -64,6 +64,22 @@ def _pack_identity(metadata):
     )
 
 
+def verify_git_source_digest(stream, expected, *, message, output=None):
+    """Check a Git source stream, rewinding it unless writing to a separate file.
+
+    The Tart bootstrap uses system Python, including versions before file_digest.
+    """
+    digest = hashlib.sha256()
+    while chunk := stream.read(1024 * 1024):
+        if output is not None and output.write(chunk) != len(chunk):
+            raise OSError("Incomplete Git source archive write")
+        digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise ValueError(message)
+    if output is None:
+        stream.seek(0)
+
+
 def export_git_pack(git, origin, destination, revision, *, capture_sha256=False):
     """Publish one shallow pack and optionally return its verified SHA-256."""
     _require_revision(revision)

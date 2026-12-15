@@ -132,7 +132,9 @@ class SourcesTests(unittest.TestCase):
             def export(source, path, *, cancel, gh):
                 self.assertEqual(source["revision"], "a" * 40)
                 self.assertEqual(gh, config["host"]["gh"])
-                path.write_bytes(b"fixture pack")
+                data = b"fixture pack"
+                path.write_bytes(data)
+                return hashlib.sha256(data).hexdigest()
 
             with patch("vm_runner.sources.pack_source", side_effect=export):
                 archive, sources = prepare(
@@ -385,7 +387,9 @@ class SourcesTests(unittest.TestCase):
                 self.assertFalse(list(path.parent.glob("*.pack")))
             else:
                 first_batch.wait()
-            path.write_text(source["repository"], encoding="utf-8")
+            data = source["repository"].encode()
+            path.write_bytes(data)
+            return hashlib.sha256(data).hexdigest()
 
         github.verify_repository.side_effect = verify
         with (
@@ -401,6 +405,27 @@ class SourcesTests(unittest.TestCase):
                 )
                 for source in sources:
                     self.assertEqual(packed.read(source["pack"]).decode(), source["repository"])
+
+    def test_changed_online_pack_does_not_replace_a_complete_archive(self):
+        config = source_config({"test/source": {"id": 2}})
+        github = Mock()
+        github.request.return_value = repository_file(json.dumps({SOURCE_URL: "a" * 40}).encode())
+
+        def export(source, path, *, cancel, gh):
+            path.write_bytes(b"replaced pack")
+            return hashlib.sha256(b"verified pack").hexdigest()
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("vm_runner.sources.pack_source", side_effect=export),
+        ):
+            root = Path(temporary)
+            existing = root / "sources.zip"
+            existing.write_bytes(b"previous complete archive")
+            with self.assertRaisesRegex(ValueError, "Source pack changed after Git verification"):
+                prepare(config, "test/consumer", "c" * 40, github, root)
+            self.assertEqual(existing.read_bytes(), b"previous complete archive")
+            self.assertEqual(list(root.iterdir()), [existing])
 
     def test_later_pack_failure_cancels_git_and_keeps_existing_archive(self):
         pins = {"test/first": "a" * 40, "test/second": "b" * 40}

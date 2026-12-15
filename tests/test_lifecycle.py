@@ -1733,14 +1733,16 @@ macAddress = "00:00:00:00:00:01"
             self.assertEqual(uploaded.read(), original)
             self.assertEqual(archive.read_bytes(), b"changed retained archive")
 
+        def export_pack(source, path, **options):
+            data = b"pack"
+            path.write_bytes(data)
+            return hashlib.sha256(data).hexdigest()
+
         vm.create.side_effect = replace_retained_archive
         vm.install_sources.side_effect = install
         with (
             patch("vm_runner.controller.prepare_sources", wraps=prepared),
-            patch(
-                "vm_runner.sources.pack_source",
-                side_effect=lambda source, path, **_: path.write_bytes(b"pack"),
-            ),
+            patch("vm_runner.sources.pack_source", side_effect=export_pack),
         ):
             directory = run_job(*args)
         vm.install_sources.assert_called_once()
