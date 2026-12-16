@@ -308,6 +308,7 @@ fn manifest_matches_existing_ascii_wire_format_and_bounds() {
         .unwrap()
     };
     let files = BTreeMap::from([
+        ("ASCII\u{7f}text".into(), member()),
         ("café".into(), member()),
         ("🤞".into(), member()),
         ("quote \"".into(), member()),
@@ -316,7 +317,7 @@ fn manifest_matches_existing_ascii_wire_format_and_bounds() {
     assert!(omitted.is_empty());
     assert_eq!(
         selection,
-        "{\"version\":1,\"files\":[\"caf\\u00e9\",\"quote \\\"\",\"\\ud83e\\udd1e\"]}\n"
+        b"{\"version\":1,\"files\":[\"ASCII\\u007ftext\",\"caf\\u00e9\",\"quote \\\"\",\"\\ud83e\\udd1e\"]}\n"
     );
 
     let long_component = "a".repeat(1024);

@@ -3,20 +3,20 @@
 pub(crate) mod guest;
 
 use super::workspace_git as git;
-use super::writer::{TarWriter, ZipWriter};
+use super::writer::{ArchiveStream, TarWriter, ZipWriter};
 use super::{
     Kind, MAXIMUM_ZIP_ENTRIES, Paths, Result, SourceMember, case_fold, exact_parts, hex_digest,
     open_root,
 };
 use rustix::fs::{Dir, FileType};
 use serde::{Deserialize, Serialize};
+use serde_json::ser::Formatter;
 use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -542,34 +542,49 @@ fn check_links(files: &BTreeMap<String, CaptureRecord>) -> Result<()> {
 
 // Source receipts use the original compact ASCII JSON wire format.
 // Strings are UTF-16 escaped for non-ASCII Unicode, including the DEL code point.
-fn ascii_json(value: &(impl Serialize + ?Sized)) -> Result<String> {
-    let json = serde_json::to_string(value)?;
-    if json.is_ascii() && !json.contains('\u{7f}') {
-        return Ok(json);
-    }
-    let mut ascii = String::with_capacity(json.len());
-    for ch in json.chars() {
-        if ch < '\u{7f}' {
-            ascii.push(ch);
-        } else {
-            for unit in ch.encode_utf16(&mut [0; 2]) {
-                write!(ascii, "\\u{unit:04x}")?;
+struct AsciiJson;
+
+impl Formatter for AsciiJson {
+    fn write_string_fragment<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        let mut start = 0;
+        if !fragment.is_ascii() || fragment.as_bytes().contains(&0x7f) {
+            for (index, ch) in fragment.char_indices().filter(|&(_, ch)| ch >= '\u{7f}') {
+                writer.write_all(&fragment.as_bytes()[start..index])?;
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    write!(writer, "\\u{unit:04x}")?;
+                }
+                start = index + ch.len_utf8();
             }
         }
+        writer.write_all(&fragment.as_bytes()[start..])
     }
-    Ok(ascii)
 }
 
 fn digest(value: &mut Value) -> Result<String> {
     value.sort_all_objects();
-    Ok(hex_digest(&Sha256::digest(ascii_json(value)?)))
+    let mut writer = BufWriter::new(ArchiveStream::new(
+        io::sink(),
+        u64::MAX,
+        "Source JSON exceeds size limit",
+    ));
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut writer,
+        AsciiJson,
+    ))?;
+    let stream = writer.into_inner().map_err(|error| error.into_error())?;
+    stream.finish().map(|(_, sha256)| sha256)
 }
 
-fn select(files: &BTreeMap<String, CaptureRecord>, kind: Kind) -> Result<(String, Vec<&str>)> {
-    let mut selection = String::from(r#"{"version":1,"files":["#);
-    let tail = "]}\n";
+fn select(files: &BTreeMap<String, CaptureRecord>, kind: Kind) -> Result<(Vec<u8>, Vec<&str>)> {
+    let mut selection = br#"{"version":1,"files":["#.to_vec();
+    let tail = b"]}\n";
     let mut omitted = Vec::new();
-    let mut separator = "";
+    let mut encoded = Vec::new();
+    let mut separator: &[u8] = b"";
     for (name, record) in files {
         if kind == Kind::Zip && record.member.link.is_some() {
             let framework = name.rsplit_once('/').is_some_and(|(parent, _)| {
@@ -580,20 +595,24 @@ fn select(files: &BTreeMap<String, CaptureRecord>, kind: Kind) -> Result<(String
             }
             omitted.push(name.as_str());
         } else {
-            let encoded = ascii_json(name)?;
+            encoded.clear();
+            name.serialize(&mut serde_json::Serializer::with_formatter(
+                &mut encoded,
+                AsciiJson,
+            ))?;
             if selection.len() + separator.len() + encoded.len() + tail.len() > SELECTION_LIMIT {
                 return Err("Source file selection exceeds size limit".into());
             }
-            selection.push_str(separator);
-            selection.push_str(&encoded);
-            separator = ",";
+            selection.extend_from_slice(separator);
+            selection.extend_from_slice(&encoded);
+            separator = b",";
         }
     }
-    selection.push_str(tail);
+    selection.extend_from_slice(tail);
     Ok((selection, omitted))
 }
 
-fn selection_summary(selection: &str) -> Value {
+fn selection_summary(selection: &[u8]) -> Value {
     json!({
         "file": SELECTION_NAME,
         "sha256": hex_digest(&Sha256::digest(selection)),
@@ -748,7 +767,7 @@ fn prepare_observed(
 fn write(
     root: &File,
     capture: &Capture,
-    selection: &str,
+    selection: &[u8],
     omitted: &[&str],
     output: impl Write,
     limit: u64,
@@ -809,12 +828,7 @@ fn write(
             write_file(root, name, captured, &mut archive)?;
         }
     }
-    archive.file(
-        SELECTION_NAME,
-        0o600,
-        selection.len() as u64,
-        selection.as_bytes(),
-    )?;
+    archive.file(SELECTION_NAME, 0o600, selection.len() as u64, selection)?;
     let receipt = archive.finish()?;
     for name in &capture.missing {
         check_missing(root, name)?;
