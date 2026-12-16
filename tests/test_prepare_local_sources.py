@@ -265,7 +265,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
-    def test_import_rejects_extra_members_and_pack_digest_drift_before_git(self):
+    def test_import_rejects_member_mismatch_and_pack_digest_drift_before_git(self):
         payload = b"unverified pack bytes"
         entry = {
             "repository": self.tooling_url,
@@ -275,17 +275,17 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             "sha256": hashlib.sha256(b"other pack bytes").hexdigest(),
         }
         destination = self.root / "verified.zip"
-        for extra, expected_error in (
-            (True, "Source archive members differ from its manifest"),
-            (False, "Source pack checksum changed"),
+        for members, expected_error in (
+            (("0.pack", "extra.pack"), "Source archive members differ from its manifest"),
+            (("other.pack",), "Source archive members differ from its manifest"),
+            (("0.pack",), "Source pack checksum changed"),
         ):
             with zipfile.ZipFile(self.output, "w", zipfile.ZIP_DEFLATED) as packed:
                 packed.writestr("manifest.json", json.dumps([entry]))
-                packed.writestr(entry["pack"], payload)
-                if extra:
-                    packed.writestr("extra.pack", b"unlisted bytes")
+                for name in members:
+                    packed.writestr(name, payload)
             with (
-                self.subTest(extra=extra),
+                self.subTest(members=members),
                 self.assertRaisesRegex(ValueError, expected_error),
             ):
                 validate_archive(

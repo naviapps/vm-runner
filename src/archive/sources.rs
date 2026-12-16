@@ -14,7 +14,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -219,8 +219,7 @@ fn invalid(error: zip::result::ZipError) -> String {
 }
 
 fn read_manifest(archive: &mut ZipArchive<BufReader<File>>, limit: u64) -> Result<Vec<Pack>> {
-    let mut members = HashSet::new();
-    visit_windows_zip(archive, limit, invalid, |_, name, directory, entry| {
+    visit_windows_zip(archive, limit, invalid, |_, _, directory, entry| {
         if directory
             || !matches!(
                 entry.compression(),
@@ -229,7 +228,6 @@ fn read_manifest(archive: &mut ZipArchive<BufReader<File>>, limit: u64) -> Resul
         {
             return Err("Unsupported source ZIP member".into());
         }
-        members.insert(name.to_owned());
         Ok(())
     })?;
     let manifest: Vec<Pack> = {
@@ -249,14 +247,14 @@ fn read_manifest(archive: &mut ZipArchive<BufReader<File>>, limit: u64) -> Resul
     if manifest.is_empty() {
         return Err("Source manifest must be a nonempty list".into());
     }
-    members.remove(MANIFEST);
+    // The ZIP scan rejected duplicates, and each manifest record names a distinct pack.
     for (index, item) in manifest.iter().enumerate() {
         item.check(index)?;
-        if !members.remove(&item.pack) {
+        if archive.index_for_name_raw(item.pack.as_bytes()).is_none() {
             return Err("Source archive members differ from its manifest".into());
         }
     }
-    if !members.is_empty() {
+    if archive.len() != manifest.len() + 1 {
         return Err("Source archive members differ from its manifest".into());
     }
 

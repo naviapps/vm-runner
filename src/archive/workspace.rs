@@ -82,6 +82,11 @@ struct Capture {
     bytes: u64,
 }
 
+enum ArchiveMembers<'a> {
+    Tar(BTreeSet<&'a str>),
+    Zip(&'a [&'a str]),
+}
+
 enum WorkspaceArchive<W: Write> {
     Tar(TarWriter<W>),
     Zip(Box<ZipWriter<W>>),
@@ -476,22 +481,23 @@ fn link_target<'a>(name: &'a str, target: &'a str) -> Result<Vec<&'a str>> {
     Ok(parts)
 }
 
-fn check_links(files: &BTreeMap<String, CaptureRecord>) -> Result<()> {
-    let mut paths = BTreeSet::from([""]);
+fn parents(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices('/').map(|(index, _)| &name[..index])
+}
+
+fn check_links(files: &BTreeMap<String, CaptureRecord>) -> Result<BTreeSet<&str>> {
+    let mut directories = BTreeSet::new();
     let mut links = BTreeMap::new();
-    if files.is_empty() {
-        return Ok(());
-    }
+    let mut entries = 1; // The archive root.
     for (name, record) in files {
-        paths.insert(name);
-        for (index, _) in name.match_indices('/') {
-            let parent = &name[..index];
+        entries += 1;
+        for parent in parents(name) {
             if files.contains_key(parent) {
                 return Err("Source entry has a file or symlink parent".into());
             }
-            paths.insert(parent);
+            entries += usize::from(directories.insert(parent));
         }
-        if paths.len() > MAXIMUM_ZIP_ENTRIES {
+        if entries > MAXIMUM_ZIP_ENTRIES {
             return Err("Source has too many entries".into());
         }
         if let Some(target) = record.member.link.as_deref() {
@@ -523,7 +529,7 @@ fn check_links(files: &BTreeMap<String, CaptureRecord>) -> Result<()> {
                 }
                 destination.splice(..length, target.iter().copied());
             } else {
-                if !paths.contains(prefix.as_str()) {
+                if !files.contains_key(prefix.as_str()) && !directories.contains(prefix.as_str()) {
                     return Err("Dangling or unselected source link target".into());
                 }
                 if prefix == *name
@@ -537,7 +543,7 @@ fn check_links(files: &BTreeMap<String, CaptureRecord>) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(directories)
 }
 
 // Source receipts use the original compact ASCII JSON wire format.
@@ -693,7 +699,7 @@ fn prepare_observed(
     kind: Kind,
 ) -> Result<Value> {
     let files = &observation.capture.files;
-    check_links(files)?;
+    let directories = check_links(files)?;
     let mut file_value = serde_json::to_value(files)?;
     let content_sha256 = digest(&mut file_value)?;
     expect(
@@ -730,14 +736,17 @@ fn prepare_observed(
         }
     }
     let root = checked_root(source, request.root)?;
+    let members = match kind {
+        Kind::Tar => ArchiveMembers::Tar(directories),
+        Kind::Zip => ArchiveMembers::Zip(&omitted),
+    };
     let (bytes, sha256) = write(
         &root,
         &observation.capture,
         &selection,
-        &omitted,
+        members,
         output,
         limit,
-        kind,
     )?;
     verify_state(source, request.root, &observation.boundary)?;
     let format = if kind == Kind::Tar { "tar" } else { "zip" };
@@ -768,15 +777,17 @@ fn write(
     root: &File,
     capture: &Capture,
     selection: &[u8],
-    omitted: &[&str],
+    members: ArchiveMembers<'_>,
     output: impl Write,
     limit: u64,
-    kind: Kind,
 ) -> Result<(u64, String)> {
+    let (kind, omitted): (Kind, &[&str]) = match &members {
+        ArchiveMembers::Tar(_) => (Kind::Tar, &[]),
+        ArchiveMembers::Zip(omitted) => (Kind::Zip, omitted),
+    };
     let files = &capture.files;
     let mut paths = Paths::default();
     paths.add(SELECTION_NAME, false, kind)?;
-    let mut directories = BTreeSet::new();
     let mut expanded = selection.len() as u64;
     for (name, record) in files {
         if omitted.binary_search(&name.as_str()).is_ok() {
@@ -785,13 +796,13 @@ fn write(
         let mut parts = source_parts(name)?;
         paths.add(name, false, kind)?;
         expanded = expanded.saturating_add(record.member.bytes);
-        if kind == Kind::Tar {
-            directories.extend(name.match_indices('/').map(|(index, _)| &name[..index]));
-        } else if parts.next().is_some_and(|part| {
-            WINDOWS_RESERVED_ROOTS
-                .iter()
-                .any(|root| case_fold(part.chars()).eq(root.chars()))
-        }) {
+        if kind == Kind::Zip
+            && parts.next().is_some_and(|part| {
+                WINDOWS_RESERVED_ROOTS
+                    .iter()
+                    .any(|root| case_fold(part.chars()).eq(root.chars()))
+            })
+        {
             return Err("Source archive collides with a workspace ownership record".into());
         }
     }
@@ -802,8 +813,8 @@ fn write(
         return Err("Expanded source archive exceeds size limit".into());
     }
 
-    let mut archive = match kind {
-        Kind::Tar => {
+    let mut archive = match members {
+        ArchiveMembers::Tar(directories) => {
             let mut archive = TarWriter::new(output, limit);
             archive.directory("source", 0o700)?;
             for name in directories {
@@ -811,7 +822,7 @@ fn write(
             }
             WorkspaceArchive::Tar(archive)
         }
-        Kind::Zip => WorkspaceArchive::Zip(Box::new(ZipWriter::new(
+        ArchiveMembers::Zip(_) => WorkspaceArchive::Zip(Box::new(ZipWriter::new(
             output,
             limit,
             "Source archive exceeds size limit",

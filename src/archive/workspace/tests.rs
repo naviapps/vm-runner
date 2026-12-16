@@ -43,16 +43,12 @@ fn workspace_rejects_same_bytes_replacement_during_streaming() {
             ..Capture::default()
         };
         let (selection, omitted) = select(&capture.files, kind).unwrap();
-        let error = write(
-            &source,
-            &capture,
-            &selection,
-            &omitted,
-            &mut output,
-            LIMIT,
-            kind,
-        )
-        .unwrap_err();
+        let directories = check_links(&capture.files).unwrap();
+        let members = match kind {
+            Kind::Tar => ArchiveMembers::Tar(directories),
+            Kind::Zip => ArchiveMembers::Zip(&omitted),
+        };
+        let error = write(&source, &capture, &selection, members, &mut output, LIMIT).unwrap_err();
         assert!(output.0.is_none(), "{format}: did not replace the file");
         assert!(
             error.to_string().contains("file metadata changed"),
@@ -276,15 +272,15 @@ fn rejects_ambiguous_link_parents_and_archive_paths() {
             .files
             .insert(format!("{}/file", names.1), member());
         let root = checked_root(&root.0, request.root).unwrap();
-        let (selection, omitted) = select(&first.capture.files, Kind::Tar).unwrap();
+        let (selection, _) = select(&first.capture.files, Kind::Tar).unwrap();
+        let directories = check_links(&first.capture.files).unwrap();
         let err = write(
             &root,
             &first.capture,
             &selection,
-            &omitted,
+            ArchiveMembers::Tar(directories),
             Vec::new(),
             LIMIT,
-            Kind::Tar,
         )
         .unwrap_err();
         assert!(

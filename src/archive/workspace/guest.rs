@@ -40,16 +40,12 @@ fn read_selection(root: &File, expected: &str) -> Result<Vec<String>> {
     Ok(selection.files)
 }
 
-fn parents(name: &str) -> impl Iterator<Item = &str> {
-    name.match_indices('/').map(|(index, _)| &name[..index])
-}
-
-fn check_tree(
+fn check_tree<'a>(
     root: &File,
     files: &BTreeMap<String, CaptureRecord>,
-    generated: &[&str],
+    mut directories: BTreeSet<&'a str>,
+    generated: &[&'a str],
 ) -> Result<()> {
-    let mut directories: BTreeSet<_> = files.keys().flat_map(|name| parents(name)).collect();
     let generated: BTreeSet<_> = generated.iter().copied().collect();
     for name in &generated {
         reject_private_name(name)?;
@@ -169,11 +165,11 @@ pub(crate) fn verify(
         bytes += record.member.bytes;
         files.insert(name, record);
     }
-    check_links(&files)?;
+    let directories = check_links(&files)?;
     if digest(&mut serde_json::to_value(&files)?)? != content_sha256 {
         return Err("Selected source digest differs".into());
     }
-    check_tree(&root, &files, generated)?;
+    check_tree(&root, &files, directories, generated)?;
     Ok(json!({
         "commit": commit,
         "contentSha256": content_sha256,
