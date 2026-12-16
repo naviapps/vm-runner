@@ -594,7 +594,7 @@ Copy the reviewed executable to the controller. Set
 `host.windows_source_helper` to its absolute path and
 `host.windows_source_helper_sha256` to its lowercase SHA-256. VM Runner validates
 the native ARM64 executable and digest before a Windows job with artifacts or
-offline sources acquires the worker. It requires protocol 2 in the guest before
+offline sources acquires the worker. It requires protocol 3 in the guest before
 running a local command or registering an Actions runner. With the example
 profile, create empty work and workspace directories and verify native Python.
 

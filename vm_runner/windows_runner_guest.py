@@ -339,28 +339,15 @@ def prepare_sources(spec):
         raise ValueError("Source manifest checksum changed")
     manifest = json.loads(manifest_bytes.decode("utf-8"))
     configuration = _GIT_CONFIGURATION
-    # Source setup accepts only this lease's local archives and mirrors.
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.upper().startswith("GIT_")
-        and key.upper() not in {"ACTIONS_RUNNER_INPUT_JITCONFIG", "GITHUB_TOKEN", "GH_TOKEN"}
-    }
-    environment.update(
-        GIT_ALLOW_PROTOCOL="file",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_OPTIONAL_LOCKS="0",
-        GIT_TERMINAL_PROMPT="0",
-        GIT_NO_LAZY_FETCH="1",
-        GIT_NO_REPLACE_OBJECTS="1",
+    environment = command_environment(
+        {"ACTIONS_RUNNER_INPUT_JITCONFIG": None, "GITHUB_TOKEN": None, "GH_TOKEN": None}, ()
     )
-
-    def remaining_time():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Source mirror setup exceeded its deadline")
-        return remaining
+    if complete is None:
+        operation = "--prepare-source-git-pack-windows-v1"
+        failure = "Source pack preparation failed"
+    else:
+        operation = "--verify-source-git-pack-windows-v1"
+        failure = "Source pack verification failed"
 
     for index, item in enumerate(manifest):
         payload = source / f"{index}.pack"
@@ -371,57 +358,30 @@ def prepare_sources(spec):
             metadata = os.fstat(stream.fileno())
             if not os.path.samestat(before, metadata):
                 raise ValueError("Source pack changed while opening")
-            if complete is None:
-                remaining = remaining_time()
-                # Leave the helper time to terminate Git and discard its staging area.
-                helper_timeout_ms = int((remaining - 0.5) * 1000)
-                if helper_timeout_ms < 1:
-                    raise TimeoutError("Source mirror setup exceeded its deadline")
-                result = subprocess.run(
-                    [
-                        str(helper),
-                        "--prepare-source-git-pack-windows-v1",
-                        str(git),
-                        str(mirror),
-                        revision,
-                        item["sha256"],
-                        str(metadata.st_size),
-                        str(helper_timeout_ms),
-                    ],
-                    env=environment,
-                    stdin=stream,
-                    capture_output=True,
-                    timeout=remaining,
-                    check=False,
-                )
-                if result.returncode:
-                    raise RuntimeError("Source pack preparation failed")
-            elif hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
-                raise ValueError("Source archive checksum changed")
-        plain(mirror, True)
-        if plain(mirror / "shallow").read_bytes() != (revision + "\n").encode("ascii"):
-            raise ValueError("Source mirror shallow boundary differs")
-        head = subprocess.run(
-            [
-                str(git),
-                "-c",
-                "core.hooksPath=" + os.devnull,
-                "-c",
-                "credential.helper=",
-                "-C",
-                str(mirror),
-                "rev-parse",
-                "--verify",
-                "HEAD^{commit}",
-            ],
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=remaining_time(),
-            check=False,
-        )
-        if head.returncode or head.stdout.decode("utf-8").strip() != revision:
-            raise ValueError("Source mirror revision differs")
+            remaining = deadline - time.monotonic()
+            # Leave the helper time to terminate Git and discard any staging area.
+            helper_timeout_ms = int((remaining - 0.5) * 1000)
+            if helper_timeout_ms < 1:
+                raise TimeoutError("Source mirror setup exceeded its deadline")
+            result = subprocess.run(
+                [
+                    str(helper),
+                    operation,
+                    str(git),
+                    str(mirror),
+                    revision,
+                    item["sha256"],
+                    str(metadata.st_size),
+                    str(helper_timeout_ms),
+                ],
+                env=environment,
+                stdin=stream,
+                capture_output=True,
+                timeout=remaining,
+                check=False,
+            )
+            if result.returncode:
+                raise RuntimeError(failure)
         configuration += '[url "' + mirror.as_uri() + '"]\n insteadOf = ' + item["url"] + "\n"
     content = configuration.encode("utf-8")
     marker = dict(

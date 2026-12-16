@@ -30,6 +30,7 @@ use std::path::Path;
 use zip::{CompressionMethod, ZipArchive};
 
 const MANIFEST: &str = "manifest.json";
+// The Windows guest reads the manifest as a bounded record.
 const MAXIMUM_MANIFEST_BYTES: u64 = 16 * 1024;
 pub(super) const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
@@ -149,12 +150,12 @@ impl SourceZip {
         Ok(())
     }
 
-    fn finish(mut self, offline: bool) -> Result<Value> {
+    fn finish(mut self, bounded_manifest: bool) -> Result<Value> {
         if self.manifest.is_empty() {
             return Err("Source manifest must be a nonempty list".into());
         }
         let encoded = serde_json::to_vec(&self.manifest)?;
-        if offline && encoded.len() as u64 > MAXIMUM_MANIFEST_BYTES {
+        if bounded_manifest && encoded.len() as u64 > MAXIMUM_MANIFEST_BYTES {
             return Err("Source archive requires a bounded manifest".into());
         }
         if encoded.len() as u64 > self.remaining {
@@ -176,6 +177,7 @@ pub(crate) fn write_actions(
     pending: &Path,
     limit: u64,
     pin_size: usize,
+    bounded_manifest: bool,
     mut commands: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
@@ -218,7 +220,7 @@ pub(crate) fn write_actions(
     if !commands.fill_buf()?.is_empty() {
         return Err(invalid.into());
     }
-    reply(&mut output, archive.finish(false)?)
+    reply(&mut output, archive.finish(bounded_manifest)?)
 }
 
 pub(crate) fn write_local(

@@ -35,14 +35,18 @@ mod windows {
     use std::fs::{self, File};
     use std::io::{self, Read, Seek, Write};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, MoveFileExW};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_TYPE_DISK, GetFileInformationByHandle,
+        GetFileType, MoveFileExW,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -56,7 +60,7 @@ mod windows {
     pub(super) fn run() -> Check<()> {
         let arguments: Vec<_> = env::args_os().skip(1).collect();
         if arguments == [OsStr::new("--source-pack-protocol")] {
-            println!("2");
+            println!("3");
             return Ok(());
         }
         if let [command, root, output, limit] = arguments.as_slice()
@@ -71,11 +75,13 @@ mod windows {
             return Ok(());
         }
         let [command, git, mirror, revision, digest, size, timeout] = arguments.as_slice() else {
-            return Err("Expected --prepare-source-git-pack-windows-v1 GIT MIRROR REVISION SHA256 SIZE TIMEOUT_MS".into());
+            return Err("Expected --{prepare,verify}-source-git-pack-windows-v1 GIT MIRROR REVISION SHA256 SIZE TIMEOUT_MS".into());
         };
-        if command != "--prepare-source-git-pack-windows-v1" {
-            return Err("Unknown source pack command".into());
-        }
+        let prepare = match command.to_str() {
+            Some("--prepare-source-git-pack-windows-v1") => true,
+            Some("--verify-source-git-pack-windows-v1") => false,
+            _ => return Err("Unknown source pack command".into()),
+        };
         let git = Path::new(git);
         let mirror = Path::new(mirror);
         let parent = mirror.parent().ok_or("Expected a source mirror parent")?;
@@ -97,13 +103,35 @@ mod windows {
             return Err("Invalid source pack timeout".into());
         }
         let deadline = Instant::now() + Duration::from_millis(timeout);
-        let mut input = File::from(io::stdin().as_handle().try_clone_to_owned()?);
-        source_git_pack::check_input(&mut input, size, revision, digest)?;
-        source_git_pack::verify_digest(&input, size, digest)?;
-        input.rewind()?;
+        let input = File::from(io::stdin().as_handle().try_clone_to_owned()?);
+        let input = verify_pack(input, size, revision, digest)?;
         remaining(deadline)?;
         protect_git_processes()?;
 
+        if !prepare {
+            return verify_mirror(git, mirror, revision, deadline);
+        }
+        install_mirror(input, git, mirror, revision, digest, size, deadline)
+    }
+
+    fn verify_pack(mut input: File, size: u64, revision: &str, digest: &str) -> Check<File> {
+        require_ordinary_file(&input)?;
+        source_git_pack::check_input(&mut input, size, revision, digest)?;
+        source_git_pack::verify_digest(&input, size, digest)?;
+        Ok(input)
+    }
+
+    fn install_mirror(
+        mut input: File,
+        git: &Path,
+        mirror: &Path,
+        revision: &str,
+        digest: &str,
+        size: u64,
+        deadline: Instant,
+    ) -> Check<()> {
+        input.rewind()?;
+        let parent = mirror.parent().ok_or("Expected a source mirror parent")?;
         // This sibling inherits the lease's ACL and keeps publication on one volume.
         let stage = tempfile::Builder::new()
             .prefix(".git-pack-")
@@ -123,9 +151,44 @@ mod windows {
             },
             |path| File::open(directory.join(path)),
         )?;
+        verify_mirror(git, directory, revision, deadline)?;
         remaining(deadline)?;
         publish(directory, mirror)?;
         let _ = stage.keep();
+        Ok(())
+    }
+
+    fn verify_mirror(git: &Path, mirror: &Path, revision: &str, deadline: Instant) -> Check<()> {
+        if !plain_metadata(mirror)?.is_dir() {
+            return Err("Expected an ordinary source mirror directory".into());
+        }
+        let shallow = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(mirror.join("shallow"))?;
+        require_ordinary_file(&shallow)?;
+        let mut boundary = Vec::new();
+        (&shallow)
+            .take(revision.len() as u64 + 2)
+            .read_to_end(&mut boundary)?;
+        if boundary.strip_suffix(b"\n") != Some(revision.as_bytes()) {
+            return Err("Source mirror shallow boundary differs".into());
+        }
+        let head = git_query(
+            git,
+            mirror,
+            deadline,
+            &["--git-dir=.", "rev-parse", "--verify", "HEAD^{commit}"],
+            None,
+        )?;
+        if head
+            .strip_suffix(b"\r\n")
+            .or_else(|| head.strip_suffix(b"\n"))
+            != Some(revision.as_bytes())
+        {
+            return Err("Source mirror revision differs".into());
+        }
         Ok(())
     }
 
@@ -138,6 +201,25 @@ mod windows {
             ));
         }
         Ok(metadata)
+    }
+
+    fn require_ordinary_file(file: &File) -> io::Result<()> {
+        let handle = file.as_raw_handle();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: The file owns the handle and the information buffer is writable.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+            return Err(io::Error::other("Expected an ordinary source pack file"));
+        }
+        // SAFETY: The file owns the handle and the information buffer is writable.
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+            || info.nNumberOfLinks != 1
+        {
+            return Err(io::Error::other("Expected an ordinary source pack file"));
+        }
+        Ok(())
     }
 
     fn protect_git_processes() -> io::Result<()> {
@@ -188,15 +270,18 @@ mod windows {
     ) -> Check<Vec<u8>> {
         let mut command = Command::new(git);
         for (key, _) in env::vars_os() {
-            if key
-                .to_string_lossy()
-                .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_"))
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            if name.starts_with("GIT_")
+                || matches!(
+                    name.as_str(),
+                    "ACTIONS_RUNNER_INPUT_JITCONFIG" | "GH_TOKEN" | "GITHUB_TOKEN"
+                )
             {
                 command.env_remove(key);
             }
         }
         source_git_pack::configure_offline_git(&mut command, "NUL");
+        command.args(["-c", "credential.helper="]);
         let timeout = remaining(deadline)?;
         let mut child = command
             .current_dir(directory)
@@ -247,5 +332,103 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::digest::hex_digest;
+        use sha2::{Digest, Sha256};
+
+        #[test]
+        fn verifies_retained_pack_and_mirror() {
+            let path = env::var_os("PATH").expect("Git executable on PATH");
+            let git = env::split_paths(&path)
+                .map(|directory| directory.join("git.exe"))
+                .find(|path| path.is_absolute() && path.is_file())
+                .expect("Git executable on PATH");
+            let root = tempfile::tempdir().unwrap();
+            let origin = root.path().join("origin");
+            fs::create_dir(&origin).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(SETUP_LIMIT_MS);
+            let git_in_origin =
+                |args: &[&str], input| git_query(&git, &origin, deadline, args, input).unwrap();
+            git_in_origin(&["init", "--template=", "--object-format=sha1"], None);
+            fs::write(origin.join("source.txt"), b"source fixture\n").unwrap();
+            git_in_origin(&["add", "source.txt"], None);
+            let identity = [
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ];
+            let mut commit = identity.to_vec();
+            commit.extend(["commit", "-m", "fixture"]);
+            git_in_origin(&commit, None);
+            let revision = git_in_origin(&["rev-parse", "HEAD"], None);
+            let revision = std::str::from_utf8(&revision).unwrap().trim_end();
+            let objects = root.path().join("objects.txt");
+            fs::write(&objects, format!("{revision}\n")).unwrap();
+            let mut pack = git_in_origin(
+                &["pack-objects", "--stdout", "--revs"],
+                Some(File::open(objects).unwrap()),
+            );
+            let payload = root.path().join("source.pack");
+            fs::write(&payload, &pack).unwrap();
+            let digest = hex_digest(&Sha256::digest(&pack));
+            let size = pack.len() as u64;
+            let verify_input =
+                || verify_pack(File::open(&payload).unwrap(), size, revision, &digest);
+            let mirror = root.path().join("source.git");
+            install_mirror(
+                verify_input().unwrap(),
+                &git,
+                &mirror,
+                revision,
+                &digest,
+                size,
+                deadline,
+            )
+            .unwrap();
+
+            let head = fs::read(mirror.join("HEAD")).unwrap();
+            let shallow = fs::read(mirror.join("shallow")).unwrap();
+            verify_input().unwrap();
+            verify_mirror(&git, &mirror, revision, deadline).unwrap();
+            assert_eq!(fs::read(mirror.join("HEAD")).unwrap(), head);
+            assert_eq!(fs::read(mirror.join("shallow")).unwrap(), shallow);
+
+            let boundary_link = root.path().join("boundary-link");
+            fs::hard_link(mirror.join("shallow"), &boundary_link).unwrap();
+            assert!(verify_mirror(&git, &mirror, revision, deadline).is_err());
+            fs::remove_file(boundary_link).unwrap();
+
+            pack[0] ^= 1;
+            fs::write(&payload, &pack).unwrap();
+            assert_eq!(
+                verify_input().unwrap_err().to_string(),
+                "Source pack checksum changed"
+            );
+
+            fs::write(mirror.join("shallow"), b"another boundary\n").unwrap();
+            assert_eq!(
+                verify_mirror(&git, &mirror, revision, deadline)
+                    .unwrap_err()
+                    .to_string(),
+                "Source mirror shallow boundary differs"
+            );
+            fs::write(mirror.join("shallow"), shallow).unwrap();
+
+            let mut commit = identity.to_vec();
+            commit.extend(["commit-tree", "-m", "changed head", "HEAD^{tree}"]);
+            let changed = git_query(&git, &mirror, deadline, &commit, None).unwrap();
+            fs::write(mirror.join("HEAD"), changed).unwrap();
+            assert_eq!(
+                verify_mirror(&git, &mirror, revision, deadline)
+                    .unwrap_err()
+                    .to_string(),
+                "Source mirror revision differs"
+            );
+        }
     }
 }

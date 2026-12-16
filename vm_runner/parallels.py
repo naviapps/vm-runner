@@ -43,7 +43,7 @@ ARTIFACT_RECOVERY_SECONDS = 180
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
 SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
-WINDOWS_HELPER_PROTOCOL = 2
+WINDOWS_HELPER_PROTOCOL = 3
 
 
 class WindowsSourceHelperError(ValueError):
@@ -1104,7 +1104,9 @@ class Parallels:
             )
             self.receipt["windowsHelperAcknowledgmentRecovered"] = True
         if response.stdout.strip() != str(WINDOWS_HELPER_PROTOCOL).encode():
-            raise WindowsSourceHelperError("Windows source helper must support protocol 2")
+            raise WindowsSourceHelperError(
+                f"Windows source helper must support protocol {WINDOWS_HELPER_PROTOCOL}"
+            )
         record["protocol"] = WINDOWS_HELPER_PROTOCOL
         self.save()
 

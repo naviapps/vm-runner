@@ -26,6 +26,7 @@ from vm_runner.sources import (
     validate_archive,
     validate_pinned_archive,
 )
+from vm_runner.windows_guest_files import MAXIMUM_RECORD_BYTES
 
 
 def prepare(config, repository, head, github, directory):
@@ -587,28 +588,55 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), b"previous complete archive")
             self.assertEqual(list(root.iterdir()), [existing])
 
-    def test_actions_archive_can_exceed_the_offline_manifest_limit(self):
-        names = [f"test/source-{index:02d}" for index in range(80)]
-        config = source_config({name: {"id": index} for index, name in enumerate(names, 1)})
-        github = Mock()
-        pins = {f"https://github.com/{name}.git": "a" * 40 for name in names}
-        github.request.return_value = repository_file(json.dumps(pins).encode())
-
+    def test_actions_manifest_fits_the_windows_guest_record_limit(self):
         def export(source, path, **kwargs):
             content = source["repository"].encode()
             path.write_bytes(content)
             return hashlib.sha256(content).hexdigest()
 
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            patch("vm_runner.sources.pack_source", side_effect=export),
-        ):
-            archive, manifest = prepare(config, "test/consumer", "c" * 40, github, Path(temporary))
-            with zipfile.ZipFile(archive) as packed:
-                payload = packed.read("manifest.json")
-            self.assertGreater(len(payload), 16 * 1024)
-            self.assertEqual(manifest, json.loads(payload))
-            self.assertEqual(names, [entry["repository"] for entry in manifest])
+        limit = MAXIMUM_RECORD_BYTES
+        # Each extra character appears in both the repository name and its URL.
+        for count, padding, size in ((71, (70, 70, 69), limit), (72, (49, 48), limit + 1)):
+            names = [f"test/source-{index:02d}" for index in range(count)]
+            for index, length in enumerate(padding):
+                names[index] += "x" * length
+            config = source_config({name: {"id": index} for index, name in enumerate(names, 1)})
+            github = Mock()
+            pins = {f"https://github.com/{name}.git": "a" * 40 for name in names}
+            github.request.return_value = repository_file(json.dumps(pins).encode())
+
+            with (
+                self.subTest(size=size),
+                tempfile.TemporaryDirectory() as temporary,
+                patch("vm_runner.sources.pack_source", side_effect=export),
+            ):
+                root = Path(temporary)
+                job = (config, "test/consumer", "c" * 40, github, root)
+                archive, manifest = prepare(*job)
+                tart_archive = archive.read_bytes()
+                with zipfile.ZipFile(archive) as packed:
+                    payload = packed.read("manifest.json")
+                self.assertEqual(len(payload), size)
+                self.assertEqual(manifest, json.loads(payload))
+                self.assertEqual(names, [entry["repository"] for entry in manifest])
+
+                if size == limit:
+                    with prepared(*job, windows_upload=True) as (_, receipt, snapshot):
+                        self.assertEqual(receipt["manifest"], manifest)
+                        self.assertEqual(snapshot.stream.read(), tart_archive)
+                        self.assertEqual(
+                            snapshot.manifest_sha256, hashlib.sha256(payload).hexdigest()
+                        )
+                else:
+                    with (
+                        self.assertRaisesRegex(
+                            ValueError, "Source archive requires a bounded manifest"
+                        ),
+                        prepared(*job, windows_upload=True),
+                    ):
+                        self.fail("An oversized manifest was accepted for Windows")
+                    self.assertEqual(archive.read_bytes(), tart_archive)
+                    self.assertEqual(list(root.iterdir()), [archive])
 
     def test_later_pack_failure_cancels_the_export_process_group_and_keeps_existing_archive(self):
         pins = {"test/first": "a" * 40, "test/second": "b" * 40}

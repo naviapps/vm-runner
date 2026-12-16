@@ -593,12 +593,11 @@ fn run() -> Check<()> {
             output.flush()?;
             return Ok(());
         }
-        Some("--write-source-packs-v2") => {
+        Some(command @ ("--write-source-packs-v2" | "--write-windows-source-packs-v1")) => {
+            let bounded_manifest = command == "--write-windows-source-packs-v1";
             let args: Vec<_> = arguments.skip(1).collect();
             let [path, limit, pin_size] = args.as_slice() else {
-                return Err(
-                    "--write-source-packs-v2 requires ARCHIVE MAXIMUM_BYTES PIN_BYTES".into(),
-                );
+                return Err("Source ZIP writer requires ARCHIVE MAXIMUM_BYTES PIN_BYTES".into());
             };
             let limit = limit
                 .to_str()
@@ -612,6 +611,7 @@ fn run() -> Check<()> {
                 Path::new(path),
                 limit,
                 pin_size,
+                bounded_manifest,
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),
             );

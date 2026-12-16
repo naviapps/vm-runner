@@ -155,12 +155,15 @@ def _source_zip(companion, *arguments):
                 process.stdin.close()
 
 
-def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, maximum_bytes=None):
+def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, windows_upload):
     """Stream verified packs in pin order and return the Rust writer's receipt."""
-    limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
-    with _source_zip(
-        companion, "--write-source-packs-v2", pending, str(limit), str(len(pin_bytes))
-    ) as (commands, request, receive):
+    limit = MAXIMUM_BYTES if windows_upload else (1 << 64) - 1
+    command = "--write-windows-source-packs-v1" if windows_upload else "--write-source-packs-v2"
+    with _source_zip(companion, command, pending, str(limit), str(len(pin_bytes))) as (
+        commands,
+        request,
+        receive,
+    ):
         enrolled = json.dumps(list(allowed), separators=(",", ":")).encode()
         sources = request(enrolled + b"\n" + pin_bytes)
         with closing(
@@ -235,7 +238,7 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
                 allowed,
                 gh=gh,
                 companion=companion,
-                maximum_bytes=MAXIMUM_BYTES if windows_upload else None,
+                windows_upload=windows_upload,
             )
             if windows_upload:
                 from .local_windows import _source_snapshot

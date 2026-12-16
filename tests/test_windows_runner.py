@@ -527,33 +527,28 @@ class SourceSetupTests(unittest.TestCase):
         }
         self.write_manifest([self.item])
         self.restores = 0
-        self.mirror_revision = self.item["revision"]
 
         def run(command, **options):
-            environment = options["env"]
-            self.assertEqual(environment["GIT_ALLOW_PROTOCOL"], "file")
-            self.assertNotIn("GIT_DIR", environment)
-            self.assertNotIn("GH_TOKEN", environment)
-            if command[0] == str(self.helper):
-                _, operation, git, mirror, revision, sha256, size, timeout = command
-                self.assertEqual(operation, "--prepare-source-git-pack-windows-v1")
-                self.assertEqual(git, self.spec["git"])
-                self.assertEqual(revision, self.item["revision"])
-                self.assertEqual(sha256, self.item["sha256"])
-                self.assertTrue(0 < int(timeout) / 1000 < options["timeout"] <= 90)
+            helper, operation, git, mirror, revision, sha256, size, timeout = command
+            self.assertEqual(helper, str(self.helper))
+            self.assertEqual(git, self.spec["git"])
+            self.assertEqual(Path(mirror), self.root / "runner/sources/0.git")
+            self.assertEqual(revision, self.item["revision"])
+            self.assertEqual(sha256, self.item["sha256"])
+            self.assertTrue(0 < int(timeout) / 1000 < options["timeout"] <= 90)
+            self.assertNotIn("GH_TOKEN", options["env"])
+            self.assertEqual(options["stdin"].tell(), 0)
+            data = options["stdin"].read()
+            self.assertEqual(len(data), int(size))
+            if hashlib.sha256(data).hexdigest() != sha256:
+                return Mock(returncode=1)
+            if operation == "--prepare-source-git-pack-windows-v1":
                 self.restores += 1
-                self.assertEqual(options["stdin"].tell(), 0)
-                data = options["stdin"].read()
-                self.assertEqual(len(data), int(size))
-                if hashlib.sha256(data).hexdigest() != sha256:
-                    return Mock(returncode=1)
                 Path(mirror).mkdir()
-                (Path(mirror) / "shallow").write_bytes((revision + "\n").encode("ascii"))
-                return Mock(returncode=0)
-            self.assertEqual(command[0], self.spec["git"])
-            self.assertEqual(command[-3:], ["rev-parse", "--verify", "HEAD^{commit}"])
-            self.assertEqual(options["stdin"], subprocess.DEVNULL)
-            return Mock(returncode=0, stdout=self.mirror_revision.encode())
+            else:
+                self.assertEqual(operation, "--verify-source-git-pack-windows-v1")
+                self.assertTrue(Path(mirror).is_dir())
+            return Mock(returncode=0)
 
         self.real_run = guest.subprocess.run
         self.native = patch.object(guest.subprocess, "run", side_effect=run).start()
@@ -604,8 +599,13 @@ class SourceSetupTests(unittest.TestCase):
         self.assertEqual(self.restores, 1)
 
     def test_repeat_setup_verifies_the_completed_upload_without_restoring_again(self):
-        self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
-        self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        with patch.dict(os.environ, {"GH_TOKEN": "fixture credential"}):
+            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        self.assertEqual(
+            [call.args[0][1] for call in self.native.call_args_list],
+            ["--prepare-source-git-pack-windows-v1", "--verify-source-git-pack-windows-v1"],
+        )
         self.assertEqual(self.restores, 1)
         self.assertFalse((self.root / "workspace").exists())
         self.assertTrue((self.root / "runner/sources/manifest.json").exists())
@@ -616,10 +616,22 @@ class SourceSetupTests(unittest.TestCase):
     def test_replay_rejects_pack_changes_without_preparing_again(self):
         self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
         (self.root / "runner/sources/0.pack").write_bytes(b"changed")
-        calls = self.native.call_count
-        with self.assertRaisesRegex(ValueError, "Source archive checksum changed"):
+        with self.assertRaisesRegex(RuntimeError, "Source pack verification failed"):
             guest.prepare_sources(self.spec)
-        self.assertEqual(self.native.call_count, calls)
+        self.assertEqual(self.native.call_count, 2)
+        self.assertEqual(self.native.call_args.args[0][1], "--verify-source-git-pack-windows-v1")
+        self.assertEqual(self.restores, 1)
+
+    def test_expired_replay_keeps_the_completed_source_setup_without_running_helper(self):
+        self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        with (
+            patch.object(guest.time, "monotonic", side_effect=[0, 90]),
+            self.assertRaisesRegex(TimeoutError, "Source mirror setup exceeded its deadline"),
+        ):
+            guest.prepare_sources(self.spec)
+        self.native.assert_called_once()
+        self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        self.assertEqual(self.restores, 1)
 
     def test_source_setup_requires_a_manifest_checksum_before_claiming_ownership(self):
         spec = self.spec.copy()
@@ -680,54 +692,6 @@ class SourceSetupTests(unittest.TestCase):
             guest.prepare_sources(self.spec)
         self.native.assert_not_called()
 
-    def test_setup_only_acknowledges_the_bare_mirrors_pinned_head(self):
-        git = shutil.which("git")
-        if git is None:
-            self.skipTest("The source mirror fixture requires Git")
-        self.spec["git"] = git
-        origin = self.root / "origin"
-        origin.mkdir()
-
-        def run(*arguments, repository=origin):
-            return git_line(repository, *arguments, executable=git)
-
-        with patch.object(guest.subprocess, "run", self.real_run):
-            self.use_host_helper()
-            run("init", "--initial-branch=ci-source")
-            for message in ("first", "pinned"):
-                run("commit", "--allow-empty", "--no-gpg-sign", "-m", message)
-            revision = run("rev-parse", "HEAD")
-            self.pack.unlink()
-            export_pack(origin, self.pack, revision, executable=git)
-            self.item.update(
-                revision=revision, sha256=hashlib.sha256(self.pack.read_bytes()).hexdigest()
-            )
-            self.write_manifest([self.item])
-            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
-            mirror = self.root / "runner/sources/0.git"
-            self.assertEqual(run("rev-parse", "HEAD", repository=mirror), revision)
-            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
-            recorded = {
-                path: path.read_bytes()
-                for path in (
-                    self.root / "runner/gitconfig",
-                    self.root / "runner/.source-setup/complete.json",
-                )
-            }
-            tree = run("rev-parse", "HEAD^{tree}", repository=mirror)
-            other = run("commit-tree", tree, "-m", "Unpinned replacement", repository=mirror)
-            run("update-ref", "--no-deref", "HEAD", other, repository=mirror)
-            self.assertEqual(run("rev-parse", revision + "^{commit}", repository=mirror), revision)
-            with self.assertRaisesRegex(ValueError, "Source mirror revision differs"):
-                guest.prepare_sources(self.spec)
-            with (
-                patch.dict(os.environ, {"GIT_DIR": str(origin / ".git")}),
-                self.assertRaisesRegex(ValueError, "Source mirror revision differs"),
-            ):
-                guest.prepare_sources(self.spec)
-            self.assertEqual(run("rev-parse", "HEAD", repository=mirror), other)
-            self.assertEqual({path: path.read_bytes() for path in recorded}, recorded)
-
     def write_pack_fixture(self, *, contents="checkout", suffix=b""):
         self.use_host_helper()
         executable = shutil.which("git")
@@ -782,7 +746,6 @@ class SourceSetupTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(json.loads(result.stdout), {"complete": True})
-            self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
             mirror = self.root / "runner/sources/0.git"
             self.assertEqual(git_line(mirror, "rev-list", "HEAD", executable=executable), revision)
             self.assertEqual(
@@ -798,9 +761,6 @@ class SourceSetupTests(unittest.TestCase):
                 executable=executable,
             )
             self.assertEqual(head, revision + "\tHEAD")
-            (mirror / "shallow").unlink()
-            with self.assertRaises(FileNotFoundError):
-                guest.prepare_sources(self.spec)
 
     def test_pack_with_parent_history_is_rejected_before_publication(self):
         with patch.object(guest.subprocess, "run", self.real_run):
@@ -893,15 +853,14 @@ class SourceSetupTests(unittest.TestCase):
             guest.prepare_sources(self.spec)
         self.native.assert_not_called()
 
-    def test_mirror_revision_mismatch_cannot_publish_git_configuration(self):
-        self.mirror_revision = "d" * 40
-        with self.assertRaisesRegex(ValueError, "revision differs"):
+    def test_helper_timeout_cannot_publish_git_configuration_or_retry_preparation(self):
+        self.native.side_effect = subprocess.TimeoutExpired([str(self.helper)], 90)
+        with self.assertRaises(subprocess.TimeoutExpired):
             guest.prepare_sources(self.spec)
         self.assertFalse((self.root / "runner/gitconfig").exists())
         self.assertFalse((self.root / "runner/.source-setup/complete.json").exists())
-        calls = self.native.call_count
         self.assertEqual(guest.prepare_sources(self.spec), {"pending": True})
-        self.assertEqual(self.native.call_count, calls)
+        self.native.assert_called_once()
 
 
 class GuestRunnerTests(unittest.TestCase):
