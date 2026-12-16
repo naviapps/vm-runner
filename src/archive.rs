@@ -9,6 +9,7 @@ pub(super) mod workspace;
 mod workspace_git;
 mod writer;
 
+pub(crate) use crate::archive_writer::MAXIMUM_BYTES;
 use crate::digest::DigestReader;
 pub(super) use crate::digest::hex_digest;
 use caseless::Caseless;
@@ -31,7 +32,6 @@ use zip::ZipArchive;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Digests = HashMap<String, (u64, String)>;
 
-pub(super) const MAXIMUM_BYTES: u64 = 64 * 1024 * 1024;
 const MAXIMUM_ZIP_ENTRIES: usize = 100_000;
 const MAXIMUM_SELECTED_ZIP_BYTES: usize = 4 * 1024 * 1024;
 const MAXIMUM_SELECTED_ZIP_NAMES: usize = 64;

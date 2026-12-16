@@ -1,4 +1,5 @@
 mod archive;
+mod archive_writer;
 mod digest;
 mod receipt;
 mod source_git_pack;

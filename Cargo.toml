@@ -34,4 +34,5 @@ windows-sys = { version = "0.61.2", optional = true, features = [
   "Win32_Storage_FileSystem",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
+  "Win32_System_Time",
 ] }

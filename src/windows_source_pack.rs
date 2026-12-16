@@ -5,9 +5,13 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(windows)]
+mod archive_writer;
+#[cfg(windows)]
 mod digest;
 #[cfg(windows)]
 mod source_git_pack;
+#[cfg(windows)]
+mod windows_artifacts;
 
 #[cfg(windows)]
 type Check<T> = Result<T, Box<dyn std::error::Error>>;
@@ -25,11 +29,11 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(windows)]
 mod windows {
-    use super::{Check, source_git_pack};
+    use super::{Check, source_git_pack, windows_artifacts};
     use std::env;
     use std::ffi::OsStr;
     use std::fs::{self, File};
-    use std::io::{self, Read, Seek};
+    use std::io::{self, Read, Seek, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
@@ -52,7 +56,18 @@ mod windows {
     pub(super) fn run() -> Check<()> {
         let arguments: Vec<_> = env::args_os().skip(1).collect();
         if arguments == [OsStr::new("--source-pack-protocol")] {
-            println!("1");
+            println!("2");
+            return Ok(());
+        }
+        if let [command, root, output, limit] = arguments.as_slice()
+            && command == "--archive-artifacts-windows-v1"
+        {
+            let limit = limit
+                .to_str()
+                .ok_or("Invalid guest artifact size limit")?
+                .parse()?;
+            let result = windows_artifacts::archive(Path::new(root), Path::new(output), limit)?;
+            writeln!(io::stdout().lock(), "{}", serde_json::to_string(&result)?)?;
             return Ok(());
         }
         let [command, git, mirror, revision, digest, size, timeout] = arguments.as_slice() else {

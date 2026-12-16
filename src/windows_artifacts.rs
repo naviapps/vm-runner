@@ -1,0 +1,396 @@
+//! Capture a job's Windows artifacts as one bounded, replayable ZIP.
+
+use crate::Check;
+use crate::archive_writer::{MAXIMUM_BYTES, ZipWriter};
+use crate::digest::{DigestReader, hex_digest};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Component, Path, PathBuf, Prefix};
+use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FileBasicInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+};
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
+
+#[derive(Serialize)]
+pub(super) struct Archive {
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    volume: u32,
+    index: u64,
+    attributes: u32,
+    size: u64,
+    created: i64,
+    modified: i64,
+    changed: i64,
+}
+
+impl Identity {
+    fn read(file: &File) -> io::Result<Self> {
+        let handle = file.as_raw_handle();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut times = FILE_BASIC_INFO::default();
+        // SAFETY: The file owns a live handle and both buffers have the required layout and size.
+        let read = unsafe {
+            GetFileInformationByHandle(handle, &mut info) != 0
+                && GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    std::ptr::from_mut(&mut times).cast(),
+                    std::mem::size_of_val(&times) as u32,
+                ) != 0
+        };
+        if !read {
+            return Err(io::Error::last_os_error());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other(
+                "Artifact links and reparse points are not supported",
+            ));
+        }
+        let join = |high, low| u64::from(high) << 32 | u64::from(low);
+        Ok(Self {
+            volume: info.dwVolumeSerialNumber,
+            index: join(info.nFileIndexHigh, info.nFileIndexLow),
+            attributes: info.dwFileAttributes,
+            size: join(info.nFileSizeHigh, info.nFileSizeLow),
+            created: times.CreationTime,
+            modified: times.LastWriteTime,
+            changed: times.ChangeTime,
+        })
+    }
+
+    fn is_directory(self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
+    fn zip_time(self) -> Check<zip::DateTime> {
+        let modified = self.modified as u64;
+        let time = FILETIME {
+            dwLowDateTime: modified as u32,
+            dwHighDateTime: (modified >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        // SAFETY: The time structures are valid and a null zone selects the system's zone.
+        let converted = unsafe {
+            FileTimeToSystemTime(&time, &mut utc) != 0
+                && SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) != 0
+        };
+        if !converted {
+            return Err(io::Error::last_os_error().into());
+        }
+        let time = match local.wYear {
+            ..1980 => (1980, 1, 1, 0, 0, 0),
+            2108.. => (2107, 12, 31, 23, 59, 58),
+            year => (
+                year,
+                local.wMonth as u8,
+                local.wDay as u8,
+                local.wHour as u8,
+                local.wMinute as u8,
+                local.wSecond as u8,
+            ),
+        };
+        let (year, month, day, hour, minute, second) = time;
+        Ok(zip::DateTime::from_date_and_time(
+            year, month, day, hour, minute, second,
+        )?)
+    }
+
+    fn permissions(self, path: &Path) -> u32 {
+        let mode = if self.attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            0o444
+        } else {
+            0o666
+        };
+        if path.extension().is_some_and(|extension| {
+            ["exe", "com", "bat", "cmd"]
+                .iter()
+                .any(|kind| extension.eq_ignore_ascii_case(kind))
+        }) {
+            mode | 0o111
+        } else {
+            mode
+        }
+    }
+}
+
+fn verbatim(path: &Path) -> Check<PathBuf> {
+    let invalid = "Artifact paths require absolute local-drive paths";
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(invalid.into());
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return Err(invalid.into());
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err(invalid.into());
+    }
+    let mut path = PathBuf::from(format!(r"\\?\{}:\", char::from(drive)));
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(invalid.into());
+        };
+        if name
+            .to_str()
+            .is_none_or(|name| name.contains([':', '/', '\\', '\0']))
+        {
+            return Err(invalid.into());
+        }
+        path.push(name);
+    }
+    if path.file_name().is_none() {
+        return Err(invalid.into());
+    }
+    Ok(path)
+}
+
+fn open_plain(path: &Path) -> io::Result<(File, Identity)> {
+    open_with_share(path, FILE_SHARE_READ)
+}
+
+fn open_with_share(path: &Path, share: u32) -> io::Result<(File, Identity)> {
+    let file = File::options()
+        .read(true)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    // SAFETY: The file owns a live handle.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+        return Err(io::Error::other("Artifact is not an ordinary disk file"));
+    }
+    let identity = Identity::read(&file)?;
+    Ok((file, identity))
+}
+
+fn pin_directories(path: &Path, writable_parent: &Path) -> io::Result<Vec<File>> {
+    let ancestors: Vec<_> = path.ancestors().filter(|path| path.is_absolute()).collect();
+    ancestors
+        .into_iter()
+        .rev()
+        .map(|path| {
+            // Hard-link publication opens the destination parent with FILE_ADD_FILE.
+            let share = if path == writable_parent {
+                FILE_SHARE_READ | FILE_SHARE_WRITE
+            } else {
+                FILE_SHARE_READ
+            };
+            let (file, identity) = open_with_share(path, share)?;
+            if !identity.is_directory() {
+                return Err(io::Error::other(
+                    "Artifact root or ancestor is not a directory",
+                ));
+            }
+            Ok(file)
+        })
+        .collect()
+}
+
+struct Entry {
+    name: String,
+    path: PathBuf,
+    identity: Identity,
+}
+
+impl Entry {
+    fn changed(&self) -> String {
+        format!(
+            "Guest artifact content changed during collection: {:?}",
+            self.name
+        )
+    }
+
+    fn open(&self) -> Check<File> {
+        let (file, observed) = open_plain(&self.path).map_err(|_| self.changed())?;
+        if observed != self.identity {
+            return Err(self.changed().into());
+        }
+        Ok(file)
+    }
+
+    fn copy_to(&self, archive: &mut ZipWriter<&File>) -> Check<()> {
+        let mut file = self.open()?;
+        let size = self.identity.size;
+        let copied = archive.file_with_time(
+            &self.name,
+            self.identity.permissions(&self.path),
+            self.identity.zip_time()?,
+            (&mut file).take(size),
+        )?;
+        if copied != size || file.read(&mut [0])? != 0 {
+            return Err(format!(
+                "Guest artifact size changed during collection: {:?}",
+                self.name
+            )
+            .into());
+        }
+        if Identity::read(&file)? != self.identity {
+            return Err(self.changed().into());
+        }
+        self.open()?;
+        Ok(())
+    }
+}
+
+fn inventory(root: &Path, limit: u64, directories: &mut Vec<File>) -> Check<Vec<Entry>> {
+    let mut pending = vec![(root.to_path_buf(), String::new())];
+    let mut files = Vec::new();
+    let mut total = 0;
+    while let Some((directory, prefix)) = pending.pop() {
+        for item in fs::read_dir(directory)? {
+            let item = item?;
+            let name = item.file_name();
+            let name = name.to_str().ok_or("Artifact name is not UTF-8")?;
+            if name.contains([':', '/', '\\', '\0']) {
+                return Err("Artifacts require exact relative POSIX paths".into());
+            }
+            let name = format!("{prefix}{name}");
+            let path = item.path();
+            let (file, identity) = open_plain(&path)?;
+            if identity.is_directory() {
+                // Hold each ancestor open before enumerating it and while reopening its files.
+                directories.push(file);
+                pending.push((path, format!("{name}/")));
+                continue;
+            }
+            total += identity.size;
+            if total > limit {
+                return Err(format!(
+                    "Guest artifact inputs: {total} bytes exceed the {limit}-byte limit while counting {name:?}; retain deliverables and diagnostics only"
+                )
+                .into());
+            }
+            files.push(Entry {
+                name,
+                path,
+                identity,
+            });
+        }
+    }
+    files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
+fn accept_cached_archive(output: &Path, archive: &Archive) -> Check<()> {
+    let mismatch = "Artifact cache bytes or ownership changed";
+    let (file, before) = open_plain(output)?;
+    if before.is_directory()
+        || before.size != archive.bytes
+        || DigestReader::new(&file, archive.bytes)
+            .finish()
+            .map_err(|_| mismatch)?
+            != archive.sha256
+        || Identity::read(&file)? != before
+        || open_plain(output)?.1 != before
+    {
+        return Err(mismatch.into());
+    }
+    Ok(())
+}
+
+pub(super) fn archive(root: &Path, output: &Path, limit: u64) -> Check<Option<Archive>> {
+    if !(1..=MAXIMUM_BYTES).contains(&limit) {
+        return Err("Invalid guest artifact size limit".into());
+    }
+    let root = verbatim(root)?;
+    let output = verbatim(output)?;
+    let parent = root.parent().ok_or("Expected an artifact root parent")?;
+    if output.parent() != Some(parent) || root.as_os_str().eq_ignore_ascii_case(output.as_os_str())
+    {
+        return Err("Artifact root and archive must be distinct siblings".into());
+    }
+    let mut directories = match pin_directories(&root, parent) {
+        Ok(directories) => directories,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let files = inventory(&root, limit, &mut directories)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+
+    let root_name = root.to_str().ok_or("Invalid artifact root")?;
+    let output_name = output.to_str().ok_or("Invalid artifact path")?;
+    let scope = hex_digest(&Sha256::digest(
+        format!("{root_name}\0{output_name}").as_bytes(),
+    ));
+    let stage = tempfile::Builder::new()
+        .prefix(".artifact-")
+        .tempdir_in(parent)?;
+    let staged = stage.path().join("pending");
+    let stream = File::options().write(true).create_new(true).open(&staged)?;
+    let mut zip = ZipWriter::new(&stream, limit, "Guest artifact exceeds size limit");
+    zip.comment(format!("vm-runner-artifacts-v2:{scope}"))?;
+    for entry in &files {
+        entry.copy_to(&mut zip)?;
+    }
+    let (bytes, sha256) = zip.finish()?;
+    for entry in &files {
+        entry.open()?;
+    }
+    if stream.metadata()?.len() != bytes {
+        return Err("Guest artifact archive size changed during collection".into());
+    }
+    drop(stream);
+
+    let result = Archive { bytes, sha256 };
+    match fs::hard_link(&staged, &output) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            accept_cached_archive(&output, &result)?;
+        }
+        Err(error) => return Err(format!("Cannot publish guest artifact ZIP: {error}").into()),
+    }
+    Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publishes_and_reuses_only_identical_archive_bytes() {
+        let job = tempfile::tempdir().unwrap();
+        let root = job.path().join("artifacts");
+        let output = job.path().join("artifacts.zip");
+        fs::create_dir(&root).unwrap();
+        let member = root.join("result.txt");
+        fs::write(&member, b"first").unwrap();
+
+        let first = archive(&root, &output, MAXIMUM_BYTES).unwrap().unwrap();
+        let bytes = fs::read(&output).unwrap();
+        assert_eq!(first.bytes, bytes.len() as u64);
+        assert_eq!(first.sha256, hex_digest(&Sha256::digest(&bytes)));
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(&bytes)).unwrap();
+        let mut contents = Vec::new();
+        zip.by_name("result.txt")
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        assert_eq!(contents, b"first");
+
+        let retry = archive(&root, &output, MAXIMUM_BYTES).unwrap().unwrap();
+        assert_eq!((retry.bytes, retry.sha256), (first.bytes, first.sha256));
+
+        fs::write(member, b"other").unwrap();
+        let mismatch = archive(&root, &output, MAXIMUM_BYTES).err().unwrap();
+        assert_eq!(
+            mismatch.to_string(),
+            "Artifact cache bytes or ownership changed"
+        );
+        assert_eq!(fs::read(output).unwrap(), bytes);
+    }
+}

@@ -107,6 +107,13 @@ for the original setup. Source setup allows
 three transport failures within a 120-second deadline. Partial ownership/setup
 fails closed and the existing VM cleanup discards the transfer directories.
 
+The executable upload also checks the helper protocol. Completed source setup
+records that protocol and the executable SHA-256 with the transfer lease.
+Artifact collection, including Actions recovery, rechecks the recorded lease
+and executable before running the protocol 2 helper. The controller still
+verifies the ZIP's size and digest before retaining it on the host. Jobs with
+protocol 1, earlier receipts, or no source transfer use the Python collector.
+
 ## Acceptance fixture
 
 The opt-in fixture in `acceptance/windows_runner.py` checks a real
