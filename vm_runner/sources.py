@@ -5,7 +5,7 @@ import json
 import os
 import re
 import select
-import shlex
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 from .archive_paths import MAXIMUM_BYTES
 from .artifacts import staged_output
-from .git_pack import export_git_pack, valid_source_url
+from .git_pack import valid_source_url
 from .state import run_cancellable
 from .workspace_source import _safe_name
 
@@ -91,47 +91,35 @@ def pinned_sources(data, allowed=None):
     return result
 
 
-def _git_output(command, env, cancel):
-    result = run_cancellable(
-        command, cancel, timeout=300, cancel_message="Source pack export cancelled", env=env
-    )
-    if result.returncode:
-        # Credential-helper output and remote errors do not belong in receipts.
-        raise RuntimeError(f"Host source Git operation failed (exit {result.returncode})")
-    return os.fsdecode(result.stdout).strip()
-
-
 def pack_source(source, destination, *, cancel=None, gh="gh"):
-    # No checkout or repository code runs on the host. The helper asks the existing
-    # host gh session for authentication; it stores neither the response nor a token.
+    """Export an enrolled GitHub revision with the host's existing gh session."""
+    from .local import _export_source_git_pack
+
     repository = source["repository"]
     if not valid_repository(repository) or source["url"] != f"https://github.com/{repository}.git":
         raise ValueError("Authenticated source export requires the enrolled GitHub URL")
-    cancel = cancel if cancel is not None else threading.Event()
+    if (
+        not isinstance(gh, str)
+        or not gh
+        or gh.startswith("-")
+        or re.search(r"[\x00-\x1f\x7f]", gh)
+        or ("/" in gh and not os.path.isabs(gh))
+        or (executable := shutil.which(gh)) is None
+    ):
+        raise ValueError("Expected an executable GitHub CLI for source export")
     env = {
         key: os.environ[key]
         for key in ("PATH", "HOME", "TMPDIR", "GH_TOKEN", "GH_HOST", "GH_CONFIG_DIR")
         if key in os.environ
     }
-    env.update(
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_NO_LAZY_FETCH="1",
-        GIT_NO_REPLACE_OBJECTS="1",
-        GIT_TERMINAL_PROMPT="0",
+    return _export_source_git_pack(
+        source["url"],
+        destination,
+        source["revision"],
+        gh=os.path.abspath(executable),
+        cancel=cancel,
+        env=env,
     )
-    command = [
-        "git",
-        "-c",
-        "core.hooksPath=" + os.devnull,
-        "-c",
-        f"credential.https://github.com.helper=!{shlex.quote(gh)} auth git-credential",
-    ]
-
-    def git(*args):
-        return _git_output([*command, *map(str, args)], env, cancel)
-
-    return export_git_pack(git, source["url"], destination, source["revision"], capture_sha256=True)
 
 
 @contextmanager
@@ -278,45 +266,6 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
                 )
             pending.replace(archive)
         yield archive, receipt, snapshot
-
-
-def _offline_git(*options, path, timeout, error):
-    """Prepare a bounded local Git command without inherited Git settings."""
-    env = {key: os.environ[key] for key in ("HOME", "TMPDIR") if key in os.environ}
-    if path is not None:
-        env["PATH"] = path
-    env.update(
-        GIT_ALLOW_PROTOCOL="file",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_NO_LAZY_FETCH="1",
-        GIT_NO_REPLACE_OBJECTS="1",
-        GIT_OPTIONAL_LOCKS="0",
-        GIT_TERMINAL_PROMPT="0",
-    )
-    command = [
-        "/usr/bin/git",
-        "-c",
-        "core.hooksPath=" + os.devnull,
-        "-c",
-        "core.fsmonitor=false",
-        *map(str, options),
-    ]
-
-    def git(*arguments, stdin=None):
-        result = subprocess.run(
-            [*command, *map(str, arguments)],
-            env=env,
-            stdin=stdin,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
-        )
-        if result.returncode:
-            raise ValueError(error)
-        return result.stdout.decode().strip()
-
-    return git
 
 
 def validate_archive(

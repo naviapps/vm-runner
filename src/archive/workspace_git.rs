@@ -1,4 +1,4 @@
-//! Read bounded local Git metadata without running project code.
+//! Run bounded Git queries and source fetches without running project code.
 
 use super::workspace::GitFormat;
 use super::{MAXIMUM_BYTES, Result, hex_digest};
@@ -7,10 +7,10 @@ use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -36,7 +36,7 @@ pub(super) struct Selection {
 fn query(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut command = offline_command();
     command.arg("-C").arg(root);
-    run(command, args, None, "Local Git metadata query")
+    run(command, args, None, "Local Git metadata query", 30)
 }
 
 pub(super) fn offline_query(
@@ -45,11 +45,129 @@ pub(super) fn offline_query(
     input: Option<File>,
     operation: &str,
 ) -> Result<Vec<u8>> {
+    run(rooted_command(root)?, args, input, operation, 30)
+}
+
+fn rooted_command(root: &File) -> Result<Command> {
     let mut command = offline_command();
     let root = root.try_clone()?;
     // SAFETY: fchdir is async-signal-safe, and the owned descriptor stays open through fork.
     unsafe { command.pre_exec(move || rustix::process::fchdir(&root).map_err(Into::into)) };
-    run(command, args, input, operation)
+    Ok(command)
+}
+
+fn github_helper(gh: &OsStr) -> OsString {
+    // Git executes helpers beginning with ! through a shell.
+    let mut helper = b"credential.https://github.com.helper=!'".to_vec();
+    for &byte in gh.as_bytes() {
+        if byte == b'\'' {
+            helper.extend_from_slice(b"'\\''");
+        } else {
+            helper.push(byte);
+        }
+    }
+    helper.extend_from_slice(b"' auth git-credential");
+    OsString::from_vec(helper)
+}
+
+fn github_credentials(command: &mut Command, gh: &OsStr) {
+    command
+        .args(["-c", "credential.helper=", "-c"])
+        .arg(github_helper(gh));
+}
+
+#[cfg(test)]
+#[test]
+fn git_uses_the_quoted_helper_only_for_https_github() {
+    use std::fs::{self, DirBuilder, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let root = std::env::temp_dir().join(format!("vm-runner-credential-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let gh = root.join("operator's gh");
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o700)
+        .open(&gh)
+        .unwrap()
+        .write_all(
+            b"#!/bin/sh\ntest \"$*\" = 'auth git-credential get' || exit 91\nprintf 'username=fixture\\npassword=fixture\\n'\n",
+        )
+        .unwrap();
+    let results = [
+        ("https", "github.com", true),
+        ("http", "github.com", false),
+        ("https", "git.example.org", false),
+    ]
+    .map(|(protocol, host, allowed)| {
+        let mut command = offline_command();
+        github_credentials(&mut command, gh.as_os_str());
+        let mut child = command
+            .current_dir(&root)
+            .args(["credential", "fill"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        write!(
+            child.stdin.take().unwrap(),
+            "protocol={protocol}\nhost={host}\n\n"
+        )
+        .unwrap();
+        (child.wait_with_output().unwrap(), allowed)
+    });
+    fs::remove_dir_all(root).unwrap();
+    for (output, allowed) in results {
+        assert_eq!(output.status.success(), allowed);
+        let response = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(response.contains("username=fixture\n"), allowed);
+        assert_eq!(response.contains("password=fixture\n"), allowed);
+    }
+}
+
+pub(super) fn fetch_source(
+    root: &File,
+    url: &str,
+    refspec: &str,
+    gh: Option<&OsStr>,
+) -> Result<()> {
+    let mut command = rooted_command(root)?;
+    if let Some(gh) = gh {
+        for name in ["GH_TOKEN", "GH_HOST", "GH_CONFIG_DIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command
+            .env("GIT_ALLOW_PROTOCOL", "https")
+            .args(["-c", "http.followRedirects=false"]);
+        github_credentials(&mut command, gh);
+    } else {
+        command.envs([("GIT_ALLOW_PROTOCOL", "file"), ("PATH", "/usr/bin:/bin")]);
+    }
+    run(
+        command,
+        &[
+            "-c",
+            "fetch.unpackLimit=1",
+            "fetch",
+            "--atomic",
+            "--depth=1",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--",
+            url,
+            refspec,
+        ],
+        None,
+        "Source Git fetch",
+        300,
+    )?;
+    Ok(())
 }
 
 fn offline_command() -> Command {
@@ -89,6 +207,7 @@ fn run(
     args: &[&str],
     input: Option<File>,
     operation: &str,
+    timeout: u64,
 ) -> Result<Vec<u8>> {
     let mut child = command
         .args(args)
@@ -98,7 +217,7 @@ fn run(
         .spawn()?;
     let result = output(
         &mut child,
-        Instant::now() + Duration::from_secs(30),
+        Instant::now() + Duration::from_secs(timeout),
         operation,
     );
     if result.is_err() {

@@ -8,20 +8,18 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
-from .git_pack import export_git_pack
-from .sources import _offline_git, _write_archive, pinned_sources, read_pins
+from .local import export_source_git_pack
+from .sources import _write_archive, pinned_sources, read_pins
 from .workspace_source import _identity
 
 
 def _pack_repository(local, source, destination):
-    git = _offline_git(
-        path="/usr/bin:/bin",
-        timeout=300,
-        error="Cannot export the pinned local commit for " + source["url"],
-    )
-    return export_git_pack(
-        git, local.as_uri(), destination, source["revision"], capture_sha256=True
-    )
+    try:
+        return export_source_git_pack(local, destination, source["revision"])
+    except ValueError as error:
+        raise ValueError(
+            f"Cannot export the pinned local commit for {source['url']}: {error}"
+        ) from error
 
 
 def _pack(expected, local_repositories, pending, *, maximum_bytes):

@@ -1,6 +1,6 @@
 //! Write dependency ZIPs and verify offline intake before publication.
 
-use super::workspace_git::offline_query;
+use super::workspace_git::{fetch_source, offline_query};
 use super::writer::ZipWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file,
@@ -8,14 +8,18 @@ use super::{
 };
 use crate::receipt::lower_hex;
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, mkdirat, openat, renameat_with,
-    unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, linkat, mkdirat, openat,
+    renameat_with, statat, unlinkat,
 };
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use zip::{CompressionMethod, ZipArchive};
 
@@ -76,6 +80,15 @@ fn private_directory(path: &Path) -> Result<File> {
         return Err("Expected a private source staging directory".into());
     }
     Ok(directory)
+}
+
+fn require_directory_identity(path: &Path, directory: &File) -> Result<()> {
+    let original = fstat(directory)?;
+    let current = fstat(open_directory(path)?)?;
+    if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino) {
+        return Err("Source staging directory changed during Git verification".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn write(
@@ -224,6 +237,43 @@ fn match_pins(manifest: &[Pack], input: impl Read) -> Result<()> {
     Ok(())
 }
 
+fn init_pack_repository(repository: &File) -> Result<()> {
+    offline_query(
+        repository,
+        &[
+            "init",
+            "--bare",
+            "--template=",
+            "--object-format=sha1",
+            "--initial-branch",
+            BRANCH,
+        ],
+        None,
+        "Offline source pack verification",
+    )?;
+    Ok(())
+}
+
+fn check_pack_objects(repository: &File) -> Result<()> {
+    if !offline_query(
+        repository,
+        &[
+            "fsck",
+            "--full",
+            "--strict",
+            "--unreachable",
+            "--no-reflogs",
+        ],
+        None,
+        "Offline source pack verification",
+    )?
+    .is_empty()
+    {
+        return Err("Source pack contains objects outside its pinned revision".into());
+    }
+    Ok(())
+}
+
 fn install_pack(
     mirror: &File,
     file: File,
@@ -234,17 +284,7 @@ fn install_pack(
     let git = |args: &[&str], input| {
         offline_query(mirror, args, input, "Offline source pack verification")
     };
-    git(
-        &[
-            "init",
-            "--bare",
-            "--template=",
-            "--object-format=sha1",
-            "--initial-branch",
-            BRANCH,
-        ],
-        None,
-    )?;
+    init_pack_repository(mirror)?;
     let mut boundary = new_private_file(mirror, "shallow")?;
     writeln!(boundary, "{revision}")?;
     let installed = git(&["index-pack", "--stdin", "--strict"], Some(file))?;
@@ -270,21 +310,143 @@ fn install_pack(
         return Err("Source pack revision is not a commit".into());
     }
     git(&["update-ref", BRANCH_REF, revision], None)?;
-    if !git(
-        &[
-            "fsck",
-            "--full",
-            "--strict",
-            "--unreachable",
-            "--no-reflogs",
-        ],
-        None,
-    )?
-    .is_empty()
-    {
-        return Err("Source pack contains objects outside its pinned revision".into());
+    check_pack_objects(mirror)
+}
+
+pub(crate) enum SourceOrigin<'a> {
+    Local(&'a Path),
+    GitHub { url: &'a str, gh: &'a OsStr },
+}
+
+fn file_origin(path: &Path) -> Result<String> {
+    if !path.is_absolute() {
+        return Err("Local source origin must be an absolute path".into());
     }
-    Ok(())
+    let mut url = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            write!(url, "%{byte:02X}")?;
+        }
+    }
+    Ok(url)
+}
+
+fn valid_github_origin(url: &str) -> bool {
+    let Some((owner, repository)) = url
+        .strip_prefix("https://github.com/")
+        .and_then(|path| path.strip_suffix(".git"))
+        .and_then(|name| name.split_once('/'))
+    else {
+        return false;
+    };
+    let repository_character = |byte: u8| byte.is_ascii_alphanumeric() || b"_-".contains(&byte);
+    !owner.is_empty()
+        && owner.bytes().all(repository_character)
+        && !repository.is_empty()
+        && repository != "."
+        && !repository.contains("..")
+        && repository
+            .bytes()
+            .all(|byte| repository_character(byte) || byte == b'.')
+}
+
+fn single_pack(repository: &File) -> Result<std::path::PathBuf> {
+    const INVALID_PACK: &str = "Source Git fetch did not produce a single ordinary pack";
+    let objects = openat(repository, "objects", DIRECTORY_FLAGS, Mode::empty())?;
+    let directory = openat(&objects, "pack", DIRECTORY_FLAGS, Mode::empty())?;
+    let mut pack = None;
+    for entry in Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name.starts_with(b"pack-") && name.ends_with(b".pack") {
+            if pack.is_some() {
+                return Err(INVALID_PACK.into());
+            }
+            pack = Some(Path::new("objects/pack").join(OsStr::from_bytes(name)));
+        }
+    }
+    pack.ok_or_else(|| INVALID_PACK.into())
+}
+
+pub(crate) fn export_git_pack(
+    origin: SourceOrigin<'_>,
+    destination: &Path,
+    revision: &str,
+) -> Result<String> {
+    if !lower_hex(revision, &[40]) {
+        return Err("Source pack requires a full SHA-1 commit".into());
+    }
+    let local_url;
+    let (url, gh) = match origin {
+        SourceOrigin::Local(path) => {
+            local_url = file_origin(path)?;
+            (local_url.as_str(), None)
+        }
+        SourceOrigin::GitHub { url, gh } => {
+            if !valid_github_origin(url) {
+                return Err("Authenticated source export requires the enrolled GitHub URL".into());
+            }
+            if gh.is_empty() || (!Path::new(gh).is_absolute() && gh.as_bytes().contains(&b'/')) {
+                return Err("Expected a GitHub CLI executable name or absolute path".into());
+            }
+            (url, Some(gh))
+        }
+    };
+    let parent = destination
+        .parent()
+        .ok_or("Expected a source staging directory")?;
+    let name = destination
+        .file_name()
+        .ok_or("Expected a source pack name")?;
+    let directory = private_directory(parent)?;
+    let staged_name = format!(".git-pack-{}", std::process::id());
+    mkdirat(&directory, staged_name.as_str(), Mode::RWXU)?;
+    let stage = openat(
+        &directory,
+        staged_name.as_str(),
+        DIRECTORY_FLAGS,
+        Mode::empty(),
+    )?
+    .into();
+    let result = (|| {
+        // Also reject names that alias the scratch directory on case-insensitive filesystems.
+        match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err("Source pack destination already exists".into()),
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        init_pack_repository(&stage)?;
+        fetch_source(&stage, url, &format!("{revision}:{BRANCH_REF}"), gh)?;
+        if offline_query(
+            &stage,
+            &["rev-list", "--max-count=2", "HEAD"],
+            None,
+            "Source Git revision verification",
+        )? != format!("{revision}\n").as_bytes()
+        {
+            return Err("Source Git revision changed".into());
+        }
+        let path = single_pack(&stage)?;
+        let pack =
+            SourceMember::open_with_owner(&stage, &path, Some(rustix::process::geteuid().as_raw()))
+                .map_err(|_| "Source Git fetch did not produce a single ordinary pack")?;
+        let (_, digest) = pack.read_file("Source pack changed while hashing", |_, _| Ok(()))?;
+        check_pack_objects(&stage)?;
+        pack.recheck("Source pack changed during Git verification")?;
+        require_directory_identity(parent, &directory)?;
+        linkat(&pack.parent, pack.leaf, &directory, name, AtFlags::empty())?;
+        Ok(digest)
+    })();
+    let staged = parent.join(staged_name);
+    let cleanup = (|| {
+        require_directory_identity(parent, &directory)?;
+        require_directory_identity(&staged, &stage)?;
+        fs::remove_dir_all(&staged)?;
+        Ok(())
+    })();
+    result.and_then(|digest| cleanup.map(|()| digest))
 }
 
 pub(crate) fn restore_git_pack(
@@ -306,14 +468,7 @@ pub(crate) fn restore_git_pack(
         .ok_or("Expected a source staging directory")?;
     let name = mirror.file_name().ok_or("Expected a source mirror name")?;
     let directory = private_directory(parent)?;
-    let parent_stat = fstat(&directory)?;
-    let require_parent = || -> Result<()> {
-        let current = fstat(open_directory(parent)?)?;
-        if (current.st_dev, current.st_ino) != (parent_stat.st_dev, parent_stat.st_ino) {
-            return Err("Source staging directory changed during Git verification".into());
-        }
-        Ok(())
-    };
+    let require_parent = || require_directory_identity(parent, &directory);
     // Avoid case-folding aliases of the destination on case-insensitive filesystems.
     let mut staged_name = format!(".{}.0", std::process::id());
     if name == staged_name.as_str() {

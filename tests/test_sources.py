@@ -14,12 +14,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests._git_fixtures import git_line as fixture_git
+from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import receipt_binary
 from vm_runner.config import load
-from vm_runner.git_pack import restore_git_pack, valid_source_url
+from vm_runner.git_pack import valid_source_url
+from vm_runner.local import export_source_git_pack
 from vm_runner.sources import (
-    _git_output,
-    _offline_git,
     _write_archive,
     pack_source,
     pinned_sources,
@@ -49,6 +49,111 @@ def source_config(allowed):
     return {
         "repositories": {"test/consumer": {"source_manifest": SOURCE_MANIFEST, "sources": allowed}}
     }
+
+
+class SourcePackAdapterTests(unittest.TestCase):
+    source = {"repository": "test/source", "revision": "a" * 40, "url": SOURCE_URL}
+
+    def test_host_pack_passes_only_the_enrolled_origin_and_credential_environment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gh = root / "operator's gh"
+            gh.touch(mode=0o700)
+            destination = root / "source.pack"
+            companion = Mock(path=root / "vm-runner-receipt")
+            cancel = threading.Event()
+            credentials = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(root),
+                "TMPDIR": str(root),
+                "GH_TOKEN": "management-fixture",
+                "GH_HOST": "github.com",
+                "GH_CONFIG_DIR": str(root / "gh config"),
+            }
+
+            def export(command, event, **options):
+                helper, operation, mode, origin, pending, revision, executable = command
+                self.assertEqual(helper, companion.path)
+                self.assertEqual(operation, "--export-source-git-pack-v1")
+                self.assertEqual((mode, origin, revision), ("github", SOURCE_URL, "a" * 40))
+                self.assertEqual(executable, str(gh))
+                self.assertEqual(options["env"], credentials)
+                self.assertIs(event, cancel)
+                pending.write_bytes(b"verified fixture")
+                return subprocess.CompletedProcess(command, 0, b"a" * 64 + b"\n", b"")
+
+            with (
+                patch.dict(
+                    os.environ, credentials | {"GIT_CONFIG_COUNT": "3", "GH_DEBUG": "1"}, clear=True
+                ),
+                patch("vm_runner.local._archive_tool", return_value=companion),
+                patch("vm_runner.local.run_cancellable", side_effect=export),
+            ):
+                self.assertEqual(
+                    pack_source(self.source, destination, cancel=cancel, gh=str(gh)), "a" * 64
+                )
+            self.assertEqual(destination.read_bytes(), b"verified fixture")
+            self.assertEqual(companion.verify.call_count, 2)
+
+    def test_host_pack_rejects_unenrolled_origins_and_invalid_executables(self):
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("vm_runner.local._archive_tool") as companion,
+        ):
+            root = Path(temporary)
+            destination = root / "source.pack"
+            with self.assertRaisesRegex(ValueError, "enrolled GitHub URL"):
+                pack_source(
+                    self.source | {"url": "https://git.example.org/test/source.git"}, destination
+                )
+            for invalid in ("", "--version", "./gh", "gh\n", str(root / "missing gh")):
+                with (
+                    self.subTest(executable=invalid),
+                    self.assertRaisesRegex(ValueError, "executable GitHub CLI"),
+                ):
+                    pack_source(self.source, destination, gh=invalid)
+            companion.assert_not_called()
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_cancelled_successful_export_does_not_publish_a_pack(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            destination = root / "source.pack"
+            cancel = threading.Event()
+
+            def export(command, event, **options):
+                Path(command[4]).write_bytes(b"completed fixture")
+                event.set()
+                return subprocess.CompletedProcess(command, 0, b"a" * 64 + b"\n", b"")
+
+            with (
+                patch("vm_runner.local._archive_tool"),
+                patch("vm_runner.local.run_cancellable", side_effect=export),
+                self.assertRaisesRegex(InterruptedError, "Source pack export cancelled"),
+            ):
+                pack_source(self.source, destination, cancel=cancel, gh="/usr/bin/false")
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_invalid_receipt_or_remote_diagnostic_does_not_publish_a_pack(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            destination = root / "source.pack"
+            for exit_code, receipt in ((1, b""), (0, b"a" * 64), (0, b"A" * 64 + b"\n")):
+
+                def export(command, *args, **options):
+                    Path(command[4]).write_bytes(b"unverified fixture")
+                    return subprocess.CompletedProcess(command, exit_code, receipt, b"secret-token")
+
+                expected = RuntimeError if exit_code else ValueError
+                with (
+                    self.subTest(exit_code=exit_code, receipt=receipt),
+                    patch("vm_runner.local._archive_tool"),
+                    patch("vm_runner.local.run_cancellable", side_effect=export),
+                    self.assertRaises(expected) as failure,
+                ):
+                    pack_source(self.source, destination, gh="/usr/bin/false")
+                self.assertNotIn("secret-token", str(failure.exception))
+                self.assertEqual(list(root.iterdir()), [])
 
 
 class SourcesTests(unittest.TestCase):
@@ -200,74 +305,6 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(list(directory.iterdir()), [])
         self.assertEqual(github.mock_calls, [])
 
-    def test_host_pack_credentials_are_scoped_to_https_github_and_accept_quoted_paths(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            gh = root / "operator's gh"
-            gh.write_text(
-                '#!/bin/sh\ntest "$1 $2 $3" = "auth git-credential get" || exit 91\n'
-                "printf 'username=fixture\\npassword=fixture\\n'\n"
-            )
-            gh.chmod(0o700)
-            with (
-                patch(
-                    "vm_runner.sources._git_output", side_effect=RuntimeError("Git fixture")
-                ) as git,
-                self.assertRaisesRegex(RuntimeError, "Git fixture"),
-            ):
-                pack_source(
-                    {"repository": "test/source", "revision": "a" * 40, "url": SOURCE_URL},
-                    root / "fixture.pack",
-                    gh=str(gh),
-                )
-            helper = next(
-                arg
-                for arg in git.call_args.args[0]
-                if arg.startswith("credential.https://github.com.helper=")
-            )
-            for protocol, host, accepted in (
-                ("https", "github.com", True),
-                ("http", "github.com", False),
-                ("https", "git.example.org", False),
-            ):
-                with self.subTest(protocol=protocol, host=host):
-                    response = subprocess.run(
-                        [
-                            "/usr/bin/git",
-                            "-c",
-                            "credential.helper=",
-                            "-c",
-                            helper,
-                            "credential",
-                            "fill",
-                        ],
-                        text=True,
-                        input=f"protocol={protocol}\nhost={host}\n\n",
-                        cwd=root,
-                        env={
-                            "HOME": str(root),
-                            "PATH": "/usr/bin:/bin",
-                            "GIT_CONFIG_GLOBAL": os.devnull,
-                            "GIT_CONFIG_NOSYSTEM": "1",
-                            "GIT_TERMINAL_PROMPT": "0",
-                        },
-                        capture_output=True,
-                        timeout=5,
-                    )
-                    self.assertEqual(response.returncode == 0, accepted)
-                    self.assertEqual("username=fixture\n" in response.stdout, accepted)
-            with patch("vm_runner.sources._git_output") as git:
-                with self.assertRaises(ValueError):
-                    pack_source(
-                        {
-                            "repository": "test/source",
-                            "revision": "a" * 40,
-                            "url": "https://git.example.org/test/source.git",
-                        },
-                        root / "fixture.pack",
-                    )
-                git.assert_not_called()
-
     def test_source_url_rejects_alias_ports_unsafe_segments_and_git_configuration_syntax(self):
         for suffix in (
             ":0/r",
@@ -332,19 +369,13 @@ class SourcesTests(unittest.TestCase):
             github = Mock()
             github.request.return_value = repository_file(content)
             config = source_config({"test/source": {"id": 2}})
-            actual_popen = subprocess.Popen
 
-            def redirect(command, **kwargs):
-                if "fetch" in command:
-                    command = [
-                        str(repository) if value == "https://github.com/test/source.git" else value
-                        for value in command
-                    ]
-                return actual_popen(command, **kwargs)
+            def export(source, destination, **options):
+                return export_source_git_pack(repository, destination, source["revision"])
 
             with (
                 patch.dict("os.environ", {"GH_TOKEN": "host-management-sentinel"}),
-                patch("vm_runner.sources.subprocess.Popen", side_effect=redirect),
+                patch("vm_runner.sources.pack_source", side_effect=export),
             ):
                 archive, sources = prepare(config, "test/consumer", "c" * 40, github, root)
             github.verify_repository.assert_called_once_with("test/source", {"id": 2})
@@ -365,14 +396,11 @@ class SourcesTests(unittest.TestCase):
                 self.assertNotIn(b"host-management-sentinel", data)
                 pack = root / "source.pack"
                 pack.write_bytes(data)
-            git = _offline_git(
-                path="/usr/bin:/bin", timeout=30, error="Source fixture restore failed"
-            )
             mirror = root / "consumer.git"
             with pack.open("rb") as stream:
-                restore_git_pack(git, stream, mirror, revision)
-            self.assertEqual(git("-C", mirror, "show", "HEAD:payload.txt"), "immutable source")
-            self.assertEqual(git("-C", mirror, "rev-list", "--all"), revision)
+                restore_pack(stream, mirror, revision)
+            self.assertEqual(fixture_git(mirror, "show", "HEAD:payload.txt"), "immutable source")
+            self.assertEqual(fixture_git(mirror, "rev-list", "--all"), revision)
             self.assertNotIn("credential", (mirror / "config").read_text())
 
     def test_offline_source_archive_refuses_nonregular_inputs_without_blocking(self):
@@ -492,7 +520,7 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(manifest, json.loads(payload))
             self.assertEqual(names, [entry["repository"] for entry in manifest])
 
-    def test_later_pack_failure_cancels_git_and_keeps_existing_archive(self):
+    def test_later_pack_failure_cancels_the_export_process_group_and_keeps_existing_archive(self):
         pins = {"test/first": "a" * 40, "test/second": "b" * 40}
         config = source_config({name: {"id": index + 2} for index, name in enumerate(pins)})
         github = Mock()
@@ -505,32 +533,47 @@ class SourcesTests(unittest.TestCase):
             previous = root / "sources.zip"
             previous.write_bytes(b"previous complete archive")
             helper_ready = root / "helper-ready"
+            config["host"] = {"gh": "/usr/bin/false"}
             program = """
 import subprocess, sys, time
 from pathlib import Path
 subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+Path(sys.argv[2]).write_bytes(b"partial export")
 Path(sys.argv[1]).touch()
 time.sleep(15)
 """
+            actual_popen = subprocess.Popen
+            workers = []
 
-            def export(source, path, *, cancel, gh):
-                if source["repository"] == "test/second":
+            def run(command, **options):
+                if command[1] != "--export-source-git-pack-v1":
+                    return actual_popen(command, **options)
+                if command[3] == "https://github.com/test/first.git":
+                    process = actual_popen(
+                        [sys.executable, "-c", program, helper_ready, command[4]], **options
+                    )
+                else:
                     deadline = time.monotonic() + 5
                     while not helper_ready.exists() and time.monotonic() < deadline:
                         time.sleep(0.01)
                     self.assertTrue(helper_ready.exists())
                     self.assertEqual(previous.read_bytes(), b"previous complete archive")
-                    raise RuntimeError("second export failed")
-                _git_output([sys.executable, "-c", program, str(helper_ready)], None, cancel)
+                    process = actual_popen([sys.executable, "-c", "raise SystemExit(9)"], **options)
+                workers.append(process.pid)
+                return process
 
             started = time.monotonic()
             with (
-                patch("vm_runner.sources.pack_source", side_effect=export),
-                self.assertRaisesRegex(RuntimeError, "second export failed"),
+                patch("vm_runner.state.subprocess.Popen", side_effect=run),
+                patch("vm_runner.state.os.killpg", wraps=os.killpg) as kill_group,
+                self.assertRaisesRegex(
+                    RuntimeError, r"^Host source Git operation failed \(exit 9\)$"
+                ),
             ):
                 prepare(config, "test/consumer", "c" * 40, github, root)
             # A child holding both output pipes would delay the return without group cleanup.
             self.assertLess(time.monotonic() - started, 10)
+            self.assertCountEqual([call.args[0] for call in kill_group.call_args_list], workers)
             self.assertEqual(set(root.iterdir()), {previous, helper_ready})
             self.assertEqual(previous.read_bytes(), b"previous complete archive")
 

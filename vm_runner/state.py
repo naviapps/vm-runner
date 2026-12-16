@@ -306,7 +306,17 @@ def process_identity(pid, *, require_observation=False, timeout=None):
     return identity if result.returncode == 0 else None
 
 
-def run_cancellable(command, cancel, *, timeout, cancel_message, input=None, env=None, text=False):
+def run_cancellable(
+    command,
+    cancel,
+    *,
+    timeout,
+    cancel_message,
+    input=None,
+    env=None,
+    text=False,
+    kill_group_on_failure=False,
+):
     """Read a subprocess with a deadline and reap its process group on interruption."""
     if cancel.is_set():
         raise InterruptedError(cancel_message)
@@ -320,6 +330,14 @@ def run_cancellable(command, cancel, *, timeout, cancel_message, input=None, env
         start_new_session=True,
     )
     deadline = time.monotonic() + timeout
+
+    def kill_group():
+        # A helper can hold the output pipes even after the main process exits.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
     try:
         while not cancel.is_set():
             remaining = deadline - time.monotonic()
@@ -330,14 +348,12 @@ def run_cancellable(command, cancel, *, timeout, cancel_message, input=None, env
             except subprocess.TimeoutExpired:
                 input = None
                 continue
+            if kill_group_on_failure and process.returncode:
+                kill_group()
             return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
         raise InterruptedError(cancel_message)
     except BaseException:
-        # A helper can hold the output pipes even after the main process exits.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill_group()
         process.communicate()
         raise
 

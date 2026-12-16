@@ -12,12 +12,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
+from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import receipt_binary
-from vm_runner.git_pack import restore_git_pack
 from vm_runner.prepare_local_sources import _pack, _pack_repository, main, prepare, prepare_windows
 from vm_runner.sources import (
     MAXIMUM_PIN_BYTES,
-    _offline_git,
     validate_archive,
 )
 
@@ -78,13 +77,6 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         return {
             path.relative_to(git): path.read_bytes() for path in git.rglob("*") if path.is_file()
         }
-
-    def test_source_git_isolates_local_file_transport_from_inherited_settings(self):
-        with patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": ""}):
-            git = _offline_git(
-                "-C", self.source, path="/usr/bin:/bin", timeout=30, error="Git operation refused"
-            )
-            self.assertTrue(git("ls-remote", self.source.as_uri(), "HEAD").endswith("\tHEAD"))
 
     def test_exports_the_pinned_commit_without_reading_dirty_or_replaced_content(self):
         metadata = self.git_metadata()
@@ -186,11 +178,10 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         pack = self.root / name
         pack.write_bytes(payload)
         mirror = pack.with_suffix(".git")
-        git = _offline_git(path="/usr/bin:/bin", timeout=30, error="Source fixture restore failed")
         with pack.open("rb") as stream:
             stream.read(1)
             stream.seek(0)
-            restore_git_pack(git, stream, mirror, source["revision"])
+            restore_pack(stream, mirror, source["revision"])
         return mirror
 
     def test_missing_pinned_commit_leaves_the_checkout_and_output_unchanged(self):

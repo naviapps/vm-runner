@@ -16,6 +16,8 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
        vm-runner-receipt --verify-selected-source-v1 ROOT COMMIT CONTENT_SHA256 SELECTION_SHA256 MAXIMUM_BYTES [GENERATED_DIRECTORY ...]
        vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES
+       vm-runner-receipt --export-source-git-pack-v1 local ORIGIN_PATH DESTINATION REVISION
+       vm-runner-receipt --export-source-git-pack-v1 github HTTPS_URL DESTINATION REVISION GH_EXECUTABLE
 
 Summarize one existing local VM lease receipt without consulting the runner.
 
@@ -199,7 +201,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("18");
+            println!("19");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -437,6 +439,28 @@ fn run() -> Check<()> {
             let mut output = BufWriter::new(io::stdout().lock());
             serde_json::to_writer(&mut output, &receipt)?;
             output.flush()?;
+            return Ok(());
+        }
+        Some("--export-source-git-pack-v1") => {
+            use archive::sources::SourceOrigin;
+
+            let args: Vec<_> = arguments.skip(1).collect();
+            let (origin, destination, revision) = match args.as_slice() {
+                [mode, path, destination, revision] if mode == "local" => {
+                    (SourceOrigin::Local(Path::new(path)), destination, revision)
+                }
+                [mode, url, destination, revision, gh] if mode == "github" => {
+                    let url = url
+                        .to_str()
+                        .ok_or("Authenticated source export requires the enrolled GitHub URL")?;
+                    (SourceOrigin::GitHub { url, gh }, destination, revision)
+                }
+                _ => return Err("Expected local ORIGIN_PATH DESTINATION REVISION or github HTTPS_URL DESTINATION REVISION GH_EXECUTABLE".into()),
+            };
+            let revision = revision.to_str().ok_or("Invalid source pack revision")?;
+            let digest =
+                archive::sources::export_git_pack(origin, Path::new(destination), revision)?;
+            writeln!(io::stdout().lock(), "{digest}")?;
             return Ok(());
         }
         Some("--restore-source-git-pack-v1") => {

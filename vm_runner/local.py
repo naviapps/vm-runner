@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
@@ -32,6 +33,7 @@ from .state import (
     process_identity,
     process_matches_identity,
     require_finished_actions,
+    run_cancellable,
     sync_directory,
     sync_parent_directories,
     unfinished_local_receipts,
@@ -129,7 +131,7 @@ def _archive_tool(*, timeout=5):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"18":
+    if result.returncode or result.stdout.strip() != b"19":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper
@@ -269,6 +271,50 @@ def read_tart_source_members(source: TartSourceArchive) -> dict:
     ):
         raise ValueError("Invalid Tart source archive member inventory")
     return members
+
+
+def export_source_git_pack(repository, destination, revision) -> str:
+    """Publish a locally pinned shallow Git pack and return its verified SHA-256."""
+    env = {key: os.environ[key] for key in ("HOME", "TMPDIR") if key in os.environ}
+    env["PATH"] = "/usr/bin:/bin"
+    origin = Path(repository).resolve(strict=True)
+    return _export_source_git_pack(origin, destination, revision, env=env)
+
+
+def _export_source_git_pack(origin, destination, revision, *, env, gh=None, cancel=None):
+    companion = _archive_tool()
+    cancel = threading.Event() if cancel is None else cancel
+    # A cancelled process group cannot remove its own scratch directory.
+    with staged_output(Path(destination), prefix=".source-git-pack-") as pending:
+        transport = "local" if gh is None else "github"
+        arguments = ["--export-source-git-pack-v1", transport, origin, pending, revision]
+        if gh is not None:
+            arguments.append(gh)
+        cancelled = "Source pack export cancelled"
+        companion.verify()
+        result = run_cancellable(
+            [companion.path, *arguments],
+            cancel,
+            env=env,
+            input=b"",
+            timeout=300,
+            cancel_message=cancelled,
+            kill_group_on_failure=True,
+        )
+        companion.verify()
+        if cancel.is_set():
+            raise InterruptedError(cancelled)
+        if result.returncode:
+            if gh is not None:
+                # Neither remote errors nor credential-helper output belongs in receipts.
+                raise RuntimeError(f"Host source Git operation failed (exit {result.returncode})")
+            diagnostic = (
+                result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
+            )
+            raise ValueError(diagnostic or "Cannot export the pinned local commit")
+        if re.fullmatch(rb"[0-9a-f]{64}\n", result.stdout) is None:
+            raise ValueError("Invalid source Git pack export receipt")
+        return result.stdout[:-1].decode("ascii")
 
 
 def restore_source_git_pack(pack, mirror, revision, sha256, size):

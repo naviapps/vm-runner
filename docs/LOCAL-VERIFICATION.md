@@ -239,13 +239,10 @@ mirrors resolve canonical URLs using job-private `GIT_CONFIG_GLOBAL`,
 The receipt records the archive digest and resolved sources. Temporary inputs are
 retired after execution.
 
-Callers with their own archive format can reuse the standalone
-[`vm_runner.git_pack`](../vm_runner/git_pack.py) module. Pass an isolated Git
-callable that returns stripped text and accepts an open file as `stdin` for
-restoration. `export_git_pack` writes a new pack containing the pinned SHA-1
-commit and tree. `restore_git_pack` reads an open pack positioned at byte zero
-and creates a new bare shallow mirror. Callers own archive validation, Git
-configuration, and cleanup of any partially restored mirror.
+Callers with their own archive format can use the host Git pack functions in the
+[local execution API](#local-execution-api-and-cli). The standalone
+[`vm_runner.git_pack`](../vm_runner/git_pack.py) module restores packs inside
+guests with an isolated Git callable and an open pack positioned at byte zero.
 
 ## Run Tart without guest networking
 
@@ -359,7 +356,11 @@ symbolic links, GNU long names and local PAX path, linkpath and basic metadata.
 The file header and PAX size must agree. `archive.open_verified()` opens the
 sealed file for bounded reads of the recorded file ranges.
 
-Use `vm_runner.local.restore_source_git_pack(pack, mirror, revision, sha256, size)`
+Use `vm_runner.local.export_source_git_pack(repository, destination, revision)`
+to export one pinned SHA-1 commit from a local repository. The companion returns
+the verified pack's SHA-256 and publishes it to a new file in the caller's
+private directory. Use
+`vm_runner.local.restore_source_git_pack(pack, mirror, revision, sha256, size)`
 to restore a selected Git pack locally. Supply a seekable ordinary file at
 offset zero and a new mirror path inside a private directory owned by the
 caller. The Rust companion verifies the declared byte count and SHA-256 and

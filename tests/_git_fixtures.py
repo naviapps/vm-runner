@@ -1,10 +1,10 @@
 import os
 import subprocess
 
-from vm_runner.git_pack import export_git_pack
+from vm_runner.git_pack import restore_git_pack
 
 
-def git(root, *arguments, executable="/usr/bin/git", text=False):
+def git(root, *arguments, executable="/usr/bin/git", text=False, input=None, stdin=None):
     environment = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
     environment.update(
         GIT_ALLOW_PROTOCOL="file",
@@ -12,6 +12,7 @@ def git(root, *arguments, executable="/usr/bin/git", text=False):
         GIT_CONFIG_NOSYSTEM="1",
         GIT_NO_REPLACE_OBJECTS="1",
     )
+    stream = {"input": input} if stdin is None else {"stdin": stdin}
     return subprocess.check_output(
         [
             executable,
@@ -29,6 +30,7 @@ def git(root, *arguments, executable="/usr/bin/git", text=False):
         stderr=subprocess.PIPE,
         text=text,
         timeout=30,
+        **stream,
     )
 
 
@@ -37,9 +39,21 @@ def git_line(root, *arguments, executable="/usr/bin/git"):
 
 
 def export_pack(root, destination, revision, *, executable="/usr/bin/git"):
-    export_git_pack(
-        lambda *args: git_line(root, *args, executable=executable),
-        root.resolve().as_uri(),
-        destination,
+    objects = git(
+        root,
+        "rev-list",
+        "--objects",
+        "--no-object-names",
+        "--max-count=1",
         revision,
+        executable=executable,
     )
+    with destination.open("xb") as output:
+        output.write(git(root, "pack-objects", "--stdout", executable=executable, input=objects))
+
+
+def restore_pack(stream, mirror, revision):
+    def run(*arguments, stdin=None):
+        return git(mirror.parent, *arguments, stdin=stdin, text=True).strip()
+
+    restore_git_pack(run, stream, mirror, revision)
