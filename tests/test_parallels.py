@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 from tests._parallels_fixtures import guest_inspection, sealed_policy, windows_source_helper_fixture
 from tests._receipt_fixture import receipt_binary
 from vm_runner import windows_input_desktop, windows_local_guest, windows_runner_guest
-from vm_runner.local_windows import _ValidatedSource, prepare_owned_source_archive
+from vm_runner.local_windows import _source_guard, _ValidatedSource, _VerifiedGitSources
 from vm_runner.parallels import (
     SOURCE_PACK_HELPER,
     STOP_OBSERVATION_SECONDS,
@@ -619,22 +619,21 @@ class ParallelsTests(unittest.TestCase):
         self.guest_path(self.runner_directory).mkdir(parents=True)
         data = os.urandom(size)
         self.source_revision = "a" * 40
+        manifest = json.dumps(
+            [
+                {
+                    "repository": "example/private",
+                    "pack": "0.pack",
+                    "revision": self.source_revision,
+                    "url": "https://github.com/example/private.git",
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            ]
+        ).encode("utf-8")
+        self.manifest_digest = hashlib.sha256(manifest).hexdigest()
         archive = Path(self.temporary.name) / "sources.zip"
         with zipfile.ZipFile(archive, "w") as packed:
-            packed.writestr(
-                "manifest.json",
-                json.dumps(
-                    [
-                        {
-                            "repository": "example/private",
-                            "pack": "0.pack",
-                            "revision": self.source_revision,
-                            "url": "https://github.com/example/private.git",
-                            "sha256": hashlib.sha256(data).hexdigest(),
-                        }
-                    ]
-                ),
-            )
+            packed.writestr("manifest.json", manifest)
             packed.writestr("0.pack", data)
         self.source_calls, self.restored_mirrors = [], []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
@@ -727,10 +726,18 @@ class ParallelsTests(unittest.TestCase):
         self.vm.powershell = Mock(side_effect=transport)
         return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
-    def install_sources(self, directory, archive, digest, log, **options):
-        self.vm.install_sources(
-            directory, archive, digest, log, source_helper=self.helper, **options
-        )
+    def install_sources(self, directory, archive, digest, log):
+        data = archive.read_bytes()
+        with io.BytesIO(data) as stream:
+            source = _VerifiedGitSources(
+                stream,
+                len(data),
+                hashlib.sha256(data).hexdigest(),
+                manifest_sha256=self.manifest_digest,
+            )
+            self.vm.install_sources(
+                directory, archive, digest, log, source_helper=self.helper, verified_archive=source
+            )
 
     def test_source_helper_must_have_the_reviewed_digest_and_native_pe_header(self):
         executable = Path(self.temporary.name) / SOURCE_PACK_HELPER
@@ -773,6 +780,7 @@ class ParallelsTests(unittest.TestCase):
         setup = [value for action, value, _ in self.source_calls if action == "sources"]
         self.assertEqual(setup[0]["sourceHelper"], str(self.guest_helper))
         self.assertEqual(setup[0]["sourceHelperSHA256"], self.helper.sha256)
+        self.assertEqual([value["manifestSHA256"] for value in setup], [self.manifest_digest] * 2)
         chunks = [call[1] for call in self.source_calls if call[0] == "chunk"]
         self.assertEqual(
             [chunk["offset"] for chunk in chunks], [0, 0, chunk_bytes, 2 * chunk_bytes]
@@ -854,17 +862,9 @@ class ParallelsTests(unittest.TestCase):
 
     def test_source_digest_failure_has_no_guest_effects_or_transfer_receipt(self):
         archive, _ = self.source_archive()
-        invalid_zip = b"not a ZIP"
-        archive.write_bytes(invalid_zip)
         with self.assertRaisesRegex(RuntimeError, "configured checksum"):
             self.install_sources(self.runner_directory, archive, "0" * 64, io.BytesIO())
-        with self.assertRaisesRegex(ValueError, "(?i)zip"):
-            self.install_sources(
-                self.runner_directory,
-                archive,
-                hashlib.sha256(invalid_zip).hexdigest(),
-                io.BytesIO(),
-            )
+        self.vm.save.assert_not_called()
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceTransfer", self.receipt)
 
@@ -898,27 +898,62 @@ class ParallelsTests(unittest.TestCase):
         self.assertTrue(transfer["setupComplete"])
         self.assertEqual(archive.read_bytes(), b"replacement after verification")
 
-    def test_source_archive_path_requires_safe_zip_members(self):
-        archive, _ = self.source_archive()
-        with zipfile.ZipFile(archive, "w") as packed:
-            packed.writestr("lease.json", b"owned by the workspace")
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    def test_source_setup_requires_git_verification_before_recording_a_transfer(self):
+        archive, digest = self.source_archive()
+        with archive.open("rb") as stream:
+            generic = _ValidatedSource(stream, archive.stat().st_size, digest)
+            for source in (None, generic):
+                with self.assertRaisesRegex(TypeError, "verified Git source archive"):
+                    self.vm.install_sources(
+                        self.runner_directory,
+                        archive,
+                        digest,
+                        io.BytesIO(),
+                        source_helper=self.helper,
+                        verified_archive=source,
+                    )
+        self.vm.save.assert_not_called()
+        self.vm.powershell.assert_not_called()
+        self.assertNotIn("sourceTransfer", self.receipt)
 
-        with self.assertRaisesRegex(ValueError, "ownership record"):
-            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
-
+    def test_closed_source_archive_is_rejected_before_creating_a_transfer(self):
+        archive, digest = self.source_archive()
+        with archive.open("rb") as stream:
+            source = _VerifiedGitSources(
+                stream, archive.stat().st_size, digest, manifest_sha256=self.manifest_digest
+            )
+        with self.assertRaisesRegex(ValueError, "archive is closed"):
+            self.vm.install_sources(
+                self.runner_directory,
+                archive,
+                digest,
+                io.BytesIO(),
+                source_helper=self.helper,
+                verified_archive=source,
+            )
+        self.vm.save.assert_not_called()
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceTransfer", self.receipt)
 
     def test_owned_source_archive_change_rejected_before_creating_a_transfer(self):
         archive, digest = self.source_archive()
         archive.chmod(0o600)
-        with prepare_owned_source_archive(archive) as (_, source):
+        with archive.open("rb") as stream:
+            initial, check = _source_guard(archive, stream)
+            source = _VerifiedGitSources(
+                stream, initial.st_size, digest, check, manifest_sha256=self.manifest_digest
+            )
             archive.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "Owned Windows source archive changed"):
-                self.install_sources(
-                    self.runner_directory, archive, digest, io.BytesIO(), verified_archive=source
+                self.vm.install_sources(
+                    self.runner_directory,
+                    archive,
+                    digest,
+                    io.BytesIO(),
+                    source_helper=self.helper,
+                    verified_archive=source,
                 )
+        self.vm.save.assert_not_called()
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceTransfer", self.receipt)
 
@@ -933,12 +968,15 @@ class ParallelsTests(unittest.TestCase):
             ),
         ):
             archive.unlink()
-            self.install_sources(
+            self.vm.install_sources(
                 self.runner_directory,
                 archive,
                 digest,
                 io.BytesIO(),
-                verified_archive=_ValidatedSource(stream, len(accepted), digest),
+                source_helper=self.helper,
+                verified_archive=_VerifiedGitSources(
+                    stream, len(accepted), digest, manifest_sha256=self.manifest_digest
+                ),
             )
         chunks = [value for action, value, _ in self.source_calls if action == "chunk"]
         self.assertEqual(b"".join(base64.b64decode(chunk["data"]) for chunk in chunks), accepted)

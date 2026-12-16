@@ -241,9 +241,7 @@ The receipt records the archive digest and resolved sources. Temporary inputs ar
 retired after execution.
 
 Callers with their own archive format can use the host Git pack functions in the
-[local execution API](#local-execution-api-and-cli). The standalone
-[`vm_runner.git_pack`](../vm_runner/git_pack.py) module restores packs inside
-guests with an isolated Git callable and an open pack positioned at byte zero.
+[local execution API](#local-execution-api-and-cli).
 
 ## Run Tart without guest networking
 

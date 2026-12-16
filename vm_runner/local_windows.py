@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO, Callable
@@ -69,21 +69,30 @@ class _ValidatedSource:
             self._check()
 
 
+@dataclass(frozen=True)
+class _VerifiedGitSources(_ValidatedSource):
+    """Private Git source ZIP bound to the manifest verified by the host companion."""
+
+    manifest_sha256: str = field(kw_only=True)
+
+    def __post_init__(self):
+        if not isinstance(self.manifest_sha256, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", self.manifest_sha256
+        ):
+            raise ValueError("Invalid verified Git source manifest checksum")
+
+
 @contextmanager
-def _source_snapshot(
-    payload, *, deadline=None, expected_digest=None, writer_identity=None, companion=None
-):
+def _source_snapshot(payload, *, deadline=None, writer_receipt=None, companion=None):
     """Freeze and validate the bytes before acquiring guest workspace ownership."""
     from .local import _archive_tool, _capture_file_to
 
     path = Path(payload).resolve(strict=True)
     options = []
     preflight_timeout = None
-    if writer_identity is None:
+    if writer_receipt is None:
         preflight_timeout = SOURCE_UPLOAD_TIMEOUT
         options.append("--source-zip")
-        if expected_digest is not None:
-            options.extend(("--sha256", expected_digest))
         options.extend(sorted(SOURCE_RECORDS))
     with tempfile.TemporaryFile(buffering=0) as snapshot:
         try:
@@ -102,19 +111,18 @@ def _source_snapshot(
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("Source archive preflight exceeded its deadline") from None
-        except ValueError as error:
-            if str(error) == "Source archive: configured checksum mismatch":
-                raise RuntimeError("Source archive differs from its configured checksum") from None
-            raise
         if deadline is not None:
             _upload_remaining(deadline)
-        digest = receipt["sha256"]
-        if expected_digest is not None and digest != expected_digest:
-            raise RuntimeError("Source archive differs from its configured checksum")
         snapshot.seek(0)
-        if writer_identity is not None and (receipt["bytes"], digest) != writer_identity:
+        size, digest = receipt["bytes"], receipt["sha256"]
+        if writer_receipt is None:
+            yield _ValidatedSource(snapshot, size, digest)
+            return
+        if (size, digest) != (writer_receipt["bytes"], writer_receipt["sha256"]):
             raise RuntimeError("Source archive changed after writing")
-        yield _ValidatedSource(snapshot, receipt["bytes"], digest)
+        yield _VerifiedGitSources(
+            snapshot, size, digest, manifest_sha256=writer_receipt["manifestSHA256"]
+        )
 
 
 def _source_guard(path, stream):

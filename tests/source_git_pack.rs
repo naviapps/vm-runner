@@ -301,7 +301,7 @@ fn hosted_tart_installs_the_exact_manifest_and_rewrites_every_pin() {
 }
 
 #[test]
-fn tart_installs_a_verified_offline_zip_with_a_deflated_non_github_origin() {
+fn tart_installs_the_exact_verified_offline_manifest() {
     let fixture = Fixture::new();
     let pack = fixture.pack("");
     let mut manifest = hosted_manifest(&fixture, &pack);
@@ -310,37 +310,43 @@ fn tart_installs_a_verified_offline_zip_with_a_deflated_non_github_origin() {
     manifest[0]["repository"] = json!(origin);
     let mut encoded = serde_json::to_vec(&manifest).unwrap();
     encoded.extend(std::iter::repeat_n(b' ', 8 * 1024));
-    let archive = source_zip(
-        &encoded,
-        &[("0.pack", &pack), ("1.pack", &pack)],
-        CompressionMethod::Deflated,
-    );
-    assert!(encoded.len() > archive.len());
+    let members = [("0.pack", pack.as_slice()), ("1.pack", pack.as_slice())];
+    let deflated = source_zip(&encoded, &members, CompressionMethod::Deflated);
+    assert!(encoded.len() > deflated.len());
     let source = fixture.root.join("offline-input.zip");
-    let verified = fixture.staging.join("verified.zip");
     let pins = json!({origin: fixture.revision, "https://github.com/fixture/second.git": fixture.revision});
-    fs::write(&source, &archive).unwrap();
-    let captured = Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
-        .arg("--verify-offline-source-zip-v2")
-        .arg(&source)
-        .arg(&verified)
-        .arg("65536")
-        .stdin(fixture.stage(&serde_json::to_vec(&pins).unwrap()))
-        .output()
-        .unwrap();
-    assert!(captured.status.success(), "{captured:?}");
-    let receipt: Value = serde_json::from_slice(&captured.stdout[4..]).unwrap();
-    let installed = fixture.install_tart(
-        &fixture.staging,
-        &fs::read(verified).unwrap(),
-        receipt["bytes"].as_u64().unwrap() as usize,
-        receipt["sha256"].as_str().unwrap(),
-    );
-    assert!(installed.status.success(), "{installed:?}");
-    assert_eq!(
-        fs::read(fixture.staging.join("sources/manifest.json")).unwrap(),
-        encoded
-    );
+    for (name, archive) in [
+        ("stored", hosted_zip(&encoded, &members)),
+        ("deflated", deflated),
+    ] {
+        let job = fixture.staging.join(name);
+        DirBuilder::new().mode(0o700).create(&job).unwrap();
+        let verified = job.join("verified.zip");
+        fs::write(&source, &archive).unwrap();
+        let captured = Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
+            .arg("--verify-offline-source-zip-v2")
+            .arg(&source)
+            .arg(&verified)
+            .arg("65536")
+            .stdin(fixture.stage(&serde_json::to_vec(&pins).unwrap()))
+            .output()
+            .unwrap();
+        assert!(captured.status.success(), "{name}: {captured:?}");
+        let receipt: Value = serde_json::from_slice(&captured.stdout[4..]).unwrap();
+        assert_eq!(receipt["manifest"], manifest, "{name}");
+        assert_eq!(receipt["manifestSHA256"], sha256(&encoded), "{name}");
+        let installed = fixture.install_tart(
+            &job,
+            &fs::read(verified).unwrap(),
+            receipt["bytes"].as_u64().unwrap() as usize,
+            receipt["sha256"].as_str().unwrap(),
+        );
+        assert!(installed.status.success(), "{name}: {installed:?}");
+        assert_eq!(
+            fs::read(job.join("sources/manifest.json")).unwrap(),
+            encoded
+        );
+    }
 }
 
 #[test]

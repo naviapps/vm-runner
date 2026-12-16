@@ -244,7 +244,7 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
                 snapshot = resources.enter_context(
                     _source_snapshot(
                         pending,
-                        writer_identity=(receipt["bytes"], receipt["sha256"]),
+                        writer_receipt=receipt,
                         companion=companion,
                     )
                 )

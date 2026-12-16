@@ -71,8 +71,9 @@ the SHA-256, byte count and ZIP members before writing to the workspace.
 
 For a ZIP supplied by path, the host companion copies and validates the same
 private file in one call. The caller's upload deadline includes this preflight.
-Parallels source installation with only a configured digest allows 300 seconds
-for the combined copy and validation before the upload starts.
+Installing Git dependencies requires a verified source archive from the host
+companion. The guest checks the exact manifest bytes against its recorded
+checksum before reading the Git options and restoring the pinned packs.
 
 For a caller-owned local ZIP, `prepare_owned_source_archive` uses the same open
 private file for validation, SHA-256 and upload. It can read up to 64 exact

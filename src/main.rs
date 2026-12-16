@@ -207,7 +207,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("27");
+            println!("28");
             return Ok(());
         }
         Some("--collect-tart-v1") => {

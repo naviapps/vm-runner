@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -12,11 +13,11 @@ from ctypes import wintypes
 from pathlib import Path
 
 if __package__:
-    from .git_pack import source_artifact
     from .windows_guest_files import (
         command_environment,
         plain_metadata,
         read_json,
+        read_record,
         require_leases,
         source_owned,
     )
@@ -260,6 +261,9 @@ def logs(spec):
 
 def prepare_sources(spec):
     """Publish one leased upload and prepare the job's local Git sources."""
+    manifest_digest = spec.get("manifestSHA256")
+    if not isinstance(manifest_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", manifest_digest):
+        raise ValueError("Verified source manifest checksum is required")
     directory = plain(Path(spec["directory"]), True)
     expected = {
         key: spec[key]
@@ -269,6 +273,7 @@ def prepare_sources(spec):
             "lease",
             "sha256",
             "bytes",
+            "manifestSHA256",
             "sourceHelper",
             "sourceHelperSHA256",
         )
@@ -326,9 +331,10 @@ def prepare_sources(spec):
         workspace.rename(source)
     transferred(source)
 
-    manifest = read_json(source / "manifest.json")
-    if not isinstance(manifest, list):
-        raise ValueError("Source manifest must be a list")
+    manifest_bytes = read_record(source / "manifest.json")
+    if hashlib.sha256(manifest_bytes).hexdigest() != manifest_digest:
+        raise ValueError("Source manifest checksum changed")
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
     configuration = _GIT_CONFIGURATION
     # Source setup accepts only this lease's local archives and mirrors.
     environment = {
@@ -354,7 +360,7 @@ def prepare_sources(spec):
         return remaining
 
     for index, item in enumerate(manifest):
-        payload = source / source_artifact(item, index)
+        payload = source / f"{index}.pack"
         before = plain_metadata(payload)
         mirror = payload.with_suffix(".git")
         revision = item["revision"]
@@ -415,7 +421,11 @@ def prepare_sources(spec):
             raise ValueError("Source mirror revision differs")
         configuration += '[url "' + mirror.as_uri() + '"]\n insteadOf = ' + item["url"] + "\n"
     content = configuration.encode("utf-8")
-    marker = dict(upload, configurationSHA256=hashlib.sha256(content).hexdigest())
+    marker = dict(
+        upload,
+        manifestSHA256=manifest_digest,
+        configurationSHA256=hashlib.sha256(content).hexdigest(),
+    )
     target = directory / "gitconfig"
     if complete is None:
         try:

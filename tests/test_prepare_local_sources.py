@@ -127,7 +127,9 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         )
         content = self.output.read_bytes()
         with zipfile.ZipFile(self.output) as packed:
-            self.assertEqual(receipt["manifest"], json.loads(packed.read("manifest.json")))
+            encoded = packed.read("manifest.json")
+            self.assertEqual(receipt["manifest"], json.loads(encoded))
+            self.assertEqual(receipt["manifestSHA256"], hashlib.sha256(encoded).hexdigest())
             expanded_bytes = sum(member.file_size for member in packed.infolist())
         self.assertEqual(receipt["bytes"], len(content))
         self.assertEqual(receipt["sha256"], hashlib.sha256(content).hexdigest())
@@ -154,6 +156,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             self.assertEqual(snapshot.stream.read(), content)
             self.assertEqual(receipt["sha256"], hashlib.sha256(content).hexdigest())
             self.assertEqual((snapshot.size, snapshot.sha256), (len(content), receipt["sha256"]))
+            self.assertEqual(snapshot.manifest_sha256, receipt["manifestSHA256"])
             self.assertEqual(self.output.stat().st_nlink, 1)
             self.output.rename(self.output.with_suffix(".original"))
             self.output.write_bytes(content)

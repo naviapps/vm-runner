@@ -54,7 +54,7 @@ def prepare_windows(
     Keep the context open through `install_sources(verified_archive=...)`. The
     output directory must be private and the ZIP remains there for inspection.
     """
-    from .local_windows import _source_guard, _ValidatedSource
+    from .local_windows import _source_guard, _VerifiedGitSources
     from .state import state_directory
 
     output = output.parent.resolve(strict=True) / output.name
@@ -77,7 +77,10 @@ def prepare_windows(
             or before.st_mtime_ns != after.st_mtime_ns
         ):
             raise ValueError("Windows source archive changed during publication")
-        yield info, _ValidatedSource(stream, info["bytes"], info["sha256"], check)
+        snapshot = _VerifiedGitSources(
+            stream, info["bytes"], info["sha256"], check, manifest_sha256=info["manifestSHA256"]
+        )
+        yield info, snapshot
 
 
 @contextmanager

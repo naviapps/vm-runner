@@ -18,7 +18,6 @@ from tests._git_fixtures import git_line as fixture_git
 from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import receipt_binary
 from vm_runner.config import load
-from vm_runner.git_pack import valid_source_url
 from vm_runner.local import _export_source_git_pack
 from vm_runner.sources import (
     _write_archive,
@@ -315,24 +314,6 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(list(directory.iterdir()), [])
         self.assertEqual(github.mock_calls, [])
 
-    def test_source_url_rejects_alias_ports_unsafe_segments_and_git_configuration_syntax(self):
-        for suffix in (
-            ":0/r",
-            ":0443/r",
-            ":443/r",
-            ":65536/r",
-            "/r/",
-            "//r",
-            "/.GiT/r",
-            "/r;comment",
-            "/r%2fs",
-            '/r"x',
-            "/r\\x",
-            "/r\nkey=value",
-        ):
-            with self.subTest(suffix=suffix):
-                self.assertFalse(valid_source_url("https://example.org" + suffix))
-
     def test_source_capture_configuration_requires_safe_path_and_repository_identities(self):
         example = Path(__file__).resolve().parents[1] / "vm_runner/config.example.toml"
         base = load(example)
@@ -398,6 +379,7 @@ class SourcesTests(unittest.TestCase):
                 sources = receipt["manifest"]
                 self.assertEqual(snapshot.stream.read(), archive.read_bytes())
                 self.assertEqual(snapshot.sha256, receipt["sha256"])
+                self.assertEqual(snapshot.manifest_sha256, receipt["manifestSHA256"])
             self.assertEqual(
                 [call.args[0][1] for call in run.call_args_list],
                 ["--tart-extractor-protocol", "--capture-file-v1"],
@@ -419,7 +401,11 @@ class SourcesTests(unittest.TestCase):
             with zipfile.ZipFile(archive) as packed:
                 self.assertEqual(set(packed.namelist()), {"manifest.json", "0.pack"})
                 data = packed.read("0.pack")
-                manifest = json.loads(packed.read("manifest.json"))
+                encoded = packed.read("manifest.json")
+                manifest = json.loads(encoded)
+                digest = hashlib.sha256(encoded).hexdigest()
+                self.assertEqual(receipt["manifestSHA256"], digest)
+                self.assertEqual(validated["manifestSHA256"], digest)
                 self.assertEqual(hashlib.sha256(data).hexdigest(), manifest[0]["sha256"])
                 self.assertNotIn(b"host-management-sentinel", data)
                 pack = root / "source.pack"

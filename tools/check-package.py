@@ -79,7 +79,7 @@ import vm_runner
 
 root = Path(vm_runner.__file__).parent
 for resource in (
-    "git_pack.py", "windows_guest_files.py",
+    "windows_guest_files.py",
     "windows_runner_guest.py", "windows_local_guest.py",
 ):
     assert (root / resource).is_file(), resource

@@ -168,6 +168,7 @@ mod tests {
             "https://example.org./r",
             "https://-example.org/r",
             "https://operator@example.org/r",
+            "https://example.org:0/r",
             "https://example.org:0443/r",
             "https://example.org:443/r",
             "https://example.org:65536/r",
@@ -179,6 +180,8 @@ mod tests {
             "https://example.org/r#branch",
             "https://example.org/r%2fs",
             "https://example.org/r;comment",
+            "https://example.org/r\"x",
+            "https://example.org/r\\x",
             "https://example.org/r\nkey=value",
         ] {
             assert!(!valid_url(url), "{url:?}");

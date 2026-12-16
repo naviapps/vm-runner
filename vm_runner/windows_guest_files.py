@@ -30,14 +30,18 @@ def plain_metadata(path, *, directory=False):
     return metadata
 
 
-def read_json(path):
+def read_record(path):
     if plain_metadata(path).st_size > MAXIMUM_RECORD_BYTES:
         raise ValueError("Windows guest record exceeds limit")
     with path.open("rb") as stream:
         data = stream.read(MAXIMUM_RECORD_BYTES + 1)
     if len(data) > MAXIMUM_RECORD_BYTES:
         raise ValueError("Windows guest record exceeds limit")
-    return json.loads(data.decode("utf-8"))
+    return data
+
+
+def read_json(path):
+    return json.loads(read_record(path).decode("utf-8"))
 
 
 def require_leases(lease, *directories, message):

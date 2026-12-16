@@ -520,7 +520,7 @@ class SourceSetupTests(unittest.TestCase):
             "sha256": hashlib.sha256(self.pack.read_bytes()).hexdigest(),
             "url": "https://github.com/example/private.git",
         }
-        (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
+        self.write_manifest([self.item])
         self.restores = 0
         self.mirror_revision = self.item["revision"]
 
@@ -553,6 +553,11 @@ class SourceSetupTests(unittest.TestCase):
         self.real_run = guest.subprocess.run
         self.native = patch.object(guest.subprocess, "run", side_effect=run).start()
         self.addCleanup(patch.stopall)
+
+    def write_manifest(self, entries):
+        raw = json.dumps(entries).encode("utf-8")
+        (self.root / "workspace/manifest.json").write_bytes(raw)
+        self.spec["manifestSHA256"] = hashlib.sha256(raw).hexdigest()
 
     def use_host_helper(self):
         # Exercise the versioned guest handoff and real Git on a Unix test host.
@@ -611,6 +616,34 @@ class SourceSetupTests(unittest.TestCase):
             guest.prepare_sources(self.spec)
         self.assertEqual(self.native.call_count, calls)
 
+    def test_source_setup_requires_a_manifest_checksum_before_claiming_ownership(self):
+        spec = self.spec.copy()
+        del spec["manifestSHA256"]
+        for supplied in (spec, dict(spec, manifestSHA256=None)):
+            with self.assertRaisesRegex(ValueError, "manifest checksum is required"):
+                guest.prepare_sources(supplied)
+        self.assertFalse((self.root / "runner/.source-setup").exists())
+        self.native.assert_not_called()
+
+    def test_changed_manifest_is_rejected_before_decoding_or_preparing_sources(self):
+        (self.root / "workspace/manifest.json").write_bytes(b"\xff")
+        with self.assertRaisesRegex(ValueError, "Source manifest checksum changed"):
+            guest.prepare_sources(self.spec)
+        self.assertFalse((self.root / "runner/gitconfig").exists())
+        self.native.assert_not_called()
+
+    def test_replay_requires_the_original_manifest_bytes_and_checksum(self):
+        self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        path = self.root / "runner/sources/manifest.json"
+        raw = path.read_bytes() + b"\n"
+        path.write_bytes(raw)
+        calls = self.native.call_count
+        with self.assertRaisesRegex(ValueError, "Source manifest checksum changed"):
+            guest.prepare_sources(self.spec)
+        with self.assertRaisesRegex(ValueError, "Source setup ownership changed"):
+            guest.prepare_sources(dict(self.spec, manifestSHA256=hashlib.sha256(raw).hexdigest()))
+        self.assertEqual(self.native.call_count, calls)
+
     def test_helper_checksum_is_required_before_moving_or_preparing_sources(self):
         self.helper.write_bytes(b"unreviewed helper replacement")
         with self.assertRaisesRegex(ValueError, "Source pack helper checksum changed"):
@@ -656,7 +689,7 @@ class SourceSetupTests(unittest.TestCase):
             self.item.update(
                 revision=revision, sha256=hashlib.sha256(self.pack.read_bytes()).hexdigest()
             )
-            (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
+            self.write_manifest([self.item])
             self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
             mirror = self.root / "runner/sources/0.git"
             self.assertEqual(run("rev-parse", "HEAD", repository=mirror), revision)
@@ -720,7 +753,7 @@ class SourceSetupTests(unittest.TestCase):
         data += suffix
         self.pack.write_bytes(data)
         self.item.update(revision=revision, sha256=hashlib.sha256(data).hexdigest())
-        (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
+        self.write_manifest([self.item])
         return executable
 
     def test_git_rewrites_to_pack_with_only_the_pinned_commit(self):
@@ -778,13 +811,6 @@ class SourceSetupTests(unittest.TestCase):
                 guest.prepare_sources(self.spec)
             self.assertFalse((self.root / "runner/gitconfig").exists())
 
-    def test_manifest_rejects_items_with_both_archive_formats(self):
-        self.item["bundle"] = "0.bundle"
-        (self.root / "workspace/manifest.json").write_text(json.dumps([self.item]))
-        with self.assertRaisesRegex(ValueError, "Source manifest identity changed"):
-            guest.prepare_sources(self.spec)
-        self.native.assert_not_called()
-
     def test_git_rewrites_same_path_on_two_hosts_to_their_own_pinned_packs(self):
         git = shutil.which("git")
         if git is None:
@@ -814,7 +840,7 @@ class SourceSetupTests(unittest.TestCase):
                         "sha256": hashlib.sha256(pack.read_bytes()).hexdigest(),
                     }
                 )
-            (self.root / "workspace/manifest.json").write_text(json.dumps(entries))
+            self.write_manifest(entries)
             self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
             for entry in entries:
                 # The test helper allows only file transport. Git must use the generated rewrite.

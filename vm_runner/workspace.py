@@ -26,7 +26,7 @@ from .guest_environment import (
     windows_path,
     windows_profile_environment,
 )
-from .local_windows import _ValidatedSource
+from .local_windows import _ValidatedSource, _VerifiedGitSources
 from .parallels import prepare_windows_source_helper
 from .sources import manifest_path, validate_pinned_archive
 from .tart import Tart, prepare_tart_source_install
@@ -267,8 +267,11 @@ def verify_workspace(
                 # until upload finishes without staging a second archive.
                 stream = resources.enter_context(source_archive.open("rb"))
                 source_archive.unlink()
-                source_options["verified_archive"] = _ValidatedSource(
-                    stream, verified["bytes"], verified["sha256"]
+                source_options["verified_archive"] = _VerifiedGitSources(
+                    stream,
+                    verified["bytes"],
+                    verified["sha256"],
+                    manifest_sha256=verified["manifestSHA256"],
                 )
             else:
                 snapshot = resources.enter_context(

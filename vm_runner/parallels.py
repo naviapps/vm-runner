@@ -10,7 +10,6 @@ import struct
 import subprocess
 import time
 import uuid
-from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
@@ -30,7 +29,6 @@ from .windows_runner_guest import (
 )
 
 RUNNER_SOURCE = Path(__file__).with_name("windows_runner_guest.py")
-GIT_PACK_SOURCE = Path(__file__).with_name("git_pack.py")
 WINDOWS_GUEST_FILES = Path(__file__).with_name("windows_guest_files.py")
 WINDOWS_INPUT_DESKTOP_SOURCE = Path(__file__).with_name("windows_input_desktop.py")
 ARTIFACT_RECOVERY_SECONDS = 180
@@ -101,9 +99,7 @@ def prepare_windows_source_helper(host):
 
 def runner_source():
     # The isolated guest executes this program without a package installation.
-    return b"\n".join(
-        path.read_bytes() for path in (GIT_PACK_SOURCE, WINDOWS_GUEST_FILES, RUNNER_SOURCE)
-    )
+    return b"\n".join(path.read_bytes() for path in (WINDOWS_GUEST_FILES, RUNNER_SOURCE))
 
 
 def validate_machine(profile):
@@ -987,17 +983,13 @@ class Parallels:
             "Windows runner launch remains ambiguous; restore the baseline without replay"
         )
 
-    def install_sources(
-        self, directory, archive, digest, log, *, source_helper, verified_archive=None
-    ):
+    def install_sources(self, directory, archive, digest, log, *, source_helper, verified_archive):
         # Keep the proven local upload protocol and its independent lease, but
         # share this provider and its single stop/restore boundary.
-        from .local_windows import (
-            WindowsSession,
-            _source_snapshot,
-            _ValidatedSource,
-        )
+        from .local_windows import WindowsSession, _VerifiedGitSources
 
+        if not isinstance(verified_archive, _VerifiedGitSources):
+            raise TypeError("Expected a VM Runner verified Git source archive")
         if not (git := self.profile.get("git")):
             raise ValueError("Windows profile git is required to install offline Git sources")
         if not isinstance(source_helper, WindowsSourceHelper):
@@ -1012,24 +1004,16 @@ class Parallels:
             or "guestRunner" in self.receipt
         ):
             raise RuntimeError("Source setup requires its exact unused runner directory")
-        if verified_archive is not None and not isinstance(verified_archive, _ValidatedSource):
-            raise TypeError("Expected a VM Runner verified source archive")
-        # Local preparation can hand over a descriptor already verified before the lease.
-        source = (
-            _source_snapshot(archive, expected_digest=digest)
-            if verified_archive is None
-            else nullcontext(verified_archive)
-        )
-        with source as prepared:
-            if prepared.sha256 != digest:
-                raise RuntimeError("Source archive differs from its configured checksum")
-            prepared.verify()
-            size = prepared.size
-            transfer = {"name": "vm-runner-" + str(uuid.uuid4()), "lease": str(uuid.uuid4())}
-            self.receipt["sourceTransfer"] = transfer
-            self.save()
-            session = WindowsSession(Path(archive).parent, transfer, self.save, self, log)
-            session._upload_snapshot(prepared)
+        if verified_archive.sha256 != digest:
+            raise RuntimeError("Source archive differs from its configured checksum")
+        if verified_archive.stream.closed:
+            raise ValueError("Verified Git source archive is closed")
+        verified_archive.verify()
+        transfer = {"name": "vm-runner-" + str(uuid.uuid4()), "lease": str(uuid.uuid4())}
+        self.receipt["sourceTransfer"] = transfer
+        self.save()
+        session = WindowsSession(Path(archive).parent, transfer, self.save, self, log)
+        session._upload_snapshot(verified_archive)
 
         helper_path = str(PureWindowsPath(session.work) / SOURCE_PACK_HELPER)
         # The archive transport has already set the transfer ACL and verified its
@@ -1073,7 +1057,8 @@ class Parallels:
             "workspace": session.guest,
             "lease": session.lease,
             "sha256": digest,
-            "bytes": size,
+            "bytes": verified_archive.size,
+            "manifestSHA256": verified_archive.manifest_sha256,
             "git": git,
             "sourceHelper": helper_path,
             "sourceHelperSHA256": source_helper.sha256,

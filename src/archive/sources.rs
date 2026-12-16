@@ -8,7 +8,7 @@ use super::workspace_git::{fetch_source, offline_query};
 use super::writer::ZipWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file,
-    capture_pins, file_identity, open_directory, open_member, visit_windows_zip,
+    capture_pins, file_identity, hex_digest, open_directory, open_member, visit_windows_zip,
 };
 use crate::receipt::lower_hex;
 use crate::source_git_pack::{self, BRANCH_REF};
@@ -19,6 +19,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -162,7 +163,12 @@ impl SourceZip {
         self.archive
             .stored_file(MANIFEST, encoded.len() as u64, encoded.as_slice())?;
         let (bytes, sha256) = self.archive.finish()?;
-        Ok(json!({ "bytes": bytes, "sha256": sha256, "manifest": self.manifest }))
+        Ok(json!({
+            "bytes": bytes,
+            "sha256": sha256,
+            "manifest": self.manifest,
+            "manifestSHA256": hex_digest(&Sha256::digest(&encoded)),
+        }))
     }
 }
 
@@ -611,7 +617,7 @@ pub(crate) fn verify_offline(
     }
     sealed.rewind()?;
     let mut archive = ZipArchive::new(BufReader::new(sealed)).map_err(invalid)?;
-    let (manifest, _) = read_manifest(&mut archive, limit, MAXIMUM_MANIFEST_BYTES)?;
+    let (manifest, encoded) = read_manifest(&mut archive, limit, MAXIMUM_MANIFEST_BYTES)?;
     match_pins(&manifest, pins)?;
 
     let mirror = parent.join("verify.git");
@@ -626,5 +632,6 @@ pub(crate) fn verify_offline(
         result?;
     }
     receipt["manifest"] = serde_json::to_value(manifest)?;
+    receipt["manifestSHA256"] = json!(hex_digest(&Sha256::digest(&encoded)));
     Ok(receipt)
 }
