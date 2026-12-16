@@ -183,6 +183,7 @@ fn offline_command() -> Command {
     command
         .envs([
             ("GIT_ALLOW_PROTOCOL", ""),
+            ("GIT_ATTR_NOSYSTEM", "1"),
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
             ("GIT_NO_LAZY_FETCH", "1"),

@@ -131,7 +131,7 @@ def _archive_tool(*, timeout=5):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"24":
+    if result.returncode or result.stdout.strip() != b"25":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper
@@ -240,24 +240,28 @@ def validate_committed_git_tree(
     repository,
     revision,
     *,
-    label,
+    label=None,
     reserved_roots=(),
     reserved_components=(),
     reserved_basenames=(),
     reserved_suffixes=(),
     attributes=None,
     path_prefix="",
+    policy=None,
 ):
     """Admit a pinned Git tree and return exact paths with directory markers."""
-    policy = {
-        "label": label,
-        "reservedRoots": list(reserved_roots),
-        "reservedComponents": list(reserved_components),
-        "reservedBasenames": list(reserved_basenames),
-        "reservedSuffixes": list(reserved_suffixes),
-        "attributes": {} if attributes is None else attributes,
-        "pathPrefix": path_prefix,
-    }
+    if policy is None:
+        if label is None:
+            raise TypeError("A Git tree policy or label is required")
+        policy = {
+            "label": label,
+            "reservedRoots": list(reserved_roots),
+            "reservedComponents": list(reserved_components),
+            "reservedBasenames": list(reserved_basenames),
+            "reservedSuffixes": list(reserved_suffixes),
+            "attributes": {} if attributes is None else attributes,
+            "pathPrefix": path_prefix,
+        }
     result = _archive_tool().run(
         ["--validate-committed-git-tree-v1", os.fspath(repository), revision],
         input=json.dumps(policy, ensure_ascii=False).encode(),

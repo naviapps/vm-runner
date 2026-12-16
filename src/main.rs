@@ -18,6 +18,8 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES
        vm-runner-receipt --export-source-git-pack-v1 local ORIGIN_PATH DESTINATION REVISION
        vm-runner-receipt --export-source-git-pack-v1 github HTTPS_URL DESTINATION REVISION GH_EXECUTABLE
+       vm-runner-receipt --prepare-source-git-pack-v1 mirror MIRROR REVISION SHA256 SIZE POLICY_JSON
+       vm-runner-receipt --prepare-source-git-pack-v1 checkout CHECKOUT REVISION SHA256 SIZE POLICY_JSON [PROTECTED_DIRECTORY ...]
        vm-runner-receipt --validate-committed-git-tree-v1 REPOSITORY REVISION
 
 Summarize one existing local VM lease receipt without consulting the runner.
@@ -202,7 +204,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("24");
+            println!("25");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -500,6 +502,41 @@ fn run() -> Check<()> {
                 size,
                 revision,
                 sha256,
+            );
+        }
+        Some("--prepare-source-git-pack-v1") => {
+            use archive::sources::guest::{Destination, prepare};
+
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [mode, path, revision, sha256, size, policy, protected @ ..] = args.as_slice()
+            else {
+                return Err(
+                    "--prepare-source-git-pack-v1 requires MODE PATH REVISION SHA256 SIZE POLICY_JSON".into(),
+                );
+            };
+            let path = Path::new(path);
+            let destination = match mode.to_str() {
+                Some("mirror") if protected.is_empty() => Destination::Mirror(path),
+                Some("checkout") => Destination::Checkout(path, protected),
+                _ => return Err("Expected mirror or checkout source pack preparation".into()),
+            };
+            let size = size
+                .to_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or("Invalid source pack size")?;
+            let revision = revision.to_str().ok_or("Invalid source pack revision")?;
+            let sha256 = sha256
+                .to_str()
+                .ok_or("Invalid source pack SHA-256 digest")?;
+            let policy = policy.to_str().ok_or("Invalid source tree policy")?;
+            let input = File::from(rustix::io::fcntl_dupfd_cloexec(io::stdin(), 0)?);
+            return prepare(
+                destination,
+                input,
+                size,
+                revision,
+                sha256,
+                policy.as_bytes(),
             );
         }
         Some("--write-local-source-zip-v2") => {

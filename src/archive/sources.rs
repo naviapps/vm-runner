@@ -1,5 +1,6 @@
 //! Write dependency ZIPs and verify offline intake before publication.
 
+pub(crate) mod guest;
 mod pins;
 
 use super::workspace_git::{fetch_source, offline_query};
