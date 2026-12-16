@@ -456,7 +456,7 @@ class WindowsSessionTests(unittest.TestCase):
                 self.session.upload_archive(self.payload, timeout=300)
         self.vm.powershell.assert_not_called()
 
-    def test_failed_source_capture_never_reaches_zip_preflight_or_guest(self):
+    def test_failed_source_preflight_never_reaches_guest(self):
         for failure, error, diagnostic in (
             (subprocess.TimeoutExpired("--capture-file-v1", 300), TimeoutError, "deadline"),
             (
@@ -468,6 +468,7 @@ class WindowsSessionTests(unittest.TestCase):
 
             def fail_capture(tool, arguments, *, stdout, timeout, **options):
                 self.assertEqual(arguments[0], "--capture-file-v1")
+                self.assertEqual(arguments[3], "--source-zip")
                 self.assertGreater(timeout, 0)
                 self.assertLessEqual(timeout, 300)
                 stdout.write(self.payload.read_bytes())
@@ -476,11 +477,9 @@ class WindowsSessionTests(unittest.TestCase):
             with (
                 self.subTest(failure=failure),
                 patch.object(local._ArchiveTool, "run", fail_capture),
-                patch.object(local_windows, "_validate_source_zip") as validate,
                 self.assertRaisesRegex(error, diagnostic),
             ):
                 self.session.upload_archive(self.payload, timeout=300)
-            validate.assert_not_called()
             self.vm.powershell.assert_not_called()
             self.assertNotIn("sourceArchive", self.receipt)
 
@@ -490,7 +489,7 @@ class WindowsSessionTests(unittest.TestCase):
 
             def validate(tool, arguments, **options):
                 result = original_run(tool, arguments, **options)
-                if arguments[0] == "--validate-source-zip-v1":
+                if arguments[0] == "--capture-file-v1":
                     clock.return_value = 301
                 return result
 
@@ -509,9 +508,9 @@ class WindowsSessionTests(unittest.TestCase):
         with patch.object(local_windows.time, "monotonic", return_value=0) as clock:
 
             def validate(tool, arguments, **options):
-                preflight.append((tool, arguments[0], options["timeout"]))
+                preflight.append((arguments[0], arguments[3], options["timeout"]))
                 result = original_run(tool, arguments, **options)
-                clock.return_value = 2 if arguments[0] == "--capture-file-v1" else 7
+                clock.return_value = 7
                 return result
 
             with (
@@ -519,11 +518,7 @@ class WindowsSessionTests(unittest.TestCase):
                 patch.object(self.session, "_initialize") as initialize,
             ):
                 self.session.upload_archive(self.payload, timeout=10)
-        self.assertEqual(
-            [(action, timeout) for _, action, timeout in preflight],
-            [("--capture-file-v1", 10), ("--validate-source-zip-v1", 8)],
-        )
-        self.assertIs(preflight[0][0], preflight[1][0])
+        self.assertEqual(preflight, [("--capture-file-v1", "--source-zip", 10)])
         initialize.assert_called_once_with(timeout=3)
         self.assertEqual(
             [call.kwargs["timeout"] for call in self.vm.powershell.call_args_list], [3, 3]

@@ -129,16 +129,16 @@ def _archive_tool(*, timeout=5):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"16":
+    if result.returncode or result.stdout.strip() != b"17":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper
 
 
-def _capture_file_to(path, output, maximum_bytes, companion, *, label, timeout=None):
+def _capture_file_to(path, output, maximum_bytes, companion, *, label, timeout=None, options=()):
     try:
         capture = companion.run(
-            ["--capture-file-v1", os.fspath(path), str(maximum_bytes)],
+            ["--capture-file-v1", os.fspath(path), str(maximum_bytes), *options],
             stdout=output,
             timeout=timeout,
             failure="Input capture failed",

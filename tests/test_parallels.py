@@ -829,10 +829,6 @@ class ParallelsTests(unittest.TestCase):
                 "vm_runner.local_windows._source_snapshot",
                 side_effect=AssertionError("Offline source ZIP is already private"),
             ),
-            patch(
-                "vm_runner.local_windows._validate_source_zip",
-                side_effect=AssertionError("Offline source ZIP is already validated"),
-            ),
         ):
             archive.unlink()
             self.vm.install_sources(

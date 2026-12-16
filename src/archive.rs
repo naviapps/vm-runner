@@ -722,6 +722,31 @@ pub(super) fn validate_source_zip(
     visit_source_zip(&mut archive, maximum_bytes, reserved, |_, _, _, _| Ok(()))
 }
 
+pub(super) fn capture_source_zip(
+    path: &Path,
+    maximum_bytes: u64,
+    expected_sha256: Option<&str>,
+    reserved: &[String],
+    mut file: File,
+) -> Result<Value> {
+    let info = file.metadata()?;
+    if !info.is_file() || info.nlink() != 0 || info.len() != 0 || file.stream_position()? != 0 {
+        return Err("Input capture requires a new private source ZIP snapshot".into());
+    }
+    let receipt = {
+        let mut output = io::BufWriter::new(&mut file);
+        let receipt = capture_file(path, maximum_bytes, &mut output)?;
+        output.flush()?;
+        receipt
+    };
+    if expected_sha256.is_some_and(|expected| receipt["sha256"] != expected) {
+        return Err("Input capture configured checksum mismatch".into());
+    }
+    file.rewind()?;
+    validate_source_zip(file, maximum_bytes, reserved)?;
+    Ok(receipt)
+}
+
 fn check_source_zip_size(metadata: &Metadata, maximum_bytes: u64) -> Result<()> {
     if !metadata.is_file() || metadata.len() == 0 {
         return Err("Expected an ordinary source ZIP".into());

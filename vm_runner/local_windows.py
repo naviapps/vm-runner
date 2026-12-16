@@ -28,7 +28,7 @@ from .parallels import (
     python_stdin_script,
     validate_machine,
 )
-from .sources import _upload_remaining, _validate_source_zip
+from .sources import _upload_remaining
 from .state import _private_file, state_directory
 from .vm import DEFAULT_JOB_TIMEOUT
 from .windows_guest_files import SOURCE_RECORDS
@@ -75,6 +75,14 @@ def _source_snapshot(payload, *, deadline=None, expected_digest=None, writer_ide
     from .local import _archive_tool, _capture_file_to
 
     path = Path(payload).resolve(strict=True)
+    options = []
+    preflight_timeout = None
+    if writer_identity is None:
+        preflight_timeout = SOURCE_UPLOAD_TIMEOUT
+        options.append("--source-zip")
+        if expected_digest is not None:
+            options.extend(("--sha256", expected_digest))
+        options.extend(sorted(SOURCE_RECORDS))
     with tempfile.TemporaryFile(buffering=0) as snapshot:
         try:
             companion = _archive_tool(
@@ -86,19 +94,22 @@ def _source_snapshot(payload, *, deadline=None, expected_digest=None, writer_ide
                 MAXIMUM_BYTES,
                 companion,
                 label="Source archive",
-                timeout=_upload_remaining(deadline) if deadline is not None else None,
+                timeout=_upload_remaining(deadline) if deadline is not None else preflight_timeout,
+                options=options,
             )
         except subprocess.TimeoutExpired:
-            raise TimeoutError("Source archive capture exceeded its deadline") from None
+            raise TimeoutError("Source archive preflight exceeded its deadline") from None
+        except ValueError as error:
+            if str(error) == "Source archive: configured checksum mismatch":
+                raise RuntimeError("Source archive differs from its configured checksum") from None
+            raise
+        if deadline is not None:
+            _upload_remaining(deadline)
         digest = receipt["sha256"]
         if expected_digest is not None and digest != expected_digest:
             raise RuntimeError("Source archive differs from its configured checksum")
         snapshot.seek(0)
-        if writer_identity is None:
-            _validate_source_zip(
-                snapshot, deadline=deadline, reserved_roots=SOURCE_RECORDS, companion=companion
-            )
-        elif (receipt["bytes"], digest) != writer_identity:
+        if writer_identity is not None and (receipt["bytes"], digest) != writer_identity:
             raise RuntimeError("Source archive changed after writing")
         yield _ValidatedSource(snapshot, receipt["bytes"], digest)
 

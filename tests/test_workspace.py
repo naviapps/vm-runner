@@ -1184,10 +1184,6 @@ class WorkspaceTests(unittest.TestCase):
         (self.source / "script.py").chmod(0o751)
         with (
             patch.object(workspace, "_payload", wraps=workspace._payload) as build_payload,
-            patch(
-                "vm_runner.local_windows._validate_source_zip",
-                side_effect=AssertionError("Workspace ZIP is already validated"),
-            ),
             patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as file_digest,
             patch(
                 "vm_runner.local_windows._source_snapshot",

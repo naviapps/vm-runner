@@ -33,32 +33,6 @@ def _upload_remaining(deadline):
     return value
 
 
-def _validate_source_zip(
-    stream, *, deadline=None, maximum_bytes=MAXIMUM_BYTES, reserved_roots=(), companion=None
-):
-    from .local import _archive_tool
-
-    stream.seek(0)
-    try:
-        tool = (
-            _archive_tool(timeout=_upload_remaining(deadline) if deadline is not None else 5)
-            if companion is None
-            else companion
-        )
-        tool.run(
-            ["--validate-source-zip-v1", str(maximum_bytes), *sorted(reserved_roots)],
-            stdin=stream,
-            timeout=_upload_remaining(deadline) if deadline is not None else 30,
-            failure="Invalid source ZIP",
-        )
-        if deadline is not None:
-            _upload_remaining(deadline)
-    except subprocess.TimeoutExpired:
-        raise TimeoutError("Source archive preflight exceeded its deadline") from None
-    finally:
-        stream.seek(0)
-
-
 def valid_repository(name):
     return (
         isinstance(name, str)

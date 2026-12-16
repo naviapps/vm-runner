@@ -199,7 +199,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("16");
+            println!("17");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -273,7 +273,7 @@ fn run() -> Check<()> {
         }
         Some("--capture-file-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [path, limit] = args.as_slice() else {
+            let [path, limit, options @ ..] = args.as_slice() else {
                 return Err("--capture-file-v1 requires PATH MAXIMUM_BYTES".into());
             };
             let limit = limit
@@ -281,9 +281,47 @@ fn run() -> Check<()> {
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|limit| *limit > 0)
                 .ok_or("Invalid input capture size limit")?;
-            let mut output = BufWriter::new(io::stdout().lock());
-            let input = archive::capture_file(Path::new(path), limit, &mut output)?;
-            output.flush()?;
+            let input = match options {
+                [] => {
+                    let mut output = BufWriter::new(io::stdout().lock());
+                    let input = archive::capture_file(Path::new(path), limit, &mut output)?;
+                    output.flush()?;
+                    input
+                }
+                [mode, options @ ..] if mode == "--source-zip" => {
+                    let (expected, reserved) = match options {
+                        [flag, sha256, reserved @ ..] if flag == "--sha256" => (
+                            Some(
+                                sha256
+                                    .to_str()
+                                    .ok_or("Expected a UTF-8 source ZIP checksum")?,
+                            ),
+                            reserved,
+                        ),
+                        [flag] if flag == "--sha256" => {
+                            return Err("--sha256 requires a source ZIP checksum".into());
+                        }
+                        _ => (None, options),
+                    };
+                    let reserved = reserved
+                        .iter()
+                        .map(|name| {
+                            name.clone()
+                                .into_string()
+                                .map_err(|_| "Windows ZIP name is not UTF-8")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let snapshot = File::from(rustix::io::dup(io::stdout())?);
+                    archive::capture_source_zip(
+                        Path::new(path),
+                        limit,
+                        expected,
+                        &reserved,
+                        snapshot,
+                    )?
+                }
+                _ => return Err("--capture-file-v1 requires PATH MAXIMUM_BYTES".into()),
+            };
             writeln!(io::stderr().lock(), "{input}")?;
             return Ok(());
         }
