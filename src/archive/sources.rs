@@ -30,7 +30,7 @@ use zip::{CompressionMethod, ZipArchive};
 
 const MANIFEST: &str = "manifest.json";
 const MAXIMUM_MANIFEST_BYTES: u64 = 16 * 1024;
-const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
+pub(super) const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
 const ZIP_LIMIT: &str = "Source archive exceeds size limit";
 

@@ -207,7 +207,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("26");
+            println!("27");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -264,19 +264,22 @@ fn run() -> Check<()> {
             output.flush()?;
             return Ok(());
         }
-        Some("--prepare-workspace-v3") => {
+        Some("--prepare-workspace-v4") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [source, limit, format] = args.as_slice() else {
-                return Err("--prepare-workspace-v3 requires SOURCE MAXIMUM_BYTES tar|zip".into());
+                return Err("--prepare-workspace-v4 requires SOURCE MAXIMUM_BYTES tar|zip".into());
             };
-            let receipt = archive::workspace::prepare(
+            let (receipt, pins) = archive::workspace::prepare(
                 Path::new(source),
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),
                 workspace_limit(limit)?,
                 format.to_str().ok_or("Invalid workspace archive format")?,
             )?;
-            writeln!(io::stderr().lock(), "{receipt}")?;
+            let mut metadata = io::stderr().lock();
+            // The receipt is one JSON line. The optional pins retain their original encoding.
+            writeln!(metadata, "{receipt}")?;
+            metadata.write_all(&pins)?;
             return Ok(());
         }
         Some("--capture-file-v1") => {

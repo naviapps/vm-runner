@@ -2,6 +2,7 @@
 
 pub(crate) mod guest;
 
+use super::sources::MAXIMUM_PIN_BYTES;
 use super::workspace_git as git;
 use super::writer::{ArchiveStream, TarWriter, ZipWriter};
 use super::{
@@ -50,14 +51,7 @@ struct Request {
     root: (u64, u64),
     expect_content_sha256: Option<String>,
     expect_snapshot_sha256: Option<String>,
-    pins: Option<PinFile>,
-}
-
-#[derive(Deserialize)]
-struct PinFile {
-    name: String,
-    bytes: u64,
-    sha256: String,
+    source_manifest: Option<String>,
 }
 
 struct Observation {
@@ -172,6 +166,7 @@ fn write_file(
     name: &str,
     captured: &CapturedMember,
     archive: &mut WorkspaceArchive<impl Write>,
+    pin_bytes: Option<&mut Vec<u8>>,
 ) -> Result<()> {
     let mode = match captured.mode.as_str() {
         "100644" => 0o644,
@@ -186,7 +181,13 @@ fn write_file(
         return Err(changed.into());
     }
     let (_, digest) = member.read_file(changed, |size, content| {
-        archive.file(name, mode, size, content)
+        if let Some(pins) = pin_bytes {
+            // Offline verification consumes the same bytes placed in the workspace archive.
+            content.read_to_end(pins)?;
+            archive.file(name, mode, size, pins.as_slice())
+        } else {
+            archive.file(name, mode, size, content)
+        }
     })?;
     if digest != captured.sha256 {
         return Err("Source archive file contents changed".into());
@@ -678,7 +679,7 @@ pub(crate) fn prepare(
     output: impl Write,
     limit: u64,
     format: &str,
-) -> Result<Value> {
+) -> Result<(Value, Vec<u8>)> {
     let kind = match format {
         "tar" => Kind::Tar,
         "zip" => Kind::Zip,
@@ -697,7 +698,7 @@ fn prepare_observed(
     output: impl Write,
     limit: u64,
     kind: Kind,
-) -> Result<Value> {
+) -> Result<(Value, Vec<u8>)> {
     let files = &observation.capture.files;
     let directories = check_links(files)?;
     let mut file_value = serde_json::to_value(files)?;
@@ -725,14 +726,14 @@ fn prepare_observed(
     } else {
         None
     };
-    if let Some(pins) = request.pins {
+    if let Some(name) = &request.source_manifest {
         let member = files
-            .get(&pins.name)
+            .get(name)
             .map(|record| &record.member)
             .filter(|member| member.link.is_none())
             .ok_or("Source manifest must be a selected regular file")?;
-        if member.bytes != pins.bytes || member.sha256 != pins.sha256 {
-            return Err("Source manifest changed after capturing source".into());
+        if member.bytes > MAXIMUM_PIN_BYTES as u64 {
+            return Err("Source manifest exceeds size limit".into());
         }
     }
     let root = checked_root(source, request.root)?;
@@ -740,11 +741,12 @@ fn prepare_observed(
         Kind::Tar => ArchiveMembers::Tar(directories),
         Kind::Zip => ArchiveMembers::Zip(&omitted),
     };
-    let (bytes, sha256) = write(
+    let (bytes, sha256, pin_bytes) = write(
         &root,
         &observation.capture,
         &selection,
         members,
+        request.source_manifest.as_deref(),
         output,
         limit,
     )?;
@@ -770,7 +772,7 @@ fn prepare_observed(
     source["sourceFiles"] = selection_record;
     source["archive"] =
         json!({ "sha256": sha256, "bytes": bytes, "format": format, "omittedLinks": omitted });
-    Ok(source)
+    Ok((source, pin_bytes))
 }
 
 fn write(
@@ -778,9 +780,10 @@ fn write(
     capture: &Capture,
     selection: &[u8],
     members: ArchiveMembers<'_>,
+    source_manifest: Option<&str>,
     output: impl Write,
     limit: u64,
-) -> Result<(u64, String)> {
+) -> Result<(u64, String, Vec<u8>)> {
     let (kind, omitted): (Kind, &[&str]) = match &members {
         ArchiveMembers::Tar(_) => (Kind::Tar, &[]),
         ArchiveMembers::Zip(omitted) => (Kind::Zip, omitted),
@@ -828,6 +831,7 @@ fn write(
             "Source archive exceeds size limit",
         ))),
     };
+    let mut pin_bytes = Vec::new();
     for (name, record) in files {
         let captured = &record.member;
         if let Some(target) = &captured.link {
@@ -836,15 +840,16 @@ fn write(
                 archive.link(&format!("source/{name}"), target.as_bytes())?;
             }
         } else {
-            write_file(root, name, captured, &mut archive)?;
+            let pins = (source_manifest == Some(name.as_str())).then_some(&mut pin_bytes);
+            write_file(root, name, captured, &mut archive, pins)?;
         }
     }
     archive.file(SELECTION_NAME, 0o600, selection.len() as u64, selection)?;
-    let receipt = archive.finish()?;
+    let (bytes, sha256) = archive.finish()?;
     for name in &capture.missing {
         check_missing(root, name)?;
     }
-    Ok(receipt)
+    Ok((bytes, sha256, pin_bytes))
 }
 
 #[cfg(test)]

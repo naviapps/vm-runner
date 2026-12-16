@@ -28,7 +28,7 @@ from .guest_environment import (
 )
 from .local_windows import _ValidatedSource
 from .parallels import prepare_windows_source_helper
-from .sources import manifest_path, read_pins, validate_pinned_archive
+from .sources import manifest_path, validate_pinned_archive
 from .tart import Tart, prepare_tart_source_install
 from .vm import DEFAULT_JOB_TIMEOUT
 
@@ -80,19 +80,27 @@ def snapshot_workspace(workspace, *, maximum_bytes=MAXIMUM_BYTES):
 
 def _payload(root, archive_file, maximum_bytes, request, archive_format, companion):
     result = companion.run(
-        ["--prepare-workspace-v3", root, str(maximum_bytes), archive_format],
+        ["--prepare-workspace-v4", root, str(maximum_bytes), archive_format],
         input=json.dumps(request, ensure_ascii=False).encode(),
         stdout=archive_file,
         failure="Workspace source archive creation failed",
     )
-    provenance = json.loads(result.stderr)
+    receipt, _, pin_bytes = result.stderr.partition(b"\n")
+    provenance = json.loads(receipt)
+    if source_manifest := request.get("sourceManifest"):
+        member = provenance["files"][source_manifest]
+        if (
+            len(pin_bytes) != member["bytes"]
+            or hashlib.sha256(pin_bytes).hexdigest() != member["sha256"]
+        ):
+            raise ValueError("Source manifest does not match the packaged workspace")
     size = provenance["archive"]["bytes"]
     if size != os.fstat(archive_file.fileno()).st_size:
         raise ValueError("Workspace source archive size differs from its receipt")
     if size > maximum_bytes:
         raise ValueError("Source archive exceeds size limit")
     archive_file.seek(0)
-    return provenance
+    return provenance, pin_bytes
 
 
 def verify_workspace(
@@ -221,20 +229,15 @@ def verify_workspace(
             "expectContentSha256": expect_content_sha256,
             "expectSnapshotSha256": expect_snapshot_sha256,
         }
-        pin_bytes = None
         if sources is not None:
-            pin_path = manifest_path(os.fspath(source_manifest)).as_posix()
-            pin_bytes = read_pins(root, pin_path, companion=companion)
-            request["pins"] = {
-                "name": pin_path,
-                "bytes": len(pin_bytes),
-                "sha256": hashlib.sha256(pin_bytes).hexdigest(),
-            }
+            request["sourceManifest"] = manifest_path(os.fspath(source_manifest)).as_posix()
         # Keep one private archive for generation, validation and transfer.
         # The companion writes to its unbuffered descriptor.
         archive = resources.enter_context(tempfile.TemporaryFile(dir=staging, buffering=0))
         archive_format = "zip" if windows else "tar"
-        provenance = _payload(root, archive, maximum_bytes, request, archive_format, companion)
+        provenance, pin_bytes = _payload(
+            root, archive, maximum_bytes, request, archive_format, companion
+        )
         selection = provenance["sourceFiles"]
         payload_size = provenance["archive"]["bytes"]
         payload_hash = provenance["archive"]["sha256"]

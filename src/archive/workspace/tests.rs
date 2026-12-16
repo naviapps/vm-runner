@@ -48,7 +48,16 @@ fn workspace_rejects_same_bytes_replacement_during_streaming() {
             Kind::Tar => ArchiveMembers::Tar(directories),
             Kind::Zip => ArchiveMembers::Zip(&omitted),
         };
-        let error = write(&source, &capture, &selection, members, &mut output, LIMIT).unwrap_err();
+        let error = write(
+            &source,
+            &capture,
+            &selection,
+            members,
+            None,
+            &mut output,
+            LIMIT,
+        )
+        .unwrap_err();
         assert!(output.0.is_none(), "{format}: did not replace the file");
         assert!(
             error.to_string().contains("file metadata changed"),
@@ -90,7 +99,7 @@ fn repository() -> (TestRoot, Request) {
         root: (metadata.dev(), metadata.ino()),
         expect_content_sha256: None,
         expect_snapshot_sha256: None,
-        pins: None,
+        source_manifest: None,
     };
     (root, request)
 }
@@ -147,11 +156,15 @@ fn archive_rejects_mutated_selected_files_or_missing_members() {
     for kind in [Kind::Tar, Kind::Zip] {
         for (member, diagnostic) in [
             ("contents", "Source archive file contents changed"),
+            ("pins", "Source archive file contents changed"),
             ("mode", "Source archive file metadata changed"),
             ("link", "Source archive link changed"),
             ("missing", "Missing workspace source appeared"),
         ] {
-            let (root, request) = repository();
+            let (root, mut request) = repository();
+            if member == "pins" {
+                request.source_manifest = Some("tracked".into());
+            }
             let framework = root.0.join("F.framework");
             fs::create_dir(&framework).unwrap();
             let link = framework.join("alias");
@@ -160,7 +173,7 @@ fn archive_rejects_mutated_selected_files_or_missing_members() {
             let first = captured(&root.0, &request);
             let tracked = root.0.join("tracked");
             match member {
-                "contents" => fs::write(tracked, b"changed").unwrap(),
+                "contents" | "pins" => fs::write(tracked, b"changed").unwrap(),
                 "mode" => {
                     use std::os::unix::fs::PermissionsExt;
                     fs::set_permissions(tracked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -279,6 +292,7 @@ fn rejects_ambiguous_link_parents_and_archive_paths() {
             &first.capture,
             &selection,
             ArchiveMembers::Tar(directories),
+            None,
             Vec::new(),
             LIMIT,
         )
@@ -331,7 +345,7 @@ fn provenance_expectations_and_pin_admission_precede_archive_bytes() {
     let (root, request) = repository();
     let expected = "a".repeat(64);
     let mut archive = Vec::new();
-    for (content, snapshot, pins, diagnostic) in [
+    for (content, snapshot, source_manifest, diagnostic) in [
         (
             Some(expected.clone()),
             None,
@@ -347,19 +361,15 @@ fn provenance_expectations_and_pin_admission_precede_archive_bytes() {
         (
             None,
             None,
-            Some(PinFile {
-                name: "tracked".into(),
-                bytes: 7,
-                sha256: expected.clone(),
-            }),
-            "Source manifest changed",
+            Some("never-selected".into()),
+            "Source manifest must be a selected regular file",
         ),
     ] {
         let first = captured(&root.0, &request);
         let candidate = Request {
             expect_content_sha256: content,
             expect_snapshot_sha256: snapshot,
-            pins,
+            source_manifest,
             ..request
         };
         let error = prepare_observed(&root.0, candidate, first, &mut archive, LIMIT, Kind::Tar)

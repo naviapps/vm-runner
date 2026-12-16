@@ -609,6 +609,8 @@ class WorkspaceTests(unittest.TestCase):
     def test_offline_sources_install_before_commands_under_same_lease_on_both_platforms(self):
         archive, item, _ = self.source_archive()
         original = archive.read_bytes()
+        pins = self.source / "source-pins.json"
+        pins.write_bytes((pins.read_text() + "\n").encode("utf-16"))
         for profile in ("macos", "windows"):
             with (
                 self.subTest(profile=profile),
@@ -772,11 +774,19 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_source_pin_bytes_must_match_the_selected_record(self):
         archive, _, _ = self.source_archive()
-        original = (self.source / "source-pins.json").read_bytes()
+        run = workspace.local._ArchiveTool.run
+
+        def corrupt_capture(companion, arguments, **options):
+            result = run(companion, arguments, **options)
+            if arguments[0] == "--prepare-workspace-v4":
+                receipt, separator, pins = result.stderr.partition(b"\n")
+                result.stderr = receipt + separator + b"x" * len(pins)
+            return result
+
         with (
-            patch.object(workspace, "read_pins", return_value=b"x" * len(original)),
+            patch.object(workspace.local._ArchiveTool, "run", new=corrupt_capture),
             patch.object(workspace, "_payload", wraps=workspace._payload) as payload,
-            self.assertRaisesRegex(ValueError, "Source manifest changed"),
+            self.assertRaisesRegex(ValueError, "Source manifest does not match"),
         ):
             self.verify(sources=archive, source_manifest="source-pins.json")
         self.assertTrue(payload.call_args.args[1].closed)
