@@ -358,6 +358,13 @@ It accepts uncompressed USTAR and GNU TAR with ordinary files, directories,
 symbolic links, GNU long names and local PAX path, linkpath and basic metadata.
 The file header and PAX size must agree. `archive.open_verified()` opens the
 sealed file for bounded reads of the recorded file ranges.
+
+Use `vm_runner.local.restore_source_git_pack(pack, mirror, revision, sha256, size)`
+to restore a selected Git pack locally. Supply a seekable ordinary file at
+offset zero and a new mirror path inside a private directory owned by the
+caller. The Rust companion verifies the declared byte count and SHA-256 and
+publishes a shallow bare mirror of the exact commit after Git validation.
+
 An optional `prepare(session)` executes under the host lease before VM creation;
 returning `False` permits reuse of a caller-validated cache without booting a VM.
 Pass `guest_offline=True` to `execute_job` to apply the same Tart Ethernet isolation

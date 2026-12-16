@@ -199,7 +199,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("17");
+            println!("18");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -438,6 +438,30 @@ fn run() -> Check<()> {
             serde_json::to_writer(&mut output, &receipt)?;
             output.flush()?;
             return Ok(());
+        }
+        Some("--restore-source-git-pack-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [mirror, revision, sha256, size] = args.as_slice() else {
+                return Err(
+                    "--restore-source-git-pack-v1 requires MIRROR REVISION SHA256 SIZE".into(),
+                );
+            };
+            let size = size
+                .to_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or("Invalid source pack size")?;
+            let revision = revision.to_str().ok_or("Invalid source pack revision")?;
+            let sha256 = sha256
+                .to_str()
+                .ok_or("Invalid source pack SHA-256 digest")?;
+            let input = File::from(rustix::io::fcntl_dupfd_cloexec(io::stdin(), 0)?);
+            return archive::sources::restore_git_pack(
+                Path::new(mirror),
+                input,
+                size,
+                revision,
+                sha256,
+            );
         }
         Some("--write-source-packs-v1") => {
             arguments.next();

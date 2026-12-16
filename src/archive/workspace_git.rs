@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -33,15 +34,25 @@ pub(super) struct Selection {
 }
 
 fn query(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    offline_query(root, args, None, "Local Git metadata query")
+    let mut command = offline_command();
+    command.arg("-C").arg(root);
+    run(command, args, None, "Local Git metadata query")
 }
 
 pub(super) fn offline_query(
-    root: &Path,
+    root: &File,
     args: &[&str],
     input: Option<File>,
     operation: &str,
 ) -> Result<Vec<u8>> {
+    let mut command = offline_command();
+    let root = root.try_clone()?;
+    // SAFETY: fchdir is async-signal-safe, and the owned descriptor stays open through fork.
+    unsafe { command.pre_exec(move || rustix::process::fchdir(&root).map_err(Into::into)) };
+    run(command, args, input, operation)
+}
+
+fn offline_command() -> Command {
     // Call only builtins that do not invoke project code, filters, hooks or fsmonitor.
     let mut command = Command::new("/usr/bin/git");
     command.env_clear();
@@ -50,7 +61,7 @@ pub(super) fn offline_query(
             command.env(name, value);
         }
     }
-    let mut child = command
+    command
         .envs([
             ("GIT_ALLOW_PROTOCOL", ""),
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
@@ -69,9 +80,17 @@ pub(super) fn offline_query(
             "core.fsmonitor=false",
             "-c",
             "protocol.allow=never",
-            "-C",
-        ])
-        .arg(root)
+        ]);
+    command
+}
+
+fn run(
+    mut command: Command,
+    args: &[&str],
+    input: Option<File>,
+    operation: &str,
+) -> Result<Vec<u8>> {
+    let mut child = command
         .args(args)
         .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())

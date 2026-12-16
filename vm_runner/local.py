@@ -129,7 +129,7 @@ def _archive_tool(*, timeout=5):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"17":
+    if result.returncode or result.stdout.strip() != b"18":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper
@@ -269,6 +269,21 @@ def read_tart_source_members(source: TartSourceArchive) -> dict:
     ):
         raise ValueError("Invalid Tart source archive member inventory")
     return members
+
+
+def restore_source_git_pack(pack, mirror, revision, sha256, size):
+    """Restore an exact shallow commit from a staged Git pack at offset zero."""
+    if pack.tell() != 0:
+        raise ValueError("Source pack stream must start at the beginning")
+    # Discard any read-ahead before handing the descriptor to the companion.
+    pack.seek(0, os.SEEK_END)
+    pack.seek(0)
+    _archive_tool().run(
+        ["--restore-source-git-pack-v1", os.fspath(mirror), revision, sha256, str(size)],
+        stdin=pack,
+        timeout=240,
+        failure="Cannot restore offline source Git pack",
+    )
 
 
 def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=(), include_members=False):

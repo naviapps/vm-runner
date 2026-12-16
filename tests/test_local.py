@@ -1051,6 +1051,30 @@ class LocalTests(unittest.TestCase):
         with local.stage_tart_source_archive(payload, expect_sha256=receipt["sha256"]) as staged:
             self.assertEqual(local.read_tart_source_members(staged), receipt["members"])
 
+    def test_source_pack_restore_rewinds_the_inherited_descriptor(self):
+        source = self.root / "source.pack"
+        data = b"pack fixture"
+        source.write_bytes(data)
+        mirror = self.root / "source.git"
+        revision = "a" * 40
+        digest = hashlib.sha256(data).hexdigest()
+        with source.open("rb") as pack, patch.object(local, "_archive_tool") as tool:
+            pack.read(1)
+            with self.assertRaisesRegex(ValueError, "must start at the beginning"):
+                local.restore_source_git_pack(pack, mirror, revision, digest, len(data))
+            tool.assert_not_called()
+            pack.seek(0)
+            tool.return_value.run.side_effect = lambda *_, stdin, **__: self.assertEqual(
+                os.read(stdin.fileno(), len(data)), data
+            )
+
+            local.restore_source_git_pack(pack, mirror, revision, digest, len(data))
+
+        self.assertEqual(
+            tool.return_value.run.call_args.args[0],
+            ["--restore-source-git-pack-v1", str(mirror), revision, digest, str(len(data))],
+        )
+
     def test_tart_reader_resolves_pax_names_and_reads_exact_ranges(self):
         payload = self.root / "payload.tar"
         name = '説明 "report"'
