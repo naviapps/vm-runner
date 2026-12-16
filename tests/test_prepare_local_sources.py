@@ -15,11 +15,12 @@ from unittest.mock import patch
 from tests._git_fixtures import git as fixture_git
 from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import receipt_binary
-from vm_runner.prepare_local_sources import _pack, _pack_repository, main, prepare, prepare_windows
+from vm_runner.prepare_local_sources import _pack, main, prepare, prepare_windows
 from vm_runner.sources import (
     MAXIMUM_PIN_BYTES,
     validate_archive,
 )
+from vm_runner.state import run_cancellable
 
 
 class PrepareLocalSourcesTests(unittest.TestCase):
@@ -296,27 +297,6 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             self.assertFalse(destination.exists())
             self.assertFalse(list(self.root.glob(".source-intake-*")))
 
-    def test_rejects_a_pack_changed_between_git_verification_and_archiving(self):
-        def change_pack(repository, source, path, **options):
-            digest = _pack_repository(repository, source, path, **options)
-            content = path.read_bytes()
-            replacement = path.with_suffix(".replacement")
-            replacement.write_bytes(b"!" + content[1:])
-            replacement.replace(path)
-            return digest
-
-        with (
-            patch("vm_runner.prepare_local_sources._pack_repository", side_effect=change_pack),
-            self.assertRaisesRegex(ValueError, "Source pack changed after Git verification"),
-        ):
-            prepare(
-                self.workspace,
-                {self.tooling_url: self.source},
-                self.output,
-                source_manifest=self.source_manifest,
-            )
-        self.assertFalse(self.output.exists())
-
     def test_rejects_same_size_archive_corruption_with_or_without_rewritten_manifest(self):
         for rewrite in (False, True):
 
@@ -385,10 +365,24 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.pin.write_text(json.dumps(locked))
         (self.workspace / "Cargo.lock").write_text("unrelated project file")
         metadata = self.git_metadata()
-        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+
+        def build(command, *args, **options):
+            result = run_cancellable(command, *args, **options)
+            pending = command[2]
+            self.assertEqual(list(pending.parent.iterdir()), [pending])
+            return result
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            patch("vm_runner.local.run_cancellable", side_effect=build) as source_git,
+        ):
             main(self.arguments(f"{self.tooling_url}={self.source}", f"{other_url}={other_source}"))
+        source_git.assert_called_once()
+        self.assertEqual(source_git.call_args.args[0][1], "--write-local-source-zip-v1")
+        self.assertTrue(source_git.call_args.kwargs["kill_group_on_failure"])
         self.assertEqual(stdout.getvalue().strip(), str(self.output))
         self.assertEqual(self.git_metadata(), metadata)
+        self.assertFalse(list(self.root.glob(".local-sources-*")))
         destination = self.root / "verified.zip"
         verified = validate_archive(
             self.output, self.workspace, destination, source_manifest=self.source_manifest

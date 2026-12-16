@@ -201,7 +201,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("19");
+            println!("20");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -486,6 +486,20 @@ fn run() -> Check<()> {
                 revision,
                 sha256,
             );
+        }
+        Some("--write-local-source-zip-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [pending, limit] = args.as_slice() else {
+                return Err("--write-local-source-zip-v1 requires ARCHIVE MAXIMUM_BYTES".into());
+            };
+            let limit = limit
+                .to_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or("Invalid source ZIP size limit")?;
+            let receipt =
+                archive::sources::write_local(Path::new(pending), limit, io::stdin().lock())?;
+            writeln!(io::stdout().lock(), "{receipt}")?;
+            return Ok(());
         }
         Some("--write-source-packs-v1") => {
             arguments.next();

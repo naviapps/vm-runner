@@ -48,6 +48,13 @@ struct Pin {
     url: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalSource {
+    origin: Vec<u8>,
+    pin: Pin,
+}
+
 impl Pack {
     fn check(&self, index: usize) -> Result<()> {
         if self.pack != format!("{index}.pack")
@@ -91,6 +98,66 @@ fn require_directory_identity(path: &Path, directory: &File) -> Result<()> {
     Ok(())
 }
 
+struct SourceZip {
+    directory: File,
+    archive: ZipWriter<BufWriter<File>>,
+    manifest: Vec<Pack>,
+    remaining: u64,
+}
+
+impl SourceZip {
+    fn create(directory: File, name: &OsStr, limit: u64) -> Result<Self> {
+        let file = new_private_file(&directory, name)?;
+        Ok(Self {
+            directory,
+            archive: ZipWriter::new(BufWriter::new(file), limit, ZIP_LIMIT),
+            manifest: Vec::new(),
+            remaining: limit,
+        })
+    }
+
+    fn append(&mut self, item: Pack) -> Result<()> {
+        if self.manifest.len() >= MAXIMUM_ZIP_ENTRIES - 1 {
+            return Err("Source archive has too many entries".into());
+        }
+        item.check(self.manifest.len())?;
+        let changed = "Source pack changed after Git verification";
+        let member = SourceMember::open(&self.directory, &item.pack).map_err(|_| changed)?;
+        if FileType::from_raw_mode(member.before.st_mode) != FileType::RegularFile {
+            return Err(changed.into());
+        }
+        let (size, digest) = member.read_file(changed, |size, file| {
+            if size > self.remaining {
+                return Err(EXPANDED_LIMIT.into());
+            }
+            self.archive.stored_file(&item.pack, size, file)
+        })?;
+        if digest != item.sha256 {
+            return Err(changed.into());
+        }
+        self.remaining -= size;
+        self.manifest.push(item);
+        Ok(())
+    }
+
+    fn finish(mut self, offline: bool) -> Result<Value> {
+        if self.manifest.is_empty() {
+            return Err("Source manifest must be a nonempty list".into());
+        }
+        let encoded = serde_json::to_vec(&self.manifest)?;
+        if offline && encoded.len() as u64 > MAXIMUM_MANIFEST_BYTES {
+            return Err("Source archive requires a bounded manifest".into());
+        }
+        if encoded.len() as u64 > self.remaining {
+            return Err(EXPANDED_LIMIT.into());
+        }
+        self.archive
+            .stored_file(MANIFEST, encoded.len() as u64, encoded.as_slice())?;
+        let (bytes, sha256) = self.archive.finish()?;
+        Ok(json!({ "bytes": bytes, "sha256": sha256, "manifest": self.manifest }))
+    }
+}
+
 pub(crate) fn write(
     pending: &Path,
     limit: u64,
@@ -98,59 +165,53 @@ pub(crate) fn write(
     commands: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
-    let directory = open_directory(
-        pending
-            .parent()
-            .ok_or("Expected a source staging directory")?,
-    )?;
-    let file = new_private_file(
-        &directory,
-        pending.file_name().ok_or("Expected a source ZIP name")?,
-    )?;
-    let mut archive = ZipWriter::new(BufWriter::new(file), limit, ZIP_LIMIT);
-    let mut manifest = Vec::new();
-    let mut remaining = limit;
+    let parent = pending
+        .parent()
+        .ok_or("Expected a source staging directory")?;
+    let name = pending.file_name().ok_or("Expected a source ZIP name")?;
+    let mut archive = SourceZip::create(open_directory(parent)?, name, limit)?;
     reply(&mut output, ())?;
     for line in commands.lines() {
-        if manifest.len() >= MAXIMUM_ZIP_ENTRIES - 1 {
-            return Err("Source archive has too many entries".into());
-        }
-        let item: Pack = serde_json::from_str(&line?)?;
-        item.check(manifest.len())?;
-        let changed = "Source pack changed after Git verification";
-        let member = SourceMember::open(&directory, &item.pack).map_err(|_| changed)?;
-        if FileType::from_raw_mode(member.before.st_mode) != FileType::RegularFile {
-            return Err(changed.into());
-        }
-        let (size, digest) = member.read_file(changed, |size, file| {
-            if size > remaining {
-                return Err(EXPANDED_LIMIT.into());
-            }
-            archive.stored_file(&item.pack, size, file)
-        })?;
-        if digest != item.sha256 {
-            return Err(changed.into());
-        }
-        remaining -= size;
-        manifest.push(item);
+        archive.append(serde_json::from_str(&line?)?)?;
         reply(&mut output, ())?;
     }
-    if manifest.is_empty() {
-        return Err("Source manifest must be a nonempty list".into());
+    reply(&mut output, archive.finish(offline)?)
+}
+
+pub(crate) fn write_local(pending: &Path, limit: u64, input: impl Read) -> Result<Value> {
+    let sources: Vec<LocalSource> = serde_json::from_reader(input)?;
+    if sources.len() >= MAXIMUM_ZIP_ENTRIES {
+        return Err("Source archive has too many entries".into());
     }
-    let encoded = serde_json::to_vec(&manifest)?;
-    if offline && encoded.len() as u64 > MAXIMUM_MANIFEST_BYTES {
-        return Err("Source archive requires a bounded manifest".into());
+    let staging = pending
+        .parent()
+        .ok_or("Expected a source staging directory")?;
+    let name = pending.file_name().ok_or("Expected a source ZIP name")?;
+    let mut archive = SourceZip::create(private_directory(staging)?, name, limit)?;
+    for (index, LocalSource { origin, pin }) in sources.into_iter().enumerate() {
+        let name = format!("{index}.pack");
+        let origin = Path::new(OsStr::from_bytes(&origin));
+        let sha256 = export_git_pack(
+            SourceOrigin::Local(origin),
+            &staging.join(&name),
+            &pin.revision,
+        )
+        .map_err(|error| {
+            format!(
+                "Cannot export the pinned local commit for {}: {error}",
+                pin.url
+            )
+        })?;
+        archive.append(Pack {
+            repository: pin.repository,
+            revision: pin.revision,
+            url: pin.url,
+            pack: name.clone(),
+            sha256,
+        })?;
+        unlinkat(&archive.directory, name.as_str(), AtFlags::empty())?;
     }
-    if encoded.len() as u64 > remaining {
-        return Err(EXPANDED_LIMIT.into());
-    }
-    archive.stored_file(MANIFEST, encoded.len() as u64, encoded.as_slice())?;
-    let (bytes, sha256) = archive.finish()?;
-    reply(
-        &mut output,
-        json!({ "bytes": bytes, "sha256": sha256, "manifest": manifest }),
-    )
+    archive.finish(true)
 }
 
 fn invalid(error: zip::result::ZipError) -> String {

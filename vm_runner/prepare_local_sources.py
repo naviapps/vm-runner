@@ -1,6 +1,7 @@
 """Prepare an offline verification ZIP from pinned commits in local Git repositories."""
 
 import argparse
+import json
 import os
 import stat
 import subprocess
@@ -8,30 +9,26 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
-from .local import _archive_tool, _export_source_git_pack
-from .sources import _write_archive, pinned_sources, read_pins
+from .local import _archive_tool, _run_source_git
+from .sources import SOURCE_ZIP_TIMEOUT, pinned_sources, read_pins
 from .workspace_source import _identity
 
 
-def _pack_repository(local, source, destination, *, companion):
-    try:
-        return _export_source_git_pack(local, destination, source["revision"], companion=companion)
-    except ValueError as error:
-        raise ValueError(
-            f"Cannot export the pinned local commit for {source['url']}: {error}"
-        ) from error
-
-
 def _pack(expected, local_repositories, pending, *, maximum_bytes, companion):
-    def packs():
-        for index, (url, source) in enumerate(sorted(expected.items())):
-            path = pending.parent / f"{index}.pack"
-            verified = _pack_repository(local_repositories[url], source, path, companion=companion)
-            yield source, path, verified
-
-    return _write_archive(
-        pending, packs(), companion=companion, maximum_bytes=maximum_bytes, offline=True
+    limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
+    sources = [
+        {"origin": list(os.fsencode(local_repositories[url])), "pin": source}
+        for url, source in sorted(expected.items())
+    ]
+    # Keep the combined export, append and finalization budgets of the separate calls.
+    output = _run_source_git(
+        companion,
+        ["--write-local-source-zip-v1", pending, str(limit)],
+        timeout=SOURCE_ZIP_TIMEOUT * (2 * len(sources) + 1),
+        input=json.dumps(sources).encode(),
+        failure="Cannot prepare the local source archive",
     )
+    return json.loads(output)
 
 
 def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=MAXIMUM_BYTES):

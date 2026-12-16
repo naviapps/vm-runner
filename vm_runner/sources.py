@@ -181,13 +181,12 @@ def _source_zip(companion, *arguments):
                 process.stdin.close()
 
 
-def _write_archive(pending, packs, *, companion, maximum_bytes=None, offline=False):
+def _write_archive(pending, packs, *, companion, maximum_bytes=None):
     """Stream verified packs in pin order and return the Rust writer's receipt."""
     limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
-    mode = "offline" if offline else "actions"
     with (
         closing(packs),
-        _source_zip(companion, "--write-source-packs-v1", pending, str(limit), mode) as (
+        _source_zip(companion, "--write-source-packs-v1", pending, str(limit), "actions") as (
             commands,
             request,
             receive,
