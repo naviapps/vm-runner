@@ -19,6 +19,7 @@ from .parallels import (
     Parallels,
     WindowsRunner,
     WindowsSourceHelperError,
+    _require_windows_helper_pin,
     prepare_windows_source_helper,
 )
 from .sources import prepared as prepare_sources
@@ -344,9 +345,16 @@ def recover(config, github):
         receipt.setdefault("outcome", "controller-lost")
         save = lambda: write_json(path, receipt)
         with (path.parent / "vm.log").open("ab") as log:
-            vm = virtual_machine(
-                receipt["host"], receipt.get("vmProfile", {"provider": "tart"}), receipt, save, log
-            )
+            recovered_profile = receipt.get("vmProfile", {"provider": "tart"})
+            recovered_host = receipt["host"]
+            if recovered_profile["provider"] == "parallels":
+                # Recovery may execute only the producer still authorized by the current host pin.
+                recovered_host = recovered_host | {
+                    "windows_source_helper_sha256": config["host"].get(
+                        "windows_source_helper_sha256"
+                    )
+                }
+            vm = virtual_machine(recovered_host, recovered_profile, receipt, save, log)
             verified_github = None
             repository_error = None
             try:
@@ -405,7 +413,10 @@ def require_worker_resources(config, profile):
 
 def _windows_source_helper_for_job(config, repository, profile):
     worker = config["profiles"][profile]
-    if worker["provider"] == "parallels" and config["repositories"][repository].get("sources"):
+    policy = config["repositories"][repository]
+    if worker["provider"] == "parallels" and (
+        policy.get("sources") or policy.get("collect_artifacts")
+    ):
         return prepare_windows_source_helper(config["host"])
     return None
 
@@ -414,6 +425,8 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
     require_worker_resources(config, profile)
     if windows_source_helper is None:
         windows_source_helper = _windows_source_helper_for_job(config, repository, profile)
+    else:
+        _require_windows_helper_pin(config["host"], windows_source_helper)
     github.verify_repository(repository, config["repositories"][repository])
     directory, receipt = new_receipt(config, profile, repository=repository, run=run, job=job)
     save = lambda: write_json(directory / "receipt.json", receipt)
@@ -456,7 +469,7 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
                         )
                     )
                     receipt["sourceHelperSHA256"] = snapshot.helper_sha256
-            if windows_source_helper is not None:
+            if windows_source_helper is not None and source_archive is not None:
                 receipt["sourceHelperSHA256"] = windows_source_helper.sha256
             receipt["gitSources"] = source_receipt["manifest"]
             save()
@@ -477,6 +490,9 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
                 if _archive_version(runner_archive) != runner_version:
                     raise RuntimeError("Verified runner archive changed before installation")
                 destination = vm.install_runner(runner_archive, runner_digest, log)
+            if windows_source_helper is not None:
+                with phase(receipt, "install-windows-helper"):
+                    vm.install_windows_helper(destination, windows_source_helper)
             if source_archive is not None:
                 options = {}
                 digest = source_receipt["sha256"]

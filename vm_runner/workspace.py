@@ -398,6 +398,8 @@ def verify_workspace(
             options["digest_owner_identity"] = True
         if not windows:
             options["_prepared_tart_extractor"] = companion
+        elif sources is not None:
+            options["windows_source_helper"] = source_options["source_helper"]
         return local.execute_job(
             config["host"],
             selected,

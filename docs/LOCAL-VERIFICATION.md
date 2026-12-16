@@ -515,8 +515,10 @@ and tools roots separate and non-nested. Validate the source manifest and depend
 revisions before calling the API. The project's `checks.py` returns nonzero when
 its acceptance criteria fail.
 
-Install the [matching host companion](../README.md#install) and prepare the job's
-source ZIP in a private directory. Open the prepared archive before acquiring a VM lease.
+Install the [matching host companion](../README.md#install), configure the
+[reviewed Windows ARM64 helper](OPERATIONS.md#windows-arm64) for artifact
+collection or offline Git sources, and prepare the job's source ZIP in a private
+directory. Open the prepared archive before acquiring a VM lease.
 
 The companion command `vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES`
 accepts a JSON inventory on stdin. Supply an absolute, resolved `root` and a
@@ -604,8 +606,12 @@ Windows session methods:
   Links and Windows reparse points are refused. Baseline restoration removes job
   changes, including newly created roots.
 - `collect_artifacts(timeout=300)` starts one deadline after the VM ownership
-  check. ZIP creation, transport retries and 1 MiB chunk reads share that
-  deadline. Pass an integer from 1 to 86400 seconds to override the default.
+  check. Use `execute_job(..., collect=...)` to validate and install the Rust
+  helper before the local command. For a caller that already captured the helper
+  with `prepare_windows_source_helper(host)`, pass it as `windows_source_helper`
+  to reuse it for both source setup and artifact collection. ZIP creation,
+  transport retries and 1 MiB chunk reads share one deadline. Pass an integer
+  from 1 to 86400 seconds to override the default.
   The collector verifies the ZIP against a 64 MiB limit and its SHA-256 before
   publishing `artifacts.zip` on the host. It returns retained metadata, or null
   for an empty output tree. Failed or late staging files are discarded and

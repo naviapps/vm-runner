@@ -107,12 +107,23 @@ for the original setup. Source setup allows
 three transport failures within a 120-second deadline. Partial ownership/setup
 fails closed and the existing VM cleanup discards the transfer directories.
 
-The executable upload also checks the helper protocol. Completed source setup
-records that protocol and the executable SHA-256 with the transfer lease.
-Artifact collection, including Actions recovery, rechecks the recorded lease
-and executable before running the protocol 2 helper. The controller still
-verifies the ZIP's size and digest before retaining it on the host. Jobs with
-protocol 1, earlier receipts, or no source transfer use the Python collector.
+## Artifact producer
+
+For jobs that collect artifacts or restore offline Git sources, VM Runner
+captures the pinned ARM64 executable on the host and installs those exact bytes
+in a private `.windows-helper` directory under the job's work root. The
+`windowsHelper` receipt records the job lease and executable SHA-256. It records
+protocol 2 only after the uploaded executable answers the native probe.
+A lost upload response permits inspection of the same files and lease. A partial
+or foreign installation requires baseline restoration.
+
+Artifact collection and Git source setup use the same helper. Each invocation
+checks the exact job lease and pins the executable against writes and deletion
+while checking its SHA-256 and running the command. The host verifies the ZIP's
+size and digest before retaining it. Actions recovery uses the recorded producer
+only if its digest still matches the host pin. Complete pending recoveries with
+their original controller before upgrading. The current controller restores the
+baseline when an earlier or incomplete receipt cannot authorize collection.
 
 ## Acceptance fixture
 

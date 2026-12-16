@@ -13,13 +13,14 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
-from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, WINDOWS_ARCHIVE, store_chunks
+from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_chunks
 from .guest_environment import (
     guest_environment,
     windows_path,
     windows_profile_environment,
     windows_tool_path,
 )
+from .job_identity import local_job_lease
 from .state import ExecutionInterrupted, process_identity
 from .vm import DEFAULT_BOOT_TIMEOUT
 from .windows_guest_files import LEASE_RECORD
@@ -32,6 +33,7 @@ from .windows_runner_guest import (
     RUNNER_TERMINAL_PHASES,
     SOURCE_PACK_HELPER,
     STATUS_BYTES_LIMIT,
+    WINDOWS_HELPER_DIRECTORY,
 )
 
 RUNNER_SOURCE = Path(__file__).with_name("windows_runner_guest.py")
@@ -41,8 +43,7 @@ ARTIFACT_RECOVERY_SECONDS = 180
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
 SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
-SOURCE_HELPER_ARTIFACT_PROTOCOL = 2
-UUID_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+WINDOWS_HELPER_PROTOCOL = 2
 
 
 class WindowsSourceHelperError(ValueError):
@@ -53,6 +54,33 @@ class WindowsSourceHelperError(ValueError):
 class WindowsSourceHelper:
     program: bytes
     sha256: str
+
+    def __post_init__(self):
+        program = self.program
+        if type(program) is not bytes or not 64 <= len(program) <= SOURCE_HELPER_LIMIT:
+            raise WindowsSourceHelperError("Expected a bounded, regular Windows source helper")
+        if hashlib.sha256(program).hexdigest() != self.sha256:
+            raise WindowsSourceHelperError("Windows source helper checksum differs from its pin")
+
+        invalid = "Expected a native Windows ARM64 PE32+ console source helper"
+        pe_offset = struct.unpack_from("<I", program, 60)[0]
+        if not program.startswith(b"MZ") or not 64 <= pe_offset <= len(program) - 24:
+            raise WindowsSourceHelperError(invalid)
+        magic, machine, sections, optional_size, flags = struct.unpack_from(
+            "<4sHH12xHH", program, pe_offset
+        )
+        optional = pe_offset + 24
+        if (
+            magic != b"PE\0\0"
+            or machine != 0xAA64
+            or sections == 0
+            or flags & 0x2002 != 0x0002  # Executable image, without the DLL flag.
+            or optional_size < 112
+            or optional + optional_size + 40 * sections > len(program)
+            or struct.unpack_from("<H", program, optional)[0] != 0x20B
+            or struct.unpack_from("<H", program, optional + 68)[0] != 3
+        ):
+            raise WindowsSourceHelperError(invalid)
 
 
 def prepare_windows_source_helper(host):
@@ -65,7 +93,7 @@ def prepare_windows_source_helper(host):
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
     ):
         raise WindowsSourceHelperError(
-            "Windows offline Git sources require host.windows_source_helper "
+            "Windows artifacts and offline Git sources require host.windows_source_helper "
             "and host.windows_source_helper_sha256"
         )
     try:
@@ -80,29 +108,16 @@ def prepare_windows_source_helper(host):
             program = stream.read(SOURCE_HELPER_LIMIT + 1)
     except OSError as error:
         raise WindowsSourceHelperError("Cannot open the reviewed Windows source helper") from error
-    if len(program) != info.st_size or hashlib.sha256(program).hexdigest() != digest:
-        raise WindowsSourceHelperError("Windows source helper checksum differs from its pin")
-
-    invalid = "Expected a native Windows ARM64 PE32+ console source helper"
-    pe_offset = struct.unpack_from("<I", program, 60)[0]
-    if not program.startswith(b"MZ") or not 64 <= pe_offset <= len(program) - 24:
-        raise WindowsSourceHelperError(invalid)
-    magic, machine, sections, optional_size, flags = struct.unpack_from(
-        "<4sHH12xHH", program, pe_offset
-    )
-    optional = pe_offset + 24
-    if (
-        magic != b"PE\0\0"
-        or machine != 0xAA64
-        or sections == 0
-        or flags & 0x2002 != 0x0002  # Executable image, without the DLL flag.
-        or optional_size < 112
-        or optional + optional_size + 40 * sections > len(program)
-        or struct.unpack_from("<H", program, optional)[0] != 0x20B
-        or struct.unpack_from("<H", program, optional + 68)[0] != 3
-    ):
-        raise WindowsSourceHelperError(invalid)
+    if len(program) != info.st_size:
+        raise WindowsSourceHelperError("Windows source helper size changed while capturing it")
     return WindowsSourceHelper(program, digest)
+
+
+def _require_windows_helper_pin(host, helper):
+    if not isinstance(helper, WindowsSourceHelper):
+        raise TypeError("Expected the reviewed Windows source helper captured before the job")
+    if helper.sha256 != host.get("windows_source_helper_sha256"):
+        raise WindowsSourceHelperError("Captured Windows source helper differs from its host pin")
 
 
 def runner_source():
@@ -383,17 +398,21 @@ def private_directory_acl(*directories, failure="Private job ACL failed"):
     )
 
 
-def _source_helper_script(work, lease, digest, *arguments, upload=False):
-    work = PureWindowsPath(work)
+def _windows_helper_script(job, lease, digest, command, *, initialize=False):
+    work = job / WINDOWS_HELPER_DIRECTORY
     owner = json.dumps({"lease": lease})
-    command = " ".join(map(quote, arguments))
-    upload_script = (
-        "if(Test-RunnerPath $p $false){"
-        "throw 'Windows source helper requires an unused private transfer path'};"
+    setup = (
+        f"if(-not(Test-RunnerPath {quote(job)} $true) -or (Test-RunnerPath {quote(work)} $true)){{"
+        "throw 'Windows helper requires an unused private job path'};"
+        f"New-Item -ItemType Directory -Path {quote(work)} -ErrorAction Stop|Out-Null;"
+        + private_directory_acl(work, failure="Private Windows helper ACL failed")
+        + "$f=[IO.File]::Open($l,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
+        "try {$b=[Text.Encoding]::UTF8.GetBytes($owner);$f.Write($b,0,$b.Length)}"
+        " finally {$f.Dispose()};"
         "$f=[IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
         "try {$b=[Convert]::FromBase64String([Console]::In.ReadToEnd());$f.Write($b,0,$b.Length)}"
         " finally {$f.Dispose()};"
-        if upload
+        if initialize
         else ""
     )
     # Keep the lease marker and executable open for reading until the process exits
@@ -402,21 +421,26 @@ def _source_helper_script(work, lease, digest, *arguments, upload=False):
         RUNNER_PATH_CHECK
         + f"$p={quote(work / SOURCE_PACK_HELPER)};$l={quote(work / LEASE_RECORD)};"
         f"$owner={quote(owner)};"
-        "if(-not(Test-RunnerPath $l $false)){throw 'Windows source transfer lease changed'};"
+        + setup
+        + "if(-not(Test-RunnerPath $l $false)){throw 'Windows helper lease changed'};"
         "$m=[IO.File]::OpenRead($l);try {"
-        "if($m.Length -ne $owner.Length -or [IO.StreamReader]::new($m).ReadToEnd() -cne $owner){"
-        "throw 'Windows source transfer lease changed'};"
-        + upload_script
-        + "if(-not(Test-RunnerPath $p $false)){throw 'Windows source helper missing'};"
+        "if(-not(Test-RunnerPath $l $false) -or $m.Length -ne $owner.Length -or "
+        "[IO.StreamReader]::new($m).ReadToEnd() -cne $owner){"
+        "throw 'Windows helper lease changed'};"
+        "if(-not(Test-RunnerPath $p $false)){throw 'Windows helper missing'};"
         "$f=[IO.File]::OpenRead($p);try {"
-        f"if($f.Length -gt {SOURCE_HELPER_LIMIT} -or "
+        f"if(-not(Test-RunnerPath $p $false) -or $f.Length -gt {SOURCE_HELPER_LIMIT} -or "
         "(Get-FileHash -InputStream $f -Algorithm SHA256).Hash.ToLowerInvariant() -cne "
-        f"{quote(digest)}){{throw 'Windows source helper checksum mismatch'}};"
-        f"& $p {command};"
-        "if($LASTEXITCODE -ne 0){throw 'Windows source helper command failed'};"
-        "} finally {$f.Dispose()}"
+        f"{quote(digest)}){{throw 'Windows helper checksum mismatch'}};"
+        + command
+        + ";} finally {$f.Dispose()}"
         "} finally {$m.Dispose()};"
     )
+
+
+def _windows_helper_command(*arguments):
+    command = " ".join(map(quote, arguments))
+    return f"& $p {command};if($LASTEXITCODE -ne 0){{throw 'Windows helper command failed'}}"
 
 
 def transport_python(profile):
@@ -1027,6 +1051,63 @@ class Parallels:
             "Windows runner launch remains ambiguous; restore the baseline without replay"
         )
 
+    def _windows_helper_job(self, directory):
+        lease = local_job_lease(self.name)
+        if lease is None or self.receipt.get("lease", lease) != lease:
+            raise RuntimeError("Invalid Windows helper job lease")
+        job = PureWindowsPath(windows_path(self.profile["work_root"])) / self.name
+        if str(PureWindowsPath(directory)) != str(job):
+            raise RuntimeError("Windows helper requires its exact job directory")
+        return job, lease
+
+    def _windows_helper_args(self, directory):
+        job, lease = self._windows_helper_job(directory)
+        helper = self.receipt.get("windowsHelper")
+        if helper is None:
+            raise RuntimeError(
+                "Windows helper receipt missing; recover older jobs with their original controller"
+            )
+        digest = self.host.get("windows_source_helper_sha256")
+        if (
+            not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not isinstance(helper, dict)
+            or type(helper.get("protocol")) is not int
+            or helper != {"lease": lease, "sha256": digest, "protocol": WINDOWS_HELPER_PROTOCOL}
+        ):
+            raise RuntimeError(
+                "Windows helper receipt is incomplete or differs from its job or host pin"
+            )
+        return job, lease, digest
+
+    def install_windows_helper(self, directory, helper):
+        _require_windows_helper_pin(self.host, helper)
+        job, lease = self._windows_helper_job(directory)
+        if "windowsHelper" in self.receipt or "guestRunner" in self.receipt:
+            raise RuntimeError("Windows helper installation requires an unused job lease")
+        record = self.receipt["windowsHelper"] = {"lease": lease, "sha256": helper.sha256}
+        self.save()
+        args = job, lease, helper.sha256, _windows_helper_command("--source-pack-protocol")
+        try:
+            response = self.powershell(
+                _windows_helper_script(*args, initialize=True),
+                input=base64.b64encode(helper.program),
+                capture_output=True,
+                timeout=120,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.returncode != 255:
+                raise
+            # Only inspect after a lost reply. Never replay helper creation or replace a partial upload.
+            response = self._idempotent_powershell(
+                _windows_helper_script(*args), "Windows helper inspection"
+            )
+            self.receipt["windowsHelperAcknowledgmentRecovered"] = True
+        if response.stdout.strip() != str(WINDOWS_HELPER_PROTOCOL).encode():
+            raise WindowsSourceHelperError("Windows source helper must support protocol 2")
+        record["protocol"] = WINDOWS_HELPER_PROTOCOL
+        self.save()
+
     def install_sources(self, directory, archive, digest, log, *, source_helper, verified_archive):
         # Keep the proven local upload protocol and its independent lease, but
         # share this provider and its single stop/restore boundary.
@@ -1036,17 +1117,9 @@ class Parallels:
             raise TypeError("Expected a VM Runner verified Git source archive")
         if not (git := self.profile.get("git")):
             raise ValueError("Windows profile git is required to install offline Git sources")
-        if not isinstance(source_helper, WindowsSourceHelper):
-            raise TypeError("Expected the reviewed Windows source helper captured before the job")
-        if source_helper.sha256 != self.host.get("windows_source_helper_sha256"):
-            raise WindowsSourceHelperError(
-                "Captured Windows source helper differs from its host pin"
-            )
-        if (
-            directory != str(PureWindowsPath(self.profile["work_root"]) / self.name)
-            or "sourceTransfer" in self.receipt
-            or "guestRunner" in self.receipt
-        ):
+        _require_windows_helper_pin(self.host, source_helper)
+        job, helper_lease, helper_digest = self._windows_helper_args(directory)
+        if "sourceTransfer" in self.receipt or "guestRunner" in self.receipt:
             raise RuntimeError("Source setup requires its exact unused runner directory")
         if verified_archive.sha256 != digest:
             raise RuntimeError("Source archive differs from its configured checksum")
@@ -1059,37 +1132,6 @@ class Parallels:
         session = WindowsSession(Path(archive).parent, transfer, self.save, self, log)
         session._upload_snapshot(verified_archive)
 
-        # The archive transport has already set the transfer ACL and verified its
-        # ownership. Publish the executable outside the extracted source tree.
-        helper_path = str(PureWindowsPath(session.work) / SOURCE_PACK_HELPER)
-        protocol_args = (
-            session.work,
-            session.lease,
-            source_helper.sha256,
-            "--source-pack-protocol",
-        )
-        recovered = False
-        try:
-            response = session._transport(
-                _source_helper_script(*protocol_args, upload=True),
-                input=base64.b64encode(source_helper.program),
-                stdout=subprocess.PIPE,
-                timeout=120,
-            )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            if isinstance(error, subprocess.CalledProcessError) and error.returncode != 255:
-                raise
-            # Inspect the exact file after a lost reply without replaying its creation.
-            response = self._idempotent_powershell(
-                _source_helper_script(*protocol_args), "Windows source helper inspection"
-            )
-            recovered = True
-        protocol = {b"1": 1, b"2": SOURCE_HELPER_ARTIFACT_PROTOCOL}.get(response.stdout.strip())
-        if protocol is None:
-            raise RuntimeError("Unexpected Windows source helper protocol")
-        if recovered:
-            transfer["helperTransferAcknowledgmentRecovered"] = True
-            self.save()
         value = {
             "action": "sources",
             "directory": directory,
@@ -1100,10 +1142,15 @@ class Parallels:
             "bytes": verified_archive.size,
             "manifestSHA256": verified_archive.manifest_sha256,
             "git": git,
-            "sourceHelper": helper_path,
-            "sourceHelperSHA256": source_helper.sha256,
+            "helperLease": helper_lease,
+            "sourceHelperSHA256": helper_digest,
         }
-        script = python_stdin_script(self.profile, runner_source(), isolated=True)
+        script = _windows_helper_script(
+            job,
+            helper_lease,
+            helper_digest,
+            python_stdin_script(self.profile, runner_source(), isolated=True),
+        )
         deadline, failures = time.monotonic() + 120, 0
         while time.monotonic() < deadline:
             try:
@@ -1129,11 +1176,7 @@ class Parallels:
                 self.save()
             else:
                 if state == {"complete": True}:
-                    transfer.update(
-                        setupComplete=True,
-                        helperProtocol=protocol,
-                        helperSHA256=source_helper.sha256,
-                    )
+                    transfer["setupComplete"] = True
                     self.save()
                     return
                 if state != {"pending": True}:
@@ -1145,6 +1188,7 @@ class Parallels:
 
     def recover_artifacts(self, destination):
         directory = str(PureWindowsPath(self.profile["work_root"]) / self.name)
+        self._windows_helper_args(directory)
         record = self.receipt.get("guestRunner")
         previous = self.receipt.get("guestRunnerState")
         if (
@@ -1175,61 +1219,17 @@ class Parallels:
             directory, destination, deadline=time.monotonic() + ARTIFACT_RECOVERY_SECONDS
         )
 
-    def _artifact_archive_script(self, job, archive):
-        root = job / "artifacts"
-        transfer = self.receipt.get("sourceTransfer", {})
-        if not isinstance(transfer, dict):
-            raise RuntimeError("Invalid Windows artifact helper receipt")
-        if "helperProtocol" in transfer or "helperSHA256" in transfer:
-            protocol, digest = transfer.get("helperProtocol"), transfer.get("helperSHA256")
-            if (
-                type(protocol) is not int
-                or protocol not in (1, SOURCE_HELPER_ARTIFACT_PROTOCOL)
-                or not isinstance(digest, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                or transfer.get("setupComplete") is not True
-            ):
-                raise RuntimeError("Invalid Windows artifact helper receipt")
-        else:
-            protocol = 1
-        if protocol == SOURCE_HELPER_ARTIFACT_PROTOCOL:
-            name, lease = transfer.get("name"), transfer.get("lease")
-            if (
-                not isinstance(name, str)
-                or not re.fullmatch("vm-runner-" + UUID_TEXT, name)
-                or name == self.name
-                or not isinstance(lease, str)
-                or not re.fullmatch(UUID_TEXT, lease)
-            ):
-                raise RuntimeError("Invalid Windows artifact helper lease")
-            work_root = PureWindowsPath(windows_path(self.profile["work_root"]))
-            if job != work_root / self.name:
-                raise RuntimeError("Windows artifact collection requires its exact job directory")
-            return _source_helper_script(
-                work_root / name,
-                lease,
-                digest,
-                "--archive-artifacts-windows-v1",
-                root,
-                archive,
-                MAXIMUM_BYTES,
-            )
-
-        source = base64.b64encode(WINDOWS_ARCHIVE.encode()).decode()
-        # PowerShell 5 strips embedded double quotes from native arguments.
-        bootstrap = (
-            f"import sys;sys.tracebacklimit=0;exec(__import__('base64').b64decode('{source}'))"
-        )
-        return (
-            f"& {quote(transport_python(self.profile))} -c {quote(bootstrap)} "
-            f"{quote(root)} {quote(archive)} {MAXIMUM_BYTES};"
-            "if($LASTEXITCODE -ne 0){throw 'Artifact archive creation failed'}"
-        )
-
     def collect_artifacts(self, directory, destination, *, deadline=None):
-        job = PureWindowsPath(directory)
+        job, lease, helper_digest = self._windows_helper_args(directory)
         archive = job / "artifacts.zip"
-        script = self._artifact_archive_script(job, archive)
+        script = _windows_helper_script(
+            job,
+            lease,
+            helper_digest,
+            _windows_helper_command(
+                "--archive-artifacts-windows-v1", job / "artifacts", archive, MAXIMUM_BYTES
+            ),
+        )
 
         def check_deadline():
             if deadline is not None and time.monotonic() >= deadline:
@@ -1265,7 +1265,10 @@ class Parallels:
             for offset in range(0, size, TRANSFER_BYTES):
                 count = min(TRANSFER_BYTES, size - offset)
                 script = (
-                    "$s=[IO.File]::OpenRead(" + quote(archive) + ");try {"
+                    RUNNER_PATH_CHECK + f"$path={quote(archive)};"
+                    "if(-not(Test-RunnerPath $path $false)){throw 'Artifact archive missing'};"
+                    "$s=[IO.File]::OpenRead($path);try {"
+                    f"if($s.Length -ne {size}){{throw 'Artifact archive size changed'}};"
                     "[void]$s.Seek(" + str(offset) + ",[IO.SeekOrigin]::Begin);"
                     "$b=New-Object byte[] " + str(count) + ";$n=0;while($n -lt $b.Length){"
                     "$r=$s.Read($b,$n,$b.Length-$n);if($r -eq 0){throw 'Artifact transfer truncated'};$n+=$r};"

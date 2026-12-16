@@ -15,7 +15,7 @@ from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tests._parallels_fixtures import guest_inspection, sealed_policy
+from tests._parallels_fixtures import guest_inspection, sealed_policy, windows_source_helper_fixture
 from tests._receipt_fixture import receipt_binary
 from vm_runner import (
     local,
@@ -1253,6 +1253,7 @@ class WindowsJobTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.host = {"state": str(self.root / "state"), "prlctl": "/fixture/prlctl"}
+        self.host.update(windows_source_helper_fixture(self.root / "vm-runner-source-pack.exe"))
         self.profile = profile(self.root)
         self.vm = Mock(profile=self.profile)
         self.vm.info.return_value = {"architecture": "Arm64", "build": "26300"}
@@ -1262,7 +1263,29 @@ class WindowsJobTests(unittest.TestCase):
                 self.events.append(event)
                 or ({"architecture": "Arm64", "build": "26300"} if event == "info" else None)
             )
+
+        def install_windows_helper(work, helper):
+            receipt = self.factory.call_args.args[2]
+            self.assertEqual(work, receipt["workspaceAttempted"]["work"])
+            self.events.append("install-helper")
+            receipt["windowsHelper"] = {
+                "lease": receipt["lease"],
+                "sha256": helper.sha256,
+                "protocol": 2,
+            }
+
+        self.vm.install_windows_helper.side_effect = install_windows_helper
         self.factory = Mock(return_value=self.vm)
+
+    def use_parallels_transport(self, powershell):
+        def factory(*args):
+            vm = Parallels(*args)
+            for name in ("create", "start", "info", "is_running", "cleanup"):
+                setattr(vm, name, getattr(self.vm, name))
+            vm.powershell = powershell
+            return vm
+
+        self.factory.side_effect = factory
 
     def run_job(self, operation, **options):
         return local.execute_job(
@@ -1275,6 +1298,9 @@ class WindowsJobTests(unittest.TestCase):
         )
 
     def test_profile_needs_no_tart_github_or_controller_configuration(self):
+        self.host.pop("windows_source_helper")
+        self.host.pop("windows_source_helper_sha256")
+
         def operation(session):
             self.assertIsInstance(session, WindowsSession)
             self.assertEqual(
@@ -1296,6 +1322,7 @@ class WindowsJobTests(unittest.TestCase):
         self.assertEqual(receipt["exitCode"], 0)
         self.assertEqual(json.loads((directory / "lease.json").read_text()), receipt)
         self.factory.assert_called_once()
+        self.vm.install_windows_helper.assert_not_called()
         self.vm.install_runner.assert_not_called()
         self.vm.launch_runner.assert_not_called()
 
@@ -1350,9 +1377,37 @@ class WindowsJobTests(unittest.TestCase):
             self.events.append("collect")
 
         directory, receipt = self.run_job(operation, collect=collect)
-        self.assertEqual(self.events, ["create", "start", "info", "caller", "collect", "cleanup"])
+        self.assertEqual(
+            self.events,
+            ["create", "start", "info", "install-helper", "caller", "collect", "cleanup"],
+        )
         self.assertEqual((receipt["state"], receipt["exitCode"]), ("finished", 1))
         self.assertEqual(json.loads((directory / "lease.json").read_text()), receipt)
+
+    def test_missing_or_changed_artifact_helper_precedes_vm_creation(self):
+        for digest, error in ((None, "host.windows_source_helper"), ("0" * 64, "checksum differs")):
+            self.host["windows_source_helper_sha256"] = digest
+            with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, error):
+                self.run_job(Mock(), collect=Mock())
+        self.factory.assert_not_called()
+        self.assertFalse((self.root / "results").exists())
+
+    def test_old_artifact_helper_protocol_cannot_reach_payload(self):
+        def powershell(script, **options):
+            if "--source-pack-protocol" in script:
+                self.events.append("handshake")
+                return subprocess.CompletedProcess([], 0, stdout=b"1")
+            return subprocess.CompletedProcess([], 0)
+
+        self.use_parallels_transport(powershell)
+        operation, collect = Mock(), Mock()
+        _, receipt = self.run_job(operation, collect=collect)
+        self.assertEqual(self.events, ["create", "start", "info", "handshake", "cleanup"])
+        self.assertEqual(receipt["exitCode"], 1)
+        self.assertIn("protocol", receipt["error"].lower())
+        self.assertNotIn("protocol", receipt["windowsHelper"])
+        operation.assert_not_called()
+        collect.assert_not_called()
 
     def test_native_baseline_check_failure_cannot_reach_payload(self):
         self.vm.info.side_effect = RuntimeError("baseline mismatch")
@@ -1368,10 +1423,25 @@ class WindowsJobTests(unittest.TestCase):
         digest = hashlib.sha256(data).hexdigest()
         clock = 10
 
-        def transfer(work, path, *, deadline):
-            self.events.append("transfer")
-            self.assertEqual(deadline, 15)
-            return Parallels.collect_artifacts(self.vm, work, path, deadline=deadline)
+        def powershell(script, **options):
+            if "--source-pack-protocol" in script:
+                self.events.append("handshake")
+                self.assertEqual(
+                    base64.b64decode(options["input"], validate=True),
+                    Path(self.host["windows_source_helper"]).read_bytes(),
+                )
+                return subprocess.CompletedProcess([], 0, stdout=b"2")
+            if "--archive-artifacts-windows-v1" in script:
+                self.events.append("transfer")
+                self.assertEqual(options["deadline"], 15)
+                self.assertIn(".windows-helper", script)
+                self.assertIn(self.host["windows_source_helper_sha256"], script)
+                return subprocess.CompletedProcess(
+                    [], 0, stdout=json.dumps({"bytes": len(data), "sha256": digest}).encode()
+                )
+            if "ToBase64String($b)" in script:
+                return subprocess.CompletedProcess([], 0, stdout=base64.b64encode(data))
+            return subprocess.CompletedProcess([], 0)
 
         @contextmanager
         def sync(pending):
@@ -1380,14 +1450,8 @@ class WindowsJobTests(unittest.TestCase):
                 yield stream
             clock = 15
 
-        def operation(session):
-            session.uploaded = True
-
-        self.vm._idempotent_powershell.side_effect = [
-            Mock(stdout=json.dumps({"bytes": len(data), "sha256": digest}).encode()),
-            Mock(stdout=base64.b64encode(data)),
-        ]
-        self.vm.collect_artifacts.side_effect = transfer
+        self.use_parallels_transport(powershell)
+        operation = Mock(side_effect=lambda session: self.events.append("caller"))
         with (
             patch("vm_runner.local_windows.time.monotonic", side_effect=lambda: clock),
             patch("vm_runner.artifacts.synced_artifact_output", sync),
@@ -1395,7 +1459,9 @@ class WindowsJobTests(unittest.TestCase):
             directory, receipt = self.run_job(
                 operation, collect=lambda session: session.collect_artifacts(timeout=5)
             )
-        self.assertEqual(self.events, ["create", "start", "info", "transfer", "cleanup"])
+        self.assertEqual(
+            self.events, ["create", "start", "info", "handshake", "caller", "transfer", "cleanup"]
+        )
         self.assertEqual((receipt["state"], receipt["exitCode"]), ("finished", 1))
         self.assertEqual(
             receipt["artifactError"], "Windows artifact collection exceeded its deadline"

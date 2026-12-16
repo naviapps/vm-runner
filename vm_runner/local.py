@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .artifacts import staged_output, synced_artifact_output
-from .parallels import Parallels
+from .parallels import Parallels, _require_windows_helper_pin, prepare_windows_source_helper
 from .state import (
     ACTIVE_LOCAL_RECEIPT,
     ExecutionInterrupted,
@@ -680,6 +680,7 @@ def execute_job(
     guest_offline=False,
     digest_owner_identity=False,
     tart_source_archive=None,
+    windows_source_helper=None,
     _prepared_tart_extractor=None,
 ):
     """Execute one caller-defined operation under the same lease used by Actions.
@@ -690,6 +691,7 @@ def execute_job(
     guest_offline uses Tart's discard-only Ethernet attachment for a fresh boot.
     digest_owner_identity preserves exact owner matching without persisting its argv.
     tart_source_archive mounts one verified read-only source file on a fresh Tart guest.
+    windows_source_helper reuses the captured native helper for Windows sources or artifacts.
     """
     provider = profile.get("provider", "tart")
     if provider not in ("tart", "parallels"):
@@ -702,12 +704,18 @@ def execute_job(
         provider != "tart" or not isinstance(tart_source_archive, TartSourceArchive)
     ):
         raise ValueError("A read-only source mount requires a sealed TartSourceArchive")
+    if windows_source_helper is not None and provider != "parallels":
+        raise ValueError("A Windows source helper requires a Parallels profile")
     settings = local_host_settings(host, provider)
     tart_extractor = None
     if provider == "parallels":
         from .local_windows import WindowsSession, validate
 
         validate(host, profile)
+        if windows_source_helper is not None:
+            _require_windows_helper_pin(host, windows_source_helper)
+        elif collect is not None:
+            windows_source_helper = prepare_windows_source_helper(host)
     else:
         validate_tart_source(profile)
         validate_tart_resources(profile)
@@ -764,6 +772,7 @@ def execute_job(
                 sync_parent_directories(directory)
                 vm = None
                 session = None
+                windows_helper_ready = False
                 try:
                     factory = provider_factory or (Parallels if provider == "parallels" else TartVM)
                     vm = factory(host, profile, receipt, save, log)
@@ -808,6 +817,11 @@ def execute_job(
                         if provider == "parallels":
                             with phase(receipt, "inspect-guest"):
                                 receipt["guest"] = vm.info()
+                            if windows_source_helper is not None:
+                                with phase(receipt, "install-windows-helper"):
+                                    session._initialize()
+                                    vm.install_windows_helper(session.work, windows_source_helper)
+                                    windows_helper_ready = True
                         receipt["state"] = "running"
                         save()
                         with phase(receipt, "operation"):
@@ -817,7 +831,12 @@ def execute_job(
                     receipt.update(error=_receipt_error(error, receipt["state"]), exitCode=1)
                 finally:
                     try:
-                        if session is not None and session.uploaded and collect is not None:
+                        if (
+                            session is not None
+                            and session.uploaded
+                            and collect is not None
+                            and (provider != "parallels" or windows_helper_ready)
+                        ):
                             receipt["state"] = "collecting"
                             save()
                             with phase(receipt, "artifacts"):

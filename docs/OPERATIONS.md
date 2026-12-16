@@ -332,13 +332,14 @@ and file validation as local Tart collection, caps both the transport and expand
 bytes, and writes the hosted ZIP without extracting artifact files on the host.
 Hosted TAR input and retained ZIP output may each use up to 64 MiB.
 
-Windows collection uses the configured `python`, supports long paths and hidden
-files, rejects links and transfers bounded chunks. It clamps timestamps in the ZIP
-while preserving the originals and checks the 64 MiB uncompressed limit before packing.
-Keep build caches outside the artifact directory. The owner file reserves the
-source root. The ZIP comment records the source fingerprint, and the archive
-hash covers all bytes including the final directory. A retry after a lost response
-reuses only a completed ZIP with matching ownership, source bytes and entries.
+Windows collection uses the reviewed ARM64 Rust helper. It supports long paths
+and hidden files, rejects reparse points and transfers bounded chunks. It clamps
+timestamps in the ZIP while preserving the originals and checks the 64 MiB
+uncompressed limit before packing. Keep build caches outside the artifact
+directory. The helper runs under the job's lease. The ZIP comment binds the
+artifact and archive paths, and the archive hash covers all bytes including the
+final directory. A retry after a lost response accepts an existing ZIP only
+when it matches the archive regenerated within that job.
 
 The receipt preserves GitHub's terminal conclusion even if artifact retention fails;
 the overall controller outcome and VM cleanup are recorded separately. The Tart
@@ -348,7 +349,8 @@ with guest-command diagnostics in `vm.log`.
 If a controller dies during a Windows Actions job, recovery checks the exact
 GitHub job, run attempt, commit and runner. For a verified terminal job, it can
 retain enabled artifacts before restoring the VM if the recorded guest runner
-is also verified to have exited. Recovery limits the transfer to three minutes
+is also verified to have exited and the receipt records the helper pinned by
+the current host configuration. Recovery limits the transfer to three minutes
 and preserves the server conclusion if artifacts cannot be retained. It then
 restores the baseline and removes the runner.
 
@@ -566,19 +568,34 @@ Windows or change passwords, lock or sleep policies. It keeps the system awake
 only for the lifetime of a job. Install [Python for Windows ARM64](https://www.python.org/downloads/windows/)
 and set `python` to its absolute executable path in the profile. For offline Git
 source delivery, install [Git for Windows](https://gitforwindows.org/) and set
-`git` to the executable's absolute path. Build the companion from the same
-reviewed VM Runner revision in an MSVC environment with the ARM64 Rust target.
+`git` to the executable's absolute path. For artifact collection or offline Git
+source delivery, build the Rust helper from the same reviewed VM Runner revision
+in an MSVC environment with the ARM64 Rust target.
 
 ```powershell
 cargo build --locked --release --target aarch64-pc-windows-msvc --features windows-source-pack --bin vm-runner-source-pack
 Get-FileHash target\aarch64-pc-windows-msvc\release\vm-runner-source-pack.exe -Algorithm SHA256
 ```
 
+The [source checks](https://github.com/naviapps/vm-runner/actions/workflows/check.yml)
+also retain a tested ARM64 helper for successful main pushes. Verify that the
+run's event is `push`, its head SHA is the reviewed revision, and its conclusion
+is `success`. Download only the artifact from that run and compare the local
+SHA-256 with the hash in its Windows helper build log.
+
+```sh
+gh run view --repo naviapps/vm-runner RUN_ID --json event,headSha,conclusion
+gh run download --repo naviapps/vm-runner RUN_ID --name vm-runner-source-pack-arm64 \
+  --dir /absolute/path/to/new-helper-directory
+shasum -a 256 /absolute/path/to/new-helper-directory/vm-runner-source-pack.exe
+```
+
 Copy the reviewed executable to the controller. Set
 `host.windows_source_helper` to its absolute path and
-`host.windows_source_helper_sha256` to its lowercase SHA-256. The controller
-checks the executable before a Windows job with offline sources acquires the
-worker. Local checks without Git sources need only Python. With the example
+`host.windows_source_helper_sha256` to its lowercase SHA-256. VM Runner validates
+the native ARM64 executable and digest before a Windows job with artifacts or
+offline sources acquires the worker. It requires protocol 2 in the guest before
+running a local command or registering an Actions runner. With the example
 profile, create empty work and workspace directories and verify native Python.
 
 ```powershell
@@ -586,8 +603,8 @@ New-Item -ItemType Directory -Force -Path 'C:\vm-runner\work', 'C:\w'
 & 'C:\Tools\Python\python.exe' -I -c "import platform; assert platform.machine().lower() in ('arm64', 'aarch64')"
 ```
 
-When upgrading an existing profile, complete any pending recovery with its
-previous controller first. Set `python` to the existing `python.exe`, and set
+When upgrading an existing profile, complete any pending artifact recovery with
+its previous controller first. Set `python` to the existing `python.exe`, and set
 `git` and `runner_cache` to their existing paths if you use them. Keep
 `tools_root` only if your local commands use the `{tools_root}` placeholder.
 

@@ -411,19 +411,24 @@ macAddress = "00:00:00:00:00:01"
         with real_lease(state):
             pass
 
-    def test_unavailable_windows_source_helper_does_not_block_other_profiles(self):
+    def test_missing_windows_artifact_helper_pin_does_not_block_macos(self):
         repository = "example/desktop-app"
-        self.config["repositories"][repository]["sources"] = {"example/dep": {"id": 2}}
+        self.config["repositories"][repository]["collect_artifacts"] = True
+        executable = self.root / "vm-runner-source-pack.exe"
+        pin = windows_source_helper_fixture(executable)
+        self.config["host"]["windows_source_helper"] = pin["windows_source_helper"]
         candidates = [(repository, {}, {}, profile) for profile in ("windows-11", "macos-26")]
         with (
             patch("vm_runner.controller.GitHub") as github,
             patch("vm_runner.controller.recover"),
             patch("vm_runner.controller.ready_jobs", return_value=candidates),
             patch("vm_runner.controller.run_job", side_effect=InterruptedError("done")) as run,
+            patch("vm_runner.controller.Lease", side_effect=Lease) as lease,
             patch("sys.stderr"),
         ):
-            with self.assertRaisesRegex(ValueError, "require host.windows_source_helper"):
+            with self.assertRaisesRegex(ValueError, "host.windows_source_helper_sha256"):
                 serve(self.config, once=True)
+            self.assertEqual(lease.call_count, 2)  # Daemon and initial recovery only.
             run.assert_not_called()
             with self.assertRaisesRegex(InterruptedError, "done"):
                 serve(self.config)
@@ -950,6 +955,12 @@ macAddress = "00:00:00:00:00:01"
     def test_recovery_collects_an_exact_terminal_windows_job_before_restoring(self):
         path, github, vm, _, job = self.windows_recovery_fixture()
         archive = path.with_name("artifacts.zip")
+        recorded_host = json.loads(path.read_text())["host"]
+        pin = windows_source_helper_fixture(self.root / "vm-runner-source-pack.exe")
+        self.config["host"].update(pin, tart=str(self.root / "new-tart-executable"))
+        expected_host = recorded_host | {
+            "windows_source_helper_sha256": pin["windows_source_helper_sha256"]
+        }
         vm.recover_artifacts.return_value = {"path": str(archive), "bytes": 42}
 
         def collect(destination):
@@ -964,6 +975,8 @@ macAddress = "00:00:00:00:00:01"
         self.assertEqual(receipt["githubCompleted"], job["completed_at"])
         self.assertEqual(receipt["outcome"], "success")
         self.assertEqual(receipt["state"], "finished")
+        self.assertEqual(vm.host, expected_host)
+        self.assertEqual(receipt["host"], recorded_host)
         self.assertEqual(receipt["artifacts"], {"path": str(archive), "bytes": 42})
         vm.cleanup.assert_called_once_with()
         github.remove.assert_called_once_with(receipt["repository"], receipt["name"], 3)
@@ -1506,40 +1519,62 @@ macAddress = "00:00:00:00:00:01"
             self.assertEqual(run.call_count, 1)
 
     def test_artifact_failure_preserves_the_terminal_github_conclusion_and_cleans_up(self):
-        repository = "example/desktop-app"
-        self.config["repositories"][repository]["collect_artifacts"] = True
-        run = {"id": 1, "run_attempt": 1, "head_sha": "a" * 40, "path": "workflow.yml"}
-        job = {"id": 2, "labels": []}
-        vm = Mock(profile={"job_timeout": 60}, runner_platform="windows")
-        vm.info.return_value = {}
-        vm.launch_runner.return_value = Mock(pid=123, poll=Mock(return_value=0))
+        args, vm, _, github, _, _ = self.runner_fixture(guest=True)
+        self.config["repositories"][args[1]]["collect_artifacts"] = True
+        executable = self.root / "vm-runner-source-pack.exe"
+        pin = windows_source_helper_fixture(executable)
+        self.config["host"].update(pin)
         vm.collect_artifacts.side_effect = RuntimeError("artifact failed")
-        github = Mock()
-        github.jit.return_value = {"runner": {"id": 3}, "encoded_jit_config": "one-job-secret"}
-        terminal = {
-            "status": "completed",
-            "runner_id": 3,
-            "conclusion": "success",
-            "completed_at": "now",
-        }
-        replies = iter([{"status": "queued"}, {"status": "queued"}])
-        github.request.side_effect = lambda *a, **k: next(replies, terminal)
-        with (
-            patch("vm_runner.controller.virtual_machine", return_value=vm),
-            patch(
-                "vm_runner.controller.prepare_sources",
-                return_value=nullcontext((None, {"manifest": []}, None)),
-            ),
-            patch("vm_runner.controller.archive", side_effect=self.runner_archive_fixture),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "artifact failed"):
-                run_job(self.config, repository, run, job, "macos-26", github)
+        github.request.side_effect = [
+            {"status": "queued"},
+            {"status": "queued"},
+            {"status": "completed", "runner_id": 3, "conclusion": "success", "completed_at": "now"},
+        ]
+
+        def register(*_):
+            vm.install_windows_helper.assert_called_once()
+            destination, helper = vm.install_windows_helper.call_args.args
+            self.assertIs(destination, vm.install_runner.return_value)
+            self.assertEqual(helper.program, executable.read_bytes())
+            self.assertEqual(helper.sha256, pin["windows_source_helper_sha256"])
+            return github.jit.return_value
+
+        github.jit.side_effect = register
+        with self.assertRaisesRegex(RuntimeError, "artifact failed"):
+            run_job(*args)
         receipt = json.loads(
             next(Path(self.config["host"]["state"]).glob("jobs/*/receipt.json")).read_text()
         )
         self.assertEqual(receipt["githubConclusion"], "success")
         self.assertEqual(receipt["outcome"], "controller-failed")
         self.assertEqual(receipt["state"], "finished")
+        self.assertNotIn("sourceHelperSHA256", receipt)
+        vm.install_sources.assert_not_called()
+        vm.cleanup.assert_called_once()
+
+    def test_windows_artifact_helper_failure_prevents_runner_registration(self):
+        args, vm, _, github, _, _ = self.runner_fixture(guest=True)
+        self.config["repositories"][args[1]]["collect_artifacts"] = True
+        self.config["host"].update(
+            windows_source_helper_fixture(self.root / "vm-runner-source-pack.exe")
+        )
+        github.request.return_value = {"status": "queued"}
+        github.jit.side_effect = AssertionError(
+            "runner registered before the artifact helper handshake"
+        )
+        vm.install_windows_helper.side_effect = RuntimeError("artifact helper handshake failed")
+
+        with self.assertRaisesRegex(RuntimeError, "artifact helper handshake failed"):
+            run_job(*args)
+
+        receipt = json.loads(
+            next(Path(self.config["host"]["state"]).glob("jobs/*/receipt.json")).read_text()
+        )
+        self.assertNotIn("registrationAttempted", receipt)
+        vm.install_runner.assert_called_once()
+        vm.install_windows_helper.assert_called_once()
+        github.jit.assert_not_called()
+        vm.launch_runner.assert_not_called()
         vm.cleanup.assert_called_once()
 
     def runner_fixture(self, *, guest=False):
@@ -1585,7 +1620,7 @@ macAddress = "00:00:00:00:00:01"
         for item in patches:
             item.start()
             self.addCleanup(item.stop)
-        args = (self.config, repository, run, job, "macos-26", github)
+        args = (self.config, repository, run, job, "windows-11" if guest else "macos-26", github)
         return args, vm, process, github, events, clock
 
     def test_runner_archive_modified_during_boot_is_closed_and_not_installed(self):
@@ -1677,11 +1712,15 @@ macAddress = "00:00:00:00:00:01"
         self.assertNotIn("workerClient", receipt)
         self.assertEqual(events, ["logs", "vm-stop-restore", "unregister"])
         process.poll.assert_called_once_with(deadline=120)
+        vm.install_windows_helper.assert_not_called()
         vm.launch_runner.assert_called_once()
 
     def test_guest_exit_timeout_refuses_artifacts_after_github_success(self):
         args, vm, process, github, events, clock = self.runner_fixture(guest=True)
         self.config["repositories"]["example/desktop-app"]["collect_artifacts"] = True
+        self.config["host"].update(
+            windows_source_helper_fixture(self.root / "vm-runner-source-pack.exe")
+        )
         github.request.side_effect = [
             {"status": "queued"},
             {"status": "queued"},
@@ -1784,7 +1823,6 @@ macAddress = "00:00:00:00:00:01"
 
     def test_windows_upload_and_receipt_reuse_the_prepared_source_snapshot(self):
         args, vm, _, github, _, _ = self.runner_fixture(guest=True)
-        args = (*args[:4], "windows-11", github)
         repository = args[1]
         self.config["repositories"][repository].update(
             source_manifest="ci/sources.json", sources={"example/source": {"id": 7}}
@@ -1812,6 +1850,7 @@ macAddress = "00:00:00:00:00:01"
 
         def install(destination, archive, digest, log, *, source_helper, verified_archive):
             nonlocal uploaded
+            vm.install_windows_helper.assert_called_once_with(destination, source_helper)
             self.assertEqual(source_helper.program, expected_helper)
             self.assertEqual(source_helper.sha256, hashlib.sha256(expected_helper).hexdigest())
             uploaded = verified_archive.stream

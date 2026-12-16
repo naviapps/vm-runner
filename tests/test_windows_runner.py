@@ -493,7 +493,9 @@ class SourceSetupTests(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         for name in ("runner", "work", "workspace"):
             (self.root / name).mkdir(mode=0o700)
-        self.helper = self.root / "work/vm-runner-source-pack.exe"
+        helper_directory = self.root / "runner/.windows-helper"
+        helper_directory.mkdir(mode=0o700)
+        self.helper = helper_directory / "vm-runner-source-pack.exe"
         self.helper.write_bytes(b"reviewed source pack helper fixture")
         self.spec = {
             "directory": str(self.root / "runner"),
@@ -503,9 +505,12 @@ class SourceSetupTests(unittest.TestCase):
             "bytes": 123,
             "sha256": "b" * 64,
             "git": str(self.root / "git.exe"),
-            "sourceHelper": str(self.helper),
+            "helperLease": "owned-job-helper",
             "sourceHelperSHA256": hashlib.sha256(self.helper.read_bytes()).hexdigest(),
         }
+        (helper_directory / "lease.json").write_text(
+            json.dumps({"lease": self.spec["helperLease"]})
+        )
         for name in ("work", "workspace"):
             (self.root / name / "lease.json").write_text(json.dumps({"lease": self.spec["lease"]}))
         (self.root / "workspace/.source-upload.json").write_text(
@@ -652,11 +657,19 @@ class SourceSetupTests(unittest.TestCase):
         self.assertTrue((self.root / "workspace").is_dir())
         self.native.assert_not_called()
 
-    def test_matching_helper_bytes_outside_lease_are_rejected(self):
-        outside = self.root / self.helper.name
-        self.helper.rename(outside)
-        with self.assertRaisesRegex(ValueError, "requires the leased helper"):
-            guest.prepare_sources(dict(self.spec, sourceHelper=str(outside)))
+    def test_missing_job_helper_cannot_use_matching_bytes_from_transfer_work(self):
+        self.helper.rename(Path(self.spec["work"]) / self.helper.name)
+        with self.assertRaises(FileNotFoundError):
+            guest.prepare_sources(self.spec)
+        self.assertTrue((self.root / "workspace").is_dir())
+        self.native.assert_not_called()
+
+    def test_job_helper_rejects_the_source_transfer_lease(self):
+        marker = self.helper.parent / "lease.json"
+        marker.write_text(json.dumps({"lease": self.spec["lease"]}))
+        with self.assertRaisesRegex(ValueError, "Windows helper lease changed"):
+            guest.prepare_sources(self.spec)
+        self.assertTrue((self.root / "workspace").is_dir())
         self.native.assert_not_called()
 
     def test_linked_helper_cannot_be_run(self):

@@ -32,6 +32,7 @@ RUNNER_STATE_PHASES = ("starting", "running", *RUNNER_EXIT_PHASES)
 RUNNER_TERMINAL_PHASES = (*RUNNER_EXIT_PHASES, "lost")
 RUNNER_OBSERVED_PHASES = ("absent", *RUNNER_STATE_PHASES, "lost")
 SOURCE_PACK_HELPER = "vm-runner-source-pack.exe"
+WINDOWS_HELPER_DIRECTORY = ".windows-helper"
 _GIT_CONFIGURATION = "[core]\nlongpaths = true\nautocrlf = false\n"
 
 
@@ -274,7 +275,7 @@ def prepare_sources(spec):
             "sha256",
             "bytes",
             "manifestSHA256",
-            "sourceHelper",
+            "helperLease",
             "sourceHelperSHA256",
         )
     }
@@ -313,11 +314,13 @@ def prepare_sources(spec):
             raise ValueError(message)
 
     work = Path(spec["work"])
-    helper = Path(spec["sourceHelper"])
+    helper_directory = directory / WINDOWS_HELPER_DIRECTORY
+    helper = helper_directory / SOURCE_PACK_HELPER
     git = Path(spec["git"])
-    if not helper.is_absolute() or helper != work / SOURCE_PACK_HELPER or not git.is_absolute():
+    if not helper.is_absolute() or not git.is_absolute():
         raise ValueError("Source setup requires the leased helper and an absolute Git path")
     require_leases(spec["lease"], work, message="Source transfer lease changed")
+    require_leases(spec["helperLease"], helper_directory, message="Windows helper lease changed")
     deadline = time.monotonic() + 90
     with plain(helper).open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != spec["sourceHelperSHA256"]:

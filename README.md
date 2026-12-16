@@ -112,8 +112,9 @@ mise exec -- uv build --out-dir "$vm_runner_source/dist" "$vm_runner_source"
 Use a checked wheel in a [versioned controller environment](docs/CONTROLLER-RELEASE.md#stage-and-identify-the-release).
 Use `cargo build --locked --release` from the same reviewed source for the
 host companion. Retain the executable's SHA-256 with the wheel and source revision.
-For Windows offline source delivery, build the ARM64 source pack executable
-from that revision and configure its SHA-256 before starting the controller.
+For Windows artifact collection or offline Git source delivery, build the ARM64
+source pack executable from that revision and configure its SHA-256 before
+starting the controller or running local workspace checks.
 See [Windows ARM64](docs/OPERATIONS.md#windows-arm64).
 The [manual lifecycle check](docs/OPERATIONS.md#native-lifecycle-check) exercises a dedicated worker.
 

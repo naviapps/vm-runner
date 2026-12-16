@@ -25,3 +25,40 @@ jobs:
           add_shims_to_path: false
       - name: Check source and install the same wheel on both Python versions
         run: mise run check-supported-python
+  windows-helper:
+    name: Check the Windows ARM64 helper
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build the reviewed helper
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $target = 'aarch64-pc-windows-msvc'
+          $pin = Select-String -Path Cargo.toml -Pattern '^rust-version = "([0-9.]+)"$'
+          if ($env:RUNNER_ARCH -ne 'ARM64' -or $pin.Matches.Count -ne 1) {
+            throw 'Expected native ARM64 and one Cargo Rust version'
+          }
+          $toolchain = "$($pin.Matches[0].Groups[1].Value)-$target"
+          rustup toolchain install $toolchain --profile minimal
+          $build = @(
+            '--locked', '--release', '--target', $target,
+            '--features', 'windows-source-pack', '--bin', 'vm-runner-source-pack'
+          )
+          cargo "+$toolchain" test @build
+          cargo "+$toolchain" build @build
+          $helper = (Resolve-Path "target/$target/release/vm-runner-source-pack.exe").Path
+          if ((& $helper --source-pack-protocol) -ne '2') {
+            throw 'Expected Windows helper protocol 2'
+          }
+          (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash.ToLowerInvariant()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: vm-runner-source-pack-arm64
+          path: target/aarch64-pc-windows-msvc/release/vm-runner-source-pack.exe
+          if-no-files-found: error
+          retention-days: 30

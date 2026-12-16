@@ -367,6 +367,8 @@ mod tests {
         let root = job.path().join("artifacts");
         let output = job.path().join("artifacts.zip");
         fs::create_dir(&root).unwrap();
+        assert!(archive(&root, &output, MAXIMUM_BYTES).unwrap().is_none());
+        assert!(!output.exists());
         let member = root.join("result.txt");
         fs::write(&member, b"first").unwrap();
 
@@ -385,6 +387,11 @@ mod tests {
         let retry = archive(&root, &output, MAXIMUM_BYTES).unwrap().unwrap();
         assert_eq!((retry.bytes, retry.sha256), (first.bytes, first.sha256));
 
+        let foreign = job.path().join("foreign.zip");
+        fs::write(&foreign, &bytes).unwrap();
+        assert!(archive(&root, &foreign, MAXIMUM_BYTES).is_err());
+        assert_eq!(fs::read(foreign).unwrap(), bytes);
+
         fs::write(member, b"other").unwrap();
         let mismatch = archive(&root, &output, MAXIMUM_BYTES).err().unwrap();
         assert_eq!(
@@ -392,5 +399,56 @@ mod tests {
             "Artifact cache bytes or ownership changed"
         );
         assert_eq!(fs::read(output).unwrap(), bytes);
+    }
+
+    #[test]
+    fn enforces_input_and_serialized_size_limits_before_publication() {
+        let job = tempfile::tempdir().unwrap();
+        let root = job.path().join("artifacts");
+        let output = job.path().join("artifacts.zip");
+        fs::create_dir(&root).unwrap();
+        let member = root.join("result.txt");
+
+        fs::write(&member, [0; 4096]).unwrap();
+        let input = archive(&root, &output, 4095).err().unwrap();
+        assert!(input.to_string().contains("Guest artifact inputs:"));
+        assert!(!output.exists());
+
+        fs::write(member, []).unwrap();
+        let serialized = archive(&root, &output, 1).err().unwrap();
+        assert!(
+            serialized
+                .to_string()
+                .contains("Guest artifact exceeds size limit")
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn clamps_unrepresentable_windows_timestamps() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let job = tempfile::tempdir().unwrap();
+        let root = job.path().join("artifacts");
+        let output = job.path().join("artifacts.zip");
+        fs::create_dir(&root).unwrap();
+        for (name, time) in [
+            ("early.txt", UNIX_EPOCH),
+            ("late.txt", UNIX_EPOCH + Duration::from_secs(8_000_000_000)),
+        ] {
+            File::create(root.join(name))
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+
+        archive(&root, &output, MAXIMUM_BYTES).unwrap().unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(output).unwrap()).unwrap();
+        for (name, year) in [("early.txt", 1980), ("late.txt", 2107)] {
+            assert_eq!(
+                zip.by_name(name).unwrap().last_modified().unwrap().year(),
+                year
+            );
+        }
     }
 }

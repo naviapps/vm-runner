@@ -6,7 +6,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 import zipfile
@@ -21,6 +20,7 @@ from vm_runner.parallels import (
     SOURCE_PACK_HELPER,
     STOP_OBSERVATION_SECONDS,
     STOP_PROBE_SECONDS,
+    WINDOWS_HELPER_DIRECTORY,
     Parallels,
     WindowsRunner,
     invocation,
@@ -606,7 +606,13 @@ class ParallelsTests(unittest.TestCase):
             fixture.writestr("run.cmd", "@echo owned runner fixture")
         return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
-    def source_archive(self, *, size=2 * 1024 * 1024 + 100):
+    def bind_windows_job(self):
+        lease = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+        self.vm.name = self.receipt["name"] = f"vm-runner-{lease}"
+        directory = str(PureWindowsPath(self.profile["work_root"]) / self.vm.name)
+        return directory, lease
+
+    def source_archive(self, *, size=2 * 1024 * 1024 + 100, install_helper=True):
         self.runner_archive()
         self.vm.verify = Mock()
         self.vm.is_running = Mock(return_value=True)
@@ -615,7 +621,7 @@ class ParallelsTests(unittest.TestCase):
         git_path = self.guest_path(self.profile["git"])
         git_path.parent.mkdir(parents=True)
         git_path.touch()
-        self.runner_directory = r"C:\work\vm-runner-job"
+        self.runner_directory, lease = self.bind_windows_job()
         self.guest_path(self.runner_directory).mkdir(parents=True)
         data = os.urandom(size)
         self.source_revision = "a" * 40
@@ -638,7 +644,7 @@ class ParallelsTests(unittest.TestCase):
         self.source_calls, self.restored_mirrors = [], []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
-        self.helper_protocol = b"1\r\n"
+        self.helper_protocol = b"2\r\n"
         helper_path = Path(self.temporary.name) / SOURCE_PACK_HELPER
         self.vm.host.update(windows_source_helper_fixture(helper_path))
         self.helper = prepare_windows_source_helper(self.vm.host)
@@ -676,17 +682,16 @@ class ParallelsTests(unittest.TestCase):
                     if self.guest_helper and self.guest_helper.read_bytes() == self.helper.program:
                         return Mock(stdout=self.helper_protocol)
                 return Mock(stdout=b"")
-            if "Windows source helper requires an unused private transfer path" in script:
+            if "Windows helper requires an unused private job path" in script:
                 self.source_calls.append(("source-helper", {}, options))
-                extract = [value for action, value, _ in self.source_calls if action == "extract"]
-                self.assertEqual(len(extract), 1)
-                work = Path(extract[0]["archive"]).parent
-                self.assertIn("CreateNew", script)
+                work = self.guest_path(self.runner_directory) / WINDOWS_HELPER_DIRECTORY
+                self.assertIn("icacls.exe", script)
                 self.assertIn("Get-FileHash", script)
                 self.assertIn("--source-pack-protocol", script)
                 self.assertIn(self.helper.sha256, script)
+                work.mkdir()
+                (work / "lease.json").write_text(json.dumps({"lease": lease}))
                 self.guest_helper = work / SOURCE_PACK_HELPER
-                self.assertFalse(self.guest_helper.exists())
                 payload = base64.b64decode(options["input"], validate=True)
                 self.assertEqual(payload, self.helper.program)
                 self.guest_helper.write_bytes(payload)
@@ -694,7 +699,7 @@ class ParallelsTests(unittest.TestCase):
             value = json.loads(options["input"])
             action = value["action"]
             self.source_calls.append((action, value, options))
-            for key in ("directory", "work", "workspace", "archive", "sourceHelper"):
+            for key in ("directory", "work", "workspace", "archive"):
                 if key in value:
                     value[key] = str(self.guest_path(value[key]))
             if action == "initialize":
@@ -713,8 +718,9 @@ class ParallelsTests(unittest.TestCase):
                 windows_local_guest.extract(value)
                 return Mock(stdout=b"")
             self.assertEqual(action, "sources")
-            self.assertNotIn("helperProtocol", self.receipt["sourceTransfer"])
-            self.assertNotIn("helperSHA256", self.receipt["sourceTransfer"])
+            self.assertEqual(self.receipt["windowsHelper"]["protocol"], 2)
+            self.assertIn("Get-FileHash -InputStream $f", script)
+            self.assertIn(lease, script)
             if self.drop_setup_before:
                 self.drop_setup_before = False
                 raise subprocess.CalledProcessError(255, ["dropped-source-setup"])
@@ -729,6 +735,10 @@ class ParallelsTests(unittest.TestCase):
             return Mock(stdout=json.dumps(result).encode())
 
         self.vm.powershell = Mock(side_effect=transport)
+        if install_helper:
+            self.vm.install_windows_helper(self.runner_directory, self.helper)
+            self.vm.powershell.reset_mock()
+            self.vm.save.reset_mock()
         return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
     def install_sources(self, directory, archive, digest, log):
@@ -774,18 +784,17 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(transfer["setupTransportRetries"], 1)
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(transfer["helperProtocol"], 1)
-        self.assertEqual(transfer["helperSHA256"], self.helper.sha256)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 2)
+        self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
         self.assertEqual(len(self.restored_mirrors), 1)
         actions = [call[0] for call in self.source_calls]
         self.assertEqual(actions.count("initialize"), 1)
         self.assertEqual(actions.count("extract"), 1)
         self.assertEqual(actions.count("source-helper"), 1)
         self.assertEqual(actions.count("sources"), 2)
-        self.assertLess(actions.index("source-owned"), actions.index("source-helper"))
-        self.assertLess(actions.index("source-helper"), actions.index("sources"))
+        self.assertLess(actions.index("source-helper"), actions.index("initialize"))
         setup = [value for action, value, _ in self.source_calls if action == "sources"]
-        self.assertEqual(setup[0]["sourceHelper"], str(self.guest_helper))
+        self.assertEqual(setup[0]["helperLease"], self.receipt["windowsHelper"]["lease"])
         self.assertEqual(setup[0]["sourceHelperSHA256"], self.helper.sha256)
         self.assertEqual([value["manifestSHA256"] for value in setup], [self.manifest_digest] * 2)
         chunks = [call[1] for call in self.source_calls if call[0] == "chunk"]
@@ -808,51 +817,54 @@ class ParallelsTests(unittest.TestCase):
         self.assertFalse(any(key in self.receipt for key in ("registrationAttempted", "runnerID")))
 
     def test_source_helper_transfer_failure_does_not_start_source_setup(self):
-        archive, digest = self.source_archive()
+        self.source_archive(install_helper=False)
         transport = self.vm.powershell.side_effect
 
         def fail(script, **options):
-            if "Windows source helper requires an unused private transfer path" in script:
+            if "Windows helper requires an unused private job path" in script:
                 raise subprocess.CalledProcessError(1, ["helper-transfer"])
             return transport(script, **options)
 
         self.vm.powershell.side_effect = fail
         with self.assertRaises(subprocess.CalledProcessError):
-            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+            self.vm.install_windows_helper(self.runner_directory, self.helper)
         self.assertFalse(any(action == "sources" for action, _, _ in self.source_calls))
-        self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
+        self.assertNotIn("sourceTransfer", self.receipt)
+        self.assertNotIn("protocol", self.receipt["windowsHelper"])
 
     def test_source_helper_lost_ack_is_inspected_without_replaying_the_executable_upload(self):
-        archive, digest = self.source_archive()
-        self.helper_protocol = b"2\r\n"
+        archive, digest = self.source_archive(install_helper=False)
         transport = self.vm.powershell.side_effect
         helper_sends = 0
 
         def drop_ack(script, **options):
             nonlocal helper_sends
             result = transport(script, **options)
-            if "Windows source helper requires an unused private transfer path" in script:
+            if "Windows helper requires an unused private job path" in script:
                 helper_sends += 1
                 raise subprocess.CalledProcessError(255, ["lost-helper-ack"])
             return result
 
         self.vm.powershell.side_effect = drop_ack
+        self.vm.install_windows_helper(self.runner_directory, self.helper)
         self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertEqual(helper_sends, 1)
         transfer = self.receipt["sourceTransfer"]
-        self.assertTrue(transfer["helperTransferAcknowledgmentRecovered"])
+        self.assertTrue(self.receipt["windowsHelperAcknowledgmentRecovered"])
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(transfer["helperProtocol"], 2)
-        self.assertEqual(transfer["helperSHA256"], self.helper.sha256)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 2)
+        self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
 
     def test_unknown_source_helper_protocol_does_not_start_source_setup(self):
-        archive, digest = self.source_archive()
-        self.helper_protocol = b"unknown\r\n"
-        with self.assertRaisesRegex(RuntimeError, "Unexpected Windows source helper protocol"):
-            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
-        self.assertFalse(any(action == "sources" for action, _, _ in self.source_calls))
-        self.assertNotIn("helperProtocol", self.receipt["sourceTransfer"])
-        self.assertNotIn("helperSHA256", self.receipt["sourceTransfer"])
+        self.source_archive(install_helper=False)
+        self.helper_protocol = b"1\r\n"
+        with self.assertRaisesRegex(ValueError, "must support protocol 2"):
+            self.vm.install_windows_helper(self.runner_directory, self.helper)
+        self.assertNotIn("sourceTransfer", self.receipt)
+        self.assertNotIn("protocol", self.receipt["windowsHelper"])
+        with self.assertRaisesRegex(RuntimeError, "requires an unused job lease"):
+            self.vm.install_windows_helper(self.runner_directory, self.helper)
+        self.vm.powershell.assert_called_once()
 
     def test_source_acl_transport_loss_does_not_reinitialize_or_repeat_upload(self):
         archive, digest = self.source_archive()
@@ -1661,7 +1673,7 @@ class ParallelsTests(unittest.TestCase):
 
     def recovery_runner(self):
         self.runner_archive()
-        directory = str(PureWindowsPath(self.profile["work_root"]) / self.receipt["name"])
+        directory, _ = self.native_artifact_transfer()
         record = {
             "directory": directory,
             "nonce": "fixture",
@@ -1752,20 +1764,14 @@ class ParallelsTests(unittest.TestCase):
 
     def native_artifact_transfer(self):
         self.profile["work_root"] = r"C:\CI worker's jobs"
-        transfer = self.receipt["sourceTransfer"] = {
-            "name": "vm-runner-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
-            "lease": "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb",
-            "setupComplete": True,
-            "helperProtocol": 2,
-            "helperSHA256": "a" * 64,
-        }
-        directory = str(PureWindowsPath(self.profile["work_root"]) / self.receipt["name"])
-        return directory, transfer
+        directory, lease = self.bind_windows_job()
+        digest = self.vm.host["windows_source_helper_sha256"] = "a" * 64
+        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 2}
+        return directory, helper
 
-    def test_source_backed_recovery_retries_the_same_verified_native_collection(self):
+    def test_artifact_only_recovery_retries_the_same_verified_native_collection(self):
         _, exited = self.recovery_runner()
-        directory, transfer = self.native_artifact_transfer()
-        self.receipt["guestRunner"]["directory"] = directory
+        helper = self.receipt["windowsHelper"]
         del self.vm.collect_artifacts
         self.vm.log = io.BytesIO()
         data = b"native artifact fixture"
@@ -1785,31 +1791,31 @@ class ParallelsTests(unittest.TestCase):
         self.assertFalse(status.kwargs["user"])
         self.assertEqual(attempt, retry)
         script = attempt.args[0]
-        self.assertIn(f"CI worker''s jobs\\{transfer['name']}\\{SOURCE_PACK_HELPER}", script)
-        self.assertIn(f"CI worker''s jobs\\{transfer['name']}\\lease.json", script)
-        self.assertIn(transfer["lease"], script)
-        self.assertIn(transfer["helperSHA256"], script)
+        self.assertIn(f"{self.vm.name}\\{WINDOWS_HELPER_DIRECTORY}\\{SOURCE_PACK_HELPER}", script)
+        self.assertIn(f"{self.vm.name}\\{WINDOWS_HELPER_DIRECTORY}\\lease.json", script)
+        self.assertIn(helper["lease"], script)
+        self.assertIn(helper["sha256"], script)
         self.assertIn("Get-FileHash -InputStream $f", script)
         self.assertIn(
-            r"'--archive-artifacts-windows-v1' 'C:\CI worker''s jobs\vm-runner-job\artifacts'",
+            rf"'--archive-artifacts-windows-v1' 'C:\CI worker''s jobs\{self.vm.name}\artifacts'",
             script,
         )
         self.assertIn("OpenRead", chunk.args[0])
+        self.assertNotIn("sourceTransfer", self.receipt)
 
-    def test_artifact_collection_keeps_legacy_protocol_for_older_receipts_and_helpers(self):
-        directory, transfer = self.native_artifact_transfer()
+    def test_artifact_collection_rejects_older_receipts_without_contacting_guest(self):
+        directory, _ = self.native_artifact_transfer()
+        del self.receipt["windowsHelper"]
         destination = Path(self.temporary.name) / "artifacts.zip"
-        self.vm.powershell = Mock(return_value=Mock(stdout=b"null"))
-        for record in (None, {"setupComplete": True}, dict(transfer, helperProtocol=1)):
+        self.vm.powershell = Mock()
+        for record in (None, {"setupComplete": True}, {"helperProtocol": 1}, {"helperProtocol": 2}):
             with self.subTest(record=record):
                 self.receipt.pop("sourceTransfer", None)
                 if record is not None:
                     self.receipt["sourceTransfer"] = record
-                self.assertIsNone(self.vm.collect_artifacts(directory, destination))
-                self.assertIn(self.profile["python"], self.vm.powershell.call_args.args[0])
-                self.assertNotIn(
-                    "--archive-artifacts-windows-v1", self.vm.powershell.call_args.args[0]
-                )
+                with self.assertRaisesRegex(RuntimeError, "recover older jobs"):
+                    self.vm.collect_artifacts(directory, destination)
+        self.vm.powershell.assert_not_called()
         self.assertFalse(destination.exists())
 
     def test_native_artifact_collection_refuses_invalid_receipts_and_job_paths(self):
@@ -1817,20 +1823,21 @@ class ParallelsTests(unittest.TestCase):
         destination = Path(self.temporary.name) / "artifacts.zip"
         self.vm.powershell = Mock()
         for changed in (
-            {"name": r"..\foreign"},
             {"lease": "foreign"},
-            {"helperSHA256": "bad"},
-            {"helperProtocol": True},
-            {"helperProtocol": 3},
-            {"setupComplete": False},
+            {"sha256": "bad"},
+            {"sha256": "b" * 64},
+            {"protocol": True},
+            {"protocol": 1},
+            {"protocol": 3},
+            {"protocol": None},
         ):
             with (
                 self.subTest(changed=changed),
-                self.assertRaisesRegex(RuntimeError, "artifact helper"),
+                self.assertRaisesRegex(RuntimeError, "helper receipt"),
             ):
-                self.receipt["sourceTransfer"] = dict(transfer, **changed)
+                self.receipt["windowsHelper"] = dict(transfer, **changed)
                 self.vm.collect_artifacts(directory, destination)
-        self.receipt["sourceTransfer"] = transfer
+        self.receipt["windowsHelper"] = transfer
         with self.assertRaisesRegex(RuntimeError, "exact job directory"):
             self.vm.collect_artifacts(r"C:\foreign", destination)
         self.vm.powershell.assert_not_called()
@@ -1850,7 +1857,7 @@ class ParallelsTests(unittest.TestCase):
         self.assertFalse(destination.exists())
 
     def test_artifact_collection_rejects_malformed_results_before_reading_chunks(self):
-        self.profile["tools_root"] = r"C:\tools"
+        directory, _ = self.native_artifact_transfer()
         destination = Path(self.temporary.name) / "artifacts.zip"
         for metadata, error in (
             ({"bytes": True, "sha256": "a" * 64}, "size limit"),
@@ -1859,12 +1866,12 @@ class ParallelsTests(unittest.TestCase):
         ):
             with self.subTest(metadata=metadata), self.assertRaisesRegex(RuntimeError, error):
                 self.vm.powershell = Mock(return_value=Mock(stdout=json.dumps(metadata).encode()))
-                self.vm.collect_artifacts(r"C:\job", destination)
+                self.vm.collect_artifacts(directory, destination)
                 self.vm.powershell.assert_called_once()
         self.assertFalse(destination.exists())
 
     def test_artifact_transfer_reassembles_bounded_chunks_and_rejects_truncation(self):
-        self.profile["tools_root"] = "C:\\tools"
+        directory, _ = self.native_artifact_transfer()
         data = b"a" * (1024 * 1024) + b"tail"
         metadata = json.dumps(
             {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
@@ -1877,7 +1884,7 @@ class ParallelsTests(unittest.TestCase):
             ]
         )
         output = Path(self.temporary.name) / "artifacts.zip"
-        self.vm.collect_artifacts("C:\\job", output)
+        self.vm.collect_artifacts(directory, output)
         self.assertEqual(output.read_bytes(), data)
         output.unlink()
         self.vm.powershell = Mock(
@@ -1888,12 +1895,12 @@ class ParallelsTests(unittest.TestCase):
             ]
         )
         with self.assertRaisesRegex(RuntimeError, "truncated"):
-            self.vm.collect_artifacts("C:\\job", output)
+            self.vm.collect_artifacts(directory, output)
         self.assertFalse(output.exists())
         self.assertEqual(list(output.parent.glob(".artifact-*")), [])
 
     def test_artifact_transfer_only_publishes_verified_bytes_to_a_new_path(self):
-        self.profile["tools_root"] = "C:\\tools"
+        directory, _ = self.native_artifact_transfer()
         output = Path(self.temporary.name) / "artifact.zip"
         data = b"a" * (1024 * 1024) + b"tail"
         digest = hashlib.sha256(data).hexdigest()
@@ -1910,7 +1917,7 @@ class ParallelsTests(unittest.TestCase):
                 if error == "replace":
                     output.write_bytes(b"retained result")
                 with self.assertRaisesRegex(RuntimeError, error):
-                    self.vm.collect_artifacts("C:\\job", output)
+                    self.vm.collect_artifacts(directory, output)
                 if error == "checksum":
                     self.assertFalse(output.exists())
                 else:
@@ -1918,7 +1925,7 @@ class ParallelsTests(unittest.TestCase):
                 self.assertEqual(list(output.parent.glob(".artifact-*")), [])
 
     def test_artifact_recovery_deadline_drops_a_partial_transfer(self):
-        self.profile["tools_root"] = "C:\\tools"
+        directory, _ = self.native_artifact_transfer()
         data = b"a" * (1024 * 1024) + b"tail"
         metadata = json.dumps(
             {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
@@ -1931,7 +1938,7 @@ class ParallelsTests(unittest.TestCase):
             patch("vm_runner.parallels.time.monotonic", side_effect=[5, 8, 11]),
             self.assertRaisesRegex(TimeoutError, "collection exceeded its deadline"),
         ):
-            self.vm.collect_artifacts("C:\\job", output, deadline=10)
+            self.vm.collect_artifacts(directory, output, deadline=10)
         self.assertEqual(self.vm.powershell.call_count, 2)
         self.assertTrue(
             all(call.kwargs["deadline"] == 10 for call in self.vm.powershell.call_args_list)
@@ -1940,7 +1947,7 @@ class ParallelsTests(unittest.TestCase):
         self.assertEqual(list(output.parent.glob(".artifact-*")), [])
 
     def test_artifact_transport_retries_the_same_bounded_read(self):
-        self.profile["tools_root"] = "C:\\tools"
+        directory, _ = self.native_artifact_transfer()
         self.vm.log = io.BytesIO()
         data = b"owned artifact"
         metadata = json.dumps(
@@ -1955,55 +1962,15 @@ class ParallelsTests(unittest.TestCase):
         )
         output = Path(self.temporary.name) / "artifact.zip"
         with patch("vm_runner.parallels.time.sleep") as sleep:
-            self.vm.collect_artifacts("C:\\job", output)
+            self.vm.collect_artifacts(directory, output)
             sleep.assert_called_once_with(3)
         self.assertEqual(output.read_bytes(), data)
         calls = self.vm.powershell.call_args_list
         self.assertEqual(calls[1].args, calls[2].args)
         self.assertIn("OpenRead", calls[1].args[0])
 
-    def test_artifact_transport_reconciles_a_lost_archive_creation_response(self):
-        self.profile["tools_root"] = "C:\\tools"
-        self.vm.log = io.BytesIO()
-        guest = Path(self.temporary.name) / "guest"
-        artifacts = guest / "artifacts"
-        artifacts.mkdir(parents=True)
-        (artifacts / "result.bin").write_bytes(b"native result")
-        guest_archive = guest / "artifacts.zip"
-        output = guest.parent / "retained.zip"
-        responses = []
-
-        def invoke(script, **_):
-            bootstrap = "b64decode(''"
-            if bootstrap not in script:
-                self.assertIn("OpenRead", script)
-                return Mock(stdout=base64.b64encode(guest_archive.read_bytes()))
-            source = base64.b64decode(script.split(bootstrap, 1)[1].split("''", 1)[0])
-            completion = subprocess.run(
-                [sys.executable, "-c", source, str(artifacts), str(guest_archive), "65536"],
-                check=True,
-                capture_output=True,
-            )
-            responses.append(completion.stdout)
-            if len(responses) == 1:
-                raise subprocess.CalledProcessError(255, "fixture")
-            return completion
-
-        self.vm.powershell = Mock(side_effect=invoke)
-        with patch("vm_runner.parallels.time.sleep") as sleep:
-            result = self.vm.collect_artifacts("C:\\job", output)
-            sleep.assert_called_once_with(3)
-
-        self.assertEqual(responses, [responses[0], responses[0]])
-        self.assertEqual(result, {"path": str(output), **json.loads(responses[0])})
-        self.assertEqual(output.read_bytes(), guest_archive.read_bytes())
-        calls = self.vm.powershell.call_args_list
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(calls[0].args, calls[1].args)
-        self.assertEqual(set(guest.iterdir()), {artifacts, guest_archive})
-
     def test_artifact_failure_logs_diagnostics_without_encoded_contents(self):
-        self.profile["tools_root"] = "C:\\tools"
+        directory, _ = self.native_artifact_transfer()
         self.vm.log = io.BytesIO()
         self.vm.powershell = Mock(
             side_effect=subprocess.CalledProcessError(
@@ -2014,7 +1981,7 @@ class ParallelsTests(unittest.TestCase):
             patch("vm_runner.parallels.time.sleep"),
             self.assertRaisesRegex(RuntimeError, "see vm.log") as raised,
         ):
-            self.vm.collect_artifacts("C:\\job", Path(self.temporary.name) / "artifacts.zip")
+            self.vm.collect_artifacts(directory, Path(self.temporary.name) / "artifacts.zip")
         self.assertNotIn("encoded-artifact", str(raised.exception))
         self.assertEqual(self.vm.log.getvalue(), b"archive failed" * 3)
 

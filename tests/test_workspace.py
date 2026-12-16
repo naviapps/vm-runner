@@ -129,6 +129,17 @@ class WorkspaceTests(unittest.TestCase):
             def cleanup(self):
                 test.events.append("cleanup")
 
+            def install_windows_helper(self, directory, helper):
+                test.events.append("install-helper")
+                test.assertEqual(directory, "C:\\jobs\\" + self.receipt["name"])
+                test.assertEqual(self.receipt["workspaceAttempted"]["work"], directory)
+                self.windows_helper = helper
+                self.receipt["windowsHelper"] = {
+                    "lease": self.receipt["lease"],
+                    "sha256": helper.sha256,
+                    "protocol": 2,
+                }
+
             def install_sources(
                 self, directory, archive, digest, log, *, source_helper=None, verified_archive=None
             ):
@@ -140,6 +151,7 @@ class WorkspaceTests(unittest.TestCase):
                 test.assertFalse(stream.writable())
                 if self.profile["provider"] == "parallels":
                     test.assertFalse(archive.exists())
+                    test.assertIs(source_helper, self.windows_helper)
                     test.assertEqual(self.receipt["sourceHelperSHA256"], source_helper.sha256)
                     test.assertEqual(
                         source_helper.sha256, hashlib.sha256(source_helper.program).hexdigest()
@@ -202,12 +214,16 @@ class WorkspaceTests(unittest.TestCase):
                         )
                         test.uploads.append(bytes(self.source_bytes))
                     elif spec["action"] == "execute":
+                        test.events.append("execute")
                         test.argv.append((spec, options))
                         if test.failure:
                             raise test.failure
                 return subprocess.CompletedProcess([], 0)
 
             def collect_artifacts(self, work, path, *, deadline):
+                test.events.append("collect")
+                test.assertEqual(work, self.receipt["workspaceAttempted"]["work"])
+                test.assertEqual(self.receipt["windowsHelper"]["lease"], self.receipt["lease"])
                 path.write_bytes(b"opaque fixture artifacts")
                 return {
                     "bytes": path.stat().st_size,
@@ -658,7 +674,18 @@ class WorkspaceTests(unittest.TestCase):
                     json.loads((directory / "workspace.json").read_text()), receipt["workspace"]
                 )
         self.assertEqual(
-            self.events, ["construct", "create", "start", "install-sources", "cleanup"] * 2
+            self.events,
+            ["construct", "create", "start", "install-sources", "cleanup"]
+            + [
+                "construct",
+                "create",
+                "start",
+                "install-helper",
+                "install-sources",
+                "execute",
+                "collect",
+                "cleanup",
+            ],
         )
         self.assertEqual(len(self.argv), 2)
         self.assertTrue(all(not path.exists() for path in self.payloads))
@@ -1244,11 +1271,25 @@ class WorkspaceTests(unittest.TestCase):
                 stream = build_payload.call_args.args[1]
                 self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
 
-            _, receipt = self.verify(
+            directory, receipt = self.verify(
                 profile="windows",
                 command=[r"{tools_root}\python\python.exe", "script.py", "{workspace}", "{lease}"],
                 on_job_ready=check_archive_unlinked,
             )
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertEqual(
+            self.events,
+            ["construct", "create", "start", "install-helper", "execute", "collect", "cleanup"],
+        )
+        self.assertEqual(
+            receipt["windowsHelper"],
+            {
+                "lease": receipt["lease"],
+                "sha256": self.config["host"]["windows_source_helper_sha256"],
+                "protocol": 2,
+            },
+        )
+        self.assertEqual((directory / "artifacts.zip").read_bytes(), b"opaque fixture artifacts")
         payload = build_payload.call_args.args[1]
         build_payload.assert_called_once()
         self.assertFalse(any(call.args[0] is payload for call in file_digest.call_args_list))
