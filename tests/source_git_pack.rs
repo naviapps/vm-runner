@@ -1,11 +1,13 @@
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 fn git(root: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
     let mut child = Command::new("/usr/bin/git")
@@ -152,6 +154,16 @@ impl Fixture {
             .unwrap()
     }
 
+    fn install_tart(&self, directory: &Path, archive: &[u8], size: usize, digest: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
+            .arg("--install-tart-sources-v1")
+            .arg(directory)
+            .args([size.to_string().as_str(), digest])
+            .stdin(self.stage(archive))
+            .output()
+            .unwrap()
+    }
+
     fn prepare(&self, mode: &str, path: &Path, policy: &str, protected: &[&str]) -> Command {
         let exported = self.staging.join("fixture.pack");
         let output = self.export(&exported, &self.revision);
@@ -202,6 +214,207 @@ fn rejected(output: Output, message: &str) {
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(output.stdout.is_empty());
     assert!(stderr.contains(message), "expected {message:?}: {stderr}");
+}
+
+fn hosted_manifest(fixture: &Fixture, pack: &[u8]) -> Value {
+    let digest = sha256(pack);
+    Value::Array(
+        ["first", "second"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                json!({
+                    "repository": format!("fixture/{name}"),
+                    "url": format!("https://github.com/fixture/{name}.git"),
+                    "revision": fixture.revision,
+                    "sha256": digest,
+                    "pack": format!("{index}.pack"),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn hosted_zip(manifest: &[u8], members: &[(&str, &[u8])]) -> Vec<u8> {
+    source_zip(manifest, members, CompressionMethod::Stored)
+}
+
+fn source_zip(manifest: &[u8], members: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(method);
+    for &(name, data) in members
+        .iter()
+        .chain(std::iter::once(&("manifest.json", manifest)))
+    {
+        archive.start_file(name, options).unwrap();
+        archive.write_all(data).unwrap();
+    }
+    archive.finish().unwrap().into_inner()
+}
+
+#[test]
+fn hosted_tart_installs_the_exact_manifest_and_rewrites_every_pin() {
+    let fixture = Fixture::new();
+    let pack = fixture.pack("");
+    let manifest = hosted_manifest(&fixture, &pack);
+    let mut encoded = serde_json::to_vec(&manifest).unwrap();
+    encoded.extend(std::iter::repeat_n(b' ', 17 * 1024));
+    let archive = hosted_zip(&encoded, &[("0.pack", &pack), ("1.pack", &pack)]);
+    let job = fixture.staging.join("job % 日本語");
+    DirBuilder::new().mode(0o700).create(&job).unwrap();
+    let installed = fixture.install_tart(&job, &archive, archive.len(), &sha256(&archive));
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(
+        fs::read(job.join("sources/manifest.json")).unwrap(),
+        encoded
+    );
+    assert_eq!(job.read_dir().unwrap().count(), 2);
+    assert_eq!(job.join("sources").read_dir().unwrap().count(), 3);
+    let config = format!("include.path={}", job.join("gitconfig").display());
+    for (index, item) in manifest.as_array().unwrap().iter().enumerate() {
+        let url = item["url"].as_str().unwrap();
+        assert_eq!(
+            git(
+                &job,
+                &[
+                    "-c",
+                    &config,
+                    "-c",
+                    "protocol.https.allow=never",
+                    "ls-remote",
+                    url,
+                    "HEAD"
+                ],
+                b"",
+            ),
+            format!("{}\tHEAD\n", fixture.revision).as_bytes()
+        );
+        assert_eq!(
+            git(
+                &job.join(format!("sources/{index}.git")),
+                &["rev-list", "HEAD"],
+                b""
+            ),
+            format!("{}\n", fixture.revision).as_bytes()
+        );
+    }
+}
+
+#[test]
+fn tart_installs_a_verified_offline_zip_with_a_deflated_non_github_origin() {
+    let fixture = Fixture::new();
+    let pack = fixture.pack("");
+    let mut manifest = hosted_manifest(&fixture, &pack);
+    let origin = "https://example.org/team/source.git";
+    manifest[0]["url"] = json!(origin);
+    manifest[0]["repository"] = json!(origin);
+    let mut encoded = serde_json::to_vec(&manifest).unwrap();
+    encoded.extend(std::iter::repeat_n(b' ', 8 * 1024));
+    let archive = source_zip(
+        &encoded,
+        &[("0.pack", &pack), ("1.pack", &pack)],
+        CompressionMethod::Deflated,
+    );
+    assert!(encoded.len() > archive.len());
+    let source = fixture.root.join("offline-input.zip");
+    let verified = fixture.staging.join("verified.zip");
+    let pins = json!({origin: fixture.revision, "https://github.com/fixture/second.git": fixture.revision});
+    fs::write(&source, &archive).unwrap();
+    let captured = Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
+        .arg("--verify-offline-source-zip-v2")
+        .arg(&source)
+        .arg(&verified)
+        .arg("65536")
+        .stdin(fixture.stage(&serde_json::to_vec(&pins).unwrap()))
+        .output()
+        .unwrap();
+    assert!(captured.status.success(), "{captured:?}");
+    let receipt: Value = serde_json::from_slice(&captured.stdout[4..]).unwrap();
+    let installed = fixture.install_tart(
+        &fixture.staging,
+        &fs::read(verified).unwrap(),
+        receipt["bytes"].as_u64().unwrap() as usize,
+        receipt["sha256"].as_str().unwrap(),
+    );
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(
+        fs::read(fixture.staging.join("sources/manifest.json")).unwrap(),
+        encoded
+    );
+}
+
+#[test]
+fn hosted_tart_requires_exact_archive_length_and_digest() {
+    let fixture = Fixture::new();
+    let pack = fixture.pack("");
+    let manifest = serde_json::to_vec(&hosted_manifest(&fixture, &pack)).unwrap();
+    let archive = hosted_zip(&manifest, &[("0.pack", &pack), ("1.pack", &pack)]);
+    let digest = sha256(&archive);
+    for size in [archive.len() + 1, archive.len() - 1] {
+        rejected(
+            fixture.install_tart(&fixture.staging, &archive, size, &digest),
+            "Source archive size differs from its writer receipt",
+        );
+        assert_eq!(fixture.staging.read_dir().unwrap().count(), 0);
+    }
+    rejected(
+        fixture.install_tart(&fixture.staging, &archive, archive.len(), &"0".repeat(64)),
+        "Source archive checksum mismatch",
+    );
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn hosted_tart_rejects_unlisted_members_and_late_pack_failure_without_publishing() {
+    let fixture = Fixture::new();
+    let pack = fixture.pack("");
+    let mut manifest = hosted_manifest(&fixture, &pack);
+    let encoded = serde_json::to_vec(&manifest).unwrap();
+    let extra = hosted_zip(
+        &encoded,
+        &[("0.pack", &pack), ("1.pack", &pack), ("extra", b"data")],
+    );
+    rejected(
+        fixture.install_tart(&fixture.staging, &extra, extra.len(), &sha256(&extra)),
+        "Source archive members differ from its manifest",
+    );
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 0);
+
+    manifest[1]["sha256"] = json!("0".repeat(64));
+    let encoded = serde_json::to_vec(&manifest).unwrap();
+    let archive = hosted_zip(&encoded, &[("0.pack", &pack), ("1.pack", &pack)]);
+    rejected(
+        fixture.install_tart(&fixture.staging, &archive, archive.len(), &sha256(&archive)),
+        "Source pack checksum changed: 1.pack",
+    );
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn hosted_tart_preserves_preexisting_targets_and_rejects_mismatched_origins() {
+    let fixture = Fixture::new();
+    let config = fixture.staging.join("gitconfig");
+    symlink("missing", &config).unwrap();
+    rejected(
+        fixture.install_tart(&fixture.staging, b"zip", 3, &sha256(b"zip")),
+        "Source installation destination already exists: gitconfig",
+    );
+    assert_eq!(config.read_link().unwrap(), Path::new("missing"));
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 1);
+    fs::remove_file(config).unwrap();
+
+    let pack = fixture.pack("");
+    let mut manifest = hosted_manifest(&fixture, &pack);
+    manifest[1]["url"] = json!("https://github.com/fixture/other.git");
+    let archive = hosted_zip(
+        &serde_json::to_vec(&manifest).unwrap(),
+        &[("0.pack", &pack), ("1.pack", &pack)],
+    );
+    rejected(
+        fixture.install_tart(&fixture.staging, &archive, archive.len(), &sha256(&archive)),
+        "Expected distinct canonical URLs in source manifest",
+    );
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 0);
 }
 
 #[test]

@@ -16,6 +16,7 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
        vm-runner-receipt --verify-selected-source-v1 ROOT COMMIT CONTENT_SHA256 SELECTION_SHA256 MAXIMUM_BYTES [GENERATED_DIRECTORY ...]
        vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES
+       vm-runner-receipt --install-tart-sources-v1 DIRECTORY EXACT_BYTES SHA256 < SOURCES_ZIP
        vm-runner-receipt --export-source-git-pack-v1 local ORIGIN_PATH DESTINATION REVISION
        vm-runner-receipt --export-source-git-pack-v1 github HTTPS_URL DESTINATION REVISION GH_EXECUTABLE
        vm-runner-receipt --prepare-source-git-pack-v1 mirror MIRROR REVISION SHA256 SIZE POLICY_JSON
@@ -204,7 +205,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("25");
+            println!("26");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -457,6 +458,25 @@ fn run() -> Check<()> {
             serde_json::to_writer(&mut output, &receipt)?;
             output.flush()?;
             return Ok(());
+        }
+        Some("--install-tart-sources-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [directory, bytes, sha256] = args.as_slice() else {
+                return Err(
+                    "--install-tart-sources-v1 requires DIRECTORY EXACT_BYTES SHA256".into(),
+                );
+            };
+            let bytes = bytes
+                .to_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or("Invalid source ZIP size")?;
+            let sha256 = sha256.to_str().ok_or("Invalid source ZIP SHA-256")?;
+            return archive::sources::tart::install(
+                Path::new(directory),
+                bytes,
+                sha256,
+                io::stdin().lock(),
+            );
         }
         Some("--export-source-git-pack-v1") => {
             use archive::sources::SourceOrigin;

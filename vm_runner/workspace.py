@@ -28,7 +28,7 @@ from .guest_environment import (
 )
 from .local_windows import _ValidatedSource
 from .sources import manifest_path, read_pins, validate_pinned_archive
-from .tart import Tart
+from .tart import Tart, prepare_tart_source_install
 from .vm import DEFAULT_JOB_TIMEOUT
 
 MAXIMUM_COMMAND_TIMEOUT = 86400
@@ -263,6 +263,14 @@ def verify_workspace(
                 source_options["verified_archive"] = _ValidatedSource(
                     stream, verified["bytes"], verified["sha256"]
                 )
+            else:
+                snapshot = resources.enter_context(
+                    prepare_tart_source_install(
+                        source_archive, verified, os_major=selected["os_major"]
+                    )
+                )
+                source_options["verified_archive"] = snapshot
+                context["sourceHelperSHA256"] = snapshot.helper_sha256
 
         def prepare(session):
             # Exclusive publication cannot replace diagnostics from an earlier run.
@@ -273,6 +281,8 @@ def verify_workspace(
             if sources is not None:
                 session.receipt["gitSources"] = context["sources"]["manifest"]
                 session.receipt["sourceArchiveSHA256"] = context["sources"]["sha256"]
+                if not windows:
+                    session.receipt["sourceHelperSHA256"] = context["sourceHelperSHA256"]
             session.save()
             if on_job_ready is not None:
                 state = Path(config["host"]["state"]).resolve()

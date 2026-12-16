@@ -1,19 +1,32 @@
 import hashlib
+import io
 import json
 import os
-import stat
+import platform
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from vm_runner.tart import Tart
+from tests._receipt_fixture import receipt_binary
+from vm_runner.tart import (
+    INSTALL_SOURCES,
+    TRANSFER_SOURCE_HELPER,
+    Tart,
+    _require_mac_arm64_source_helper,
+    prepare_tart_source_install,
+)
 
 
-@unittest.skipUnless(sys.platform in ("darwin", "linux"), "requires system Python and Git")
+@unittest.skipUnless(
+    sys.platform in ("darwin", "linux")
+    and all(os.access(path, os.X_OK) for path in ("/usr/bin/git", "/usr/bin/shasum")),
+    "requires system Git and shasum",
+)
 class TartSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -51,17 +64,17 @@ class TartSourceTests(unittest.TestCase):
         checksum = hashlib.sha256(cls.shallow_pack).hexdigest()
         cls.source_fixture = [
             {
-                "pack": f"{index}.pack",
                 "repository": f"test/source-{index}",
                 "revision": revision,
-                "sha256": checksum,
                 "url": f"https://github.com/test/source-{index}.git",
+                "pack": f"{index}.pack",
+                "sha256": checksum,
             }
             for index in range(2)
         ]
         cls.archive = root / "archive.zip"
         with zipfile.ZipFile(cls.archive, "w") as archive:
-            archive.writestr("manifest.json", json.dumps(cls.source_fixture))
+            archive.writestr("manifest.json", json.dumps(cls.source_fixture, separators=(",", ":")))
             for source in cls.source_fixture:
                 archive.writestr(source["pack"], cls.shallow_pack)
         cls.archive_digest = hashlib.sha256(cls.archive.read_bytes()).hexdigest()
@@ -69,7 +82,7 @@ class TartSourceTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.guest = root / "guest directory"
-        self.guest.mkdir()
+        self.guest.mkdir(mode=0o700)
         self.env = self.git_environment(root)
         self.sources = [source.copy() for source in self.source_fixture]
         self.digest = self.archive_digest
@@ -81,11 +94,13 @@ class TartSourceTests(unittest.TestCase):
             Mock(),
             self.log,
         )
-        self.vm.execute = Mock(
-            side_effect=lambda *argv, **kwargs: subprocess.run(
-                argv, env=self.env, check=True, **kwargs
-            )
-        )
+        self.vm.execute = Mock(side_effect=self.run_guest)
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            self.enterContext(patch("vm_runner.tart._require_mac_arm64_source_helper"))
+
+    def run_guest(self, *argv, **kwargs):
+        return subprocess.run(argv, env=self.env, check=True, **kwargs)
 
     @staticmethod
     def git_environment(home):
@@ -108,28 +123,47 @@ class TartSourceTests(unittest.TestCase):
             ("/usr/bin/git", *args), env=env, text=True, timeout=10
         ).strip()
 
-    def install(self):
-        self.vm.install_sources(str(self.guest), self.archive, self.digest, self.log)
+    def prepared(self):
+        return prepare_tart_source_install(
+            self.archive,
+            {"manifest": self.sources, "bytes": self.archive.stat().st_size, "sha256": self.digest},
+            os_major=26,
+        )
 
-    def use_pack(self, pack):
-        source = self.sources[0]
-        source["sha256"] = hashlib.sha256(pack).hexdigest()
+    def install(self):
+        with self.prepared() as prepared:
+            self.vm.install_sources(
+                str(self.guest), self.archive, self.digest, self.log, verified_archive=prepared
+            )
+
+    def rewrite(self, first_pack=None):
         self.archive = self.guest.parent / "changed.zip"
         with zipfile.ZipFile(self.archive, "w") as archive:
-            archive.writestr("manifest.json", json.dumps(self.sources))
-            archive.writestr(source["pack"], pack)
+            archive.writestr("manifest.json", json.dumps(self.sources, separators=(",", ":")))
+            archive.writestr(
+                self.sources[0]["pack"], self.shallow_pack if first_pack is None else first_pack
+            )
             archive.writestr(self.sources[1]["pack"], self.shallow_pack)
         self.digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
 
-    def test_one_guest_setup_installs_mirrors_and_offline_rewrites(self):
+    def assert_no_source_install(self):
+        self.assertEqual(list(self.guest.iterdir()), [])
+
+    def test_verified_guest_helper_installs_mirrors_and_offline_rewrites(self):
         self.install()
-        self.assertEqual(self.vm.execute.call_count, 1)
-        transferred = self.guest / "sources.zip"
-        self.assertEqual(transferred.read_bytes(), self.archive.read_bytes())
-        self.assertEqual(stat.S_IMODE(transferred.stat().st_mode), 0o600)
+        calls = self.vm.execute.call_args_list
         self.assertEqual(
-            json.loads((self.guest / "sources/manifest.json").read_text()), self.sources
+            [call.args[2] for call in calls], [TRANSFER_SOURCE_HELPER, INSTALL_SOURCES]
         )
+        self.assertLessEqual(calls[1].kwargs["timeout"], calls[0].kwargs["timeout"])
+        self.assertEqual(calls[1].args[-2:], (str(self.archive.stat().st_size), self.digest))
+        self.assertEqual(
+            sorted(path.name for path in self.guest.iterdir()), ["gitconfig", "sources"]
+        )
+        with zipfile.ZipFile(self.archive) as packed:
+            self.assertEqual(
+                (self.guest / "sources/manifest.json").read_bytes(), packed.read("manifest.json")
+            )
         self.env["GIT_CONFIG_GLOBAL"] = str(self.guest / "gitconfig")
         for source in self.sources:
             self.assertEqual(
@@ -145,41 +179,105 @@ class TartSourceTests(unittest.TestCase):
             self.git(self.env, "-C", mirror, "symbolic-ref", "HEAD"), "refs/heads/ci-source"
         )
 
-    def test_archive_hash_failure_precedes_extraction(self):
+    def test_archive_hash_failure_precedes_guest_transfer(self):
         self.digest = "0" * 64
+        with self.assertRaisesRegex(ValueError, "differs from its writer receipt"):
+            self.install()
+        self.vm.execute.assert_not_called()
+        self.assert_no_source_install()
+
+    def test_archive_changed_after_preflight_precedes_guest_transfer(self):
+        self.rewrite()
+        with self.prepared() as prepared:
+            self.archive.write_bytes(b"replaced after preflight")
+            with self.assertRaisesRegex(ValueError, "changed after preflight"):
+                self.vm.install_sources(
+                    str(self.guest), self.archive, self.digest, self.log, verified_archive=prepared
+                )
+        self.vm.execute.assert_not_called()
+        self.assert_no_source_install()
+
+    def test_archive_checksum_is_verified_again_in_guest(self):
+        def execute(*argv, **kwargs):
+            if argv[2] == INSTALL_SOURCES:
+                with tempfile.TemporaryFile(buffering=0) as changed:
+                    changed.write(b"0" * self.archive.stat().st_size)
+                    changed.seek(0)
+                    return self.run_guest(*argv, **(kwargs | {"stdin": changed}))
+            return self.run_guest(*argv, **kwargs)
+
+        self.vm.execute.side_effect = execute
         with self.assertRaises(subprocess.CalledProcessError):
             self.install()
-        self.assertFalse((self.guest / "sources").exists())
+        self.assert_no_source_install()
         self.assertIn(b"Source archive checksum mismatch", Path(self.log.name).read_bytes())
 
-    def test_pack_hash_failure_precedes_restoring_its_mirror(self):
-        self.sources[1]["sha256"] = "0" * 64
+    def test_changed_guest_helper_fails_before_installing_sources(self):
+        def execute(*argv, **kwargs):
+            result = self.run_guest(*argv, **kwargs)
+            if argv[2] == TRANSFER_SOURCE_HELPER:
+                (self.guest / ".source-helper/receipt").write_bytes(b"changed after transfer")
+            return result
+
+        self.vm.execute.side_effect = execute
         with self.assertRaises(subprocess.CalledProcessError):
             self.install()
-        self.assertTrue((self.guest / "sources/0.git").is_dir())
-        self.assertFalse((self.guest / "sources/1.git").exists())
-        self.assertFalse((self.guest / "gitconfig").exists())
-        self.assertIn(b"Source pack checksum mismatch: 1.pack", Path(self.log.name).read_bytes())
+        self.assert_no_source_install()
+        self.assertIn(
+            b"Guest source executable checksum mismatch", Path(self.log.name).read_bytes()
+        )
+
+    def test_pack_hash_failure_leaves_no_installed_mirrors(self):
+        self.sources[1]["sha256"] = "0" * 64
+        self.rewrite()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install()
+        self.assert_no_source_install()
+        self.assertIn(b"Source pack checksum changed: 1.pack", Path(self.log.name).read_bytes())
 
     def test_pack_for_a_different_revision_is_not_configured(self):
         self.sources[0]["revision"] = self.first
+        self.rewrite()
         with self.assertRaises(subprocess.CalledProcessError):
             self.install()
-        self.assertFalse((self.guest / "gitconfig").exists())
-        self.assertFalse((self.guest / "sources/1.git").exists())
+        self.assert_no_source_install()
 
     def test_pack_with_history_is_not_configured(self):
-        self.use_pack(self.full_pack)
+        self.sources[0]["sha256"] = hashlib.sha256(self.full_pack).hexdigest()
+        self.rewrite(self.full_pack)
         with self.assertRaises(subprocess.CalledProcessError):
             self.install()
-        self.assertFalse((self.guest / "gitconfig").exists())
+        self.assert_no_source_install()
         self.assertIn(
             b"Source pack contains objects outside its pinned revision",
             Path(self.log.name).read_bytes(),
         )
 
     def test_pack_with_trailing_bytes_is_not_configured(self):
-        self.use_pack(self.shallow_pack + b"trailing data")
+        pack = self.shallow_pack + b"trailing data"
+        self.sources[0]["sha256"] = hashlib.sha256(pack).hexdigest()
+        self.rewrite(pack)
         with self.assertRaises(subprocess.CalledProcessError):
             self.install()
-        self.assertFalse((self.guest / "gitconfig").exists())
+        self.assert_no_source_install()
+
+
+class TartSourceExecutableTests(unittest.TestCase):
+    def test_arm64_macos_deployment_target_fits_the_guest_profile(self):
+        for cpu, build_platform, minor, diagnostic in (
+            (0x0100000C, 1, 0, None),
+            (0x01000007, 1, 0, "Expected an ARM64 macOS"),
+            (0x0100000C, 2, 0, "Expected an ARM64 macOS"),
+            (0x0100000C, 1, 1, "requires macOS 26.1.0, beyond profile 26"),
+        ):
+            with self.subTest(cpu=cpu, platform=build_platform, minor=minor):
+                header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 1, 24, 0, 0)
+                build = struct.pack(
+                    "<6I", 0x32, 24, build_platform, (26 << 16) | (minor << 8), 0, 0
+                )
+                stream = io.BytesIO(header + build)
+                if diagnostic:
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        _require_mac_arm64_source_helper(stream, len(header + build), 26)
+                else:
+                    _require_mac_arm64_source_helper(stream, len(header + build), 26)

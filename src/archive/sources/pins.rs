@@ -74,7 +74,7 @@ pub(super) fn read(bytes: &[u8], enrolled: Option<&HashSet<String>>) -> Result<V
         .collect()
 }
 
-fn valid_url(url: &str) -> bool {
+pub(super) fn valid_url(url: &str) -> bool {
     let Some((authority, path)) = url
         .strip_prefix("https://")
         .and_then(|value| value.split_once('/'))

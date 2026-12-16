@@ -2,6 +2,7 @@
 
 pub(crate) mod guest;
 mod pins;
+pub(crate) mod tart;
 
 use super::workspace_git::{fetch_source, offline_query};
 use super::writer::ZipWriter;
@@ -263,9 +264,16 @@ fn invalid(error: zip::result::ZipError) -> String {
     format!("Invalid source ZIP: {error}")
 }
 
-fn read_manifest(archive: &mut ZipArchive<BufReader<File>>, limit: u64) -> Result<Vec<Pack>> {
+fn read_manifest(
+    archive: &mut ZipArchive<BufReader<File>>,
+    limit: u64,
+    manifest_limit: u64,
+) -> Result<(Vec<Pack>, Vec<u8>)> {
     visit_windows_zip(archive, limit, invalid, |_, _, directory, entry| {
+        let attributes = entry.external_attributes();
         if directory
+            || attributes & 0x18 != 0
+            || (attributes >> 16) & 0o170000 == 0o040000
             || !matches!(
                 entry.compression(),
                 CompressionMethod::Stored | CompressionMethod::Deflated
@@ -275,20 +283,23 @@ fn read_manifest(archive: &mut ZipArchive<BufReader<File>>, limit: u64) -> Resul
         }
         Ok(())
     })?;
-    let manifest: Vec<Pack> = {
+    let bytes = {
         let mut entry = archive
             .by_name(MANIFEST)
             .map_err(|_| "Source archive requires a bounded manifest")?;
         let size = entry.size();
-        if size > MAXIMUM_MANIFEST_BYTES {
+        if size > manifest_limit {
             return Err("Source archive requires a bounded manifest".into());
         }
-        let mut bytes = Vec::with_capacity(size as usize);
-        if entry.read_to_end(&mut bytes)? as u64 != size {
+        let mut bytes = vec![0; usize::try_from(size)?];
+        entry.read_exact(&mut bytes)?;
+        if entry.read(&mut [0])? != 0 {
             return Err("Source manifest size changed".into());
         }
-        serde_json::from_slice(&bytes).map_err(|_| "Source manifest identity changed")?
+        bytes
     };
+    let manifest: Vec<Pack> =
+        serde_json::from_slice(&bytes).map_err(|_| "Source manifest identity changed")?;
     if manifest.is_empty() {
         return Err("Source manifest must be a nonempty list".into());
     }
@@ -303,7 +314,26 @@ fn read_manifest(archive: &mut ZipArchive<BufReader<File>>, limit: u64) -> Resul
         return Err("Source archive members differ from its manifest".into());
     }
 
-    Ok(manifest)
+    Ok((manifest, bytes))
+}
+
+fn stage_pack(
+    archive: &mut ZipArchive<BufReader<File>>,
+    directory: &File,
+    item: &Pack,
+) -> Result<(File, u64)> {
+    let entry = archive.by_name(&item.pack).map_err(invalid)?;
+    let size = entry.size();
+    let mut content = DigestReader::new(entry, size);
+    let mut file = new_private_file(directory, &item.pack)?;
+    // Keep the verified bytes on one descriptor and free them after Git consumes it.
+    unlinkat(directory, &item.pack, AtFlags::empty())?;
+    let count = io::copy(&mut content, &mut file)?;
+    if count != size || content.finish()? != item.sha256 {
+        return Err(format!("Source pack checksum changed: {}", item.pack).into());
+    }
+    file.rewind()?;
+    Ok((file, size))
 }
 
 fn match_pins(manifest: &[Pack], pins: Vec<Pin>) -> Result<()> {
@@ -642,22 +672,12 @@ pub(crate) fn verify_offline(
     }
     sealed.rewind()?;
     let mut archive = ZipArchive::new(BufReader::new(sealed)).map_err(invalid)?;
-    let manifest = read_manifest(&mut archive, limit)?;
+    let (manifest, _) = read_manifest(&mut archive, limit, MAXIMUM_MANIFEST_BYTES)?;
     match_pins(&manifest, pins)?;
 
     let mirror = parent.join("verify.git");
     for item in &manifest {
-        let entry = archive.by_name(&item.pack).map_err(invalid)?;
-        let size = entry.size();
-        let mut content = DigestReader::new(entry, size);
-        let mut file = new_private_file(&directory, &item.pack)?;
-        // Keep the verified bytes on one descriptor and free them after Git consumes it.
-        unlinkat(&directory, &item.pack, AtFlags::empty())?;
-        let count = io::copy(&mut content, &mut file)?;
-        if count != size || content.finish()? != item.sha256 {
-            return Err("Source pack checksum changed".into());
-        }
-        file.rewind()?;
+        let (file, size) = stage_pack(&mut archive, &directory, item)?;
         mkdirat(&directory, "verify.git", Mode::RWXU)?;
         let result = (|| {
             let mirror = openat(&directory, "verify.git", DIRECTORY_FLAGS, Mode::empty())?.into();

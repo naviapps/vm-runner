@@ -1,13 +1,21 @@
 """GitHub Actions runner installation on the shared owned Tart lifecycle."""
 
-import json
+import os
+import re
 import shlex
+import stat
+import struct
 import subprocess
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from .artifacts import MAXIMUM_BYTES, staged_output
 from .guest_environment import guest_environment, posix_profile_environment, posix_profile_path
 from .vm import DEFAULT_COMMAND_TIMEOUT, TartVM
+from .workspace_source import _identity, copy_with_digest
 
 INSTALL_RUNNER = """
 set -eu
@@ -52,6 +60,138 @@ if [ -d "$source" ]; then
     exec "$@"
 fi
 """
+
+TRANSFER_SOURCE_HELPER = """
+set -eu
+umask 077
+[ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || exit 2
+stage=$1/.source-helper
+/bin/mkdir "$stage"
+trap '/bin/rm -f "$stage/receipt"; /bin/rmdir "$stage"' EXIT
+/bin/cat > "$stage/receipt"
+trap - EXIT
+"""
+
+INSTALL_SOURCES = """
+set -eu
+umask 077
+[ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || exit 2
+stage=$1/.source-helper
+[ -d "$stage" ] && [ ! -L "$stage" ] && [ -O "$stage" ] || exit 2
+helper=$stage/receipt
+trap '/bin/rm -f "$helper"; /bin/rmdir "$stage"' EXIT
+[ -f "$helper" ] && [ ! -L "$helper" ] && [ -O "$helper" ] || exit 2
+actual=$(/usr/bin/shasum -a 256 < "$helper")
+if [ "${actual%% *}" != "$2" ]; then
+    printf 'Guest source executable checksum mismatch\\n' >&2
+    exit 2
+fi
+/bin/chmod 500 "$helper"
+/usr/bin/env -i PATH=/usr/bin:/bin "$helper" --install-tart-sources-v1 "$1" "$3" "$4"
+"""
+
+
+def _open_source_file(path):
+    return os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0)
+
+
+def _require_mac_arm64_source_helper(stream, size, os_major):
+    invalid = "Expected an ARM64 macOS vm-runner-receipt executable for Tart sources"
+    mach_header = struct.Struct("<8I")
+    header = stream.read(mach_header.size)
+    if len(header) != mach_header.size:
+        raise ValueError(invalid)
+    magic, cpu, _, kind, command_count, command_bytes, _, _ = mach_header.unpack(header)
+    if (magic, cpu, kind) != (0xFEEDFACF, 0x0100000C, 2):  # MH_MAGIC_64, ARM64, MH_EXECUTE
+        raise ValueError(invalid)
+    end = mach_header.size + command_bytes
+    if end > size or command_count > command_bytes // 8:
+        raise ValueError(invalid)
+    minimum = None
+    for _ in range(command_count):
+        start = stream.tell()
+        if end - start < 8:
+            raise ValueError(invalid)
+        command, length = struct.unpack("<2I", stream.read(8))
+        if length < 8 or length % 8 or start + length > end:
+            raise ValueError(invalid)
+        if command == 0x32:  # LC_BUILD_VERSION
+            if length < 24 or minimum is not None:
+                raise ValueError(invalid)
+            platform, minimum = struct.unpack("<2I", stream.read(8))
+            if platform != 1:  # PLATFORM_MACOS
+                raise ValueError(invalid)
+        elif command == 0x24:  # LC_VERSION_MIN_MACOSX
+            if length != 16 or minimum is not None:
+                raise ValueError(invalid)
+            minimum = struct.unpack("<I", stream.read(4))[0]
+        stream.seek(start + length)
+    if stream.tell() != end or not minimum:
+        raise ValueError(invalid)
+    if minimum > os_major << 16:
+        version = f"{minimum >> 16}.{(minimum >> 8) & 0xFF}.{minimum & 0xFF}"
+        raise ValueError(
+            f"Tart source executable requires macOS {version}, beyond profile {os_major}"
+        )
+
+
+@dataclass(frozen=True)
+class _TartSourceInstall:
+    path: Path
+    stream: BinaryIO
+    identity: tuple
+    size: int
+    sha256: str
+    helper: BinaryIO
+    helper_sha256: str
+
+    def verify(self):
+        if _identity(os.fstat(self.stream.fileno())) != self.identity:
+            raise ValueError("Hosted Tart source archive changed after preflight")
+
+
+@contextmanager
+def prepare_tart_source_install(archive, receipt, *, os_major):
+    """Bind the ZIP and freeze the exact reviewed companion before the VM starts."""
+    from .local import _archive_tool
+
+    path = Path(archive)
+    size, digest = receipt.get("bytes"), receipt.get("sha256")
+    invalid = "Hosted Tart source archive differs from its writer receipt"
+    if (
+        type(size) is not int
+        or not 0 < size < 2**64
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise ValueError(invalid)
+    companion = _archive_tool()
+    # Tart inherits each descriptor's actual offset, including after a retry.
+    with tempfile.TemporaryFile(buffering=0) as helper, _open_source_file(path) as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size != size:
+            raise ValueError(invalid)
+        if copy_with_digest(stream, None, maximum_bytes=size, overflow_message=invalid) != (
+            size,
+            digest,
+        ):
+            raise ValueError(invalid)
+        with _open_source_file(companion.path) as executable:
+            executable_info = os.fstat(executable.fileno())
+            if not stat.S_ISREG(executable_info.st_mode):
+                raise ValueError("Expected an ordinary Tart source executable")
+            helper_size, helper_digest = copy_with_digest(
+                executable, helper, maximum_bytes=executable_info.st_size
+            )
+        if helper_digest != companion.sha256:
+            raise ValueError("VM Runner archive executable changed during Tart source preflight")
+        helper.seek(0)
+        _require_mac_arm64_source_helper(helper, helper_size, os_major)
+        prepared = _TartSourceInstall(
+            path, stream, _identity(before), size, digest, helper, helper_digest
+        )
+        prepared.verify()
+        yield prepared
 
 
 class Tart(TartVM):
@@ -167,28 +307,37 @@ class Tart(TartVM):
         process.stdin.close()
         return process
 
-    def install_sources(self, directory, archive, digest, log):
-        sources = self.receipt["gitSources"]
-        # Embed both modules so the guest can install sources without VM Runner.
-        script = "\n".join(
-            Path(__file__).with_name(name).read_text(encoding="utf-8")
-            for name in ("git_pack.py", "tart_sources_guest.py")
+    def install_sources(self, directory, archive, digest, log, *, verified_archive):
+        source = verified_archive
+        if (Path(archive), digest) != (source.path, source.sha256):
+            raise ValueError("Hosted Tart source archive does not match preflight")
+        source.verify()
+        deadline = self.runtime.monotonic() + DEFAULT_COMMAND_TIMEOUT * (
+            3 + 4 * len(self.receipt["gitSources"])
         )
-        with Path(archive).open("rb") as stream:
+
+        def execute(script, stream, *arguments):
+            remaining = deadline - self.runtime.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Tart source installation exceeded its deadline")
+            stream.seek(0)
             self.execute(
-                "/usr/bin/python3",
-                "-I",
-                "-B",
+                "/bin/sh",
                 "-c",
                 script,
+                "ci",
                 directory,
-                digest,
-                json.dumps(sources),
-                timeout=DEFAULT_COMMAND_TIMEOUT * (3 + 4 * len(sources)),
+                *arguments,
+                timeout=remaining,
                 stdin=stream,
                 stdout=log,
                 stderr=log,
             )
+
+        execute(TRANSFER_SOURCE_HELPER, source.helper)
+        source.verify()
+        execute(INSTALL_SOURCES, source.stream, source.helper_sha256, str(source.size), digest)
+        source.verify()
 
     def collect_artifacts(self, directory, destination):
         from .local import _archive_tool, collect_tart_archive, tart_archive_command

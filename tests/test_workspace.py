@@ -62,6 +62,7 @@ class WorkspaceTests(unittest.TestCase):
             "profiles": {
                 "macos": {
                     "provider": "tart",
+                    "os_major": 26,
                     "cpu": 2,
                     "memory": 2048,
                     "image": "ghcr.io/example/fixture@sha256:" + "a" * 64,
@@ -89,6 +90,21 @@ class WorkspaceTests(unittest.TestCase):
         self.source_setup_failure = None
         test = self
 
+        @contextmanager
+        def bind_tart_sources(archive, receipt, *, os_major):
+            self.assertEqual(os_major, 26)
+            with archive.open("rb") as stream:
+                yield SimpleNamespace(
+                    stream=stream,
+                    size=receipt["bytes"],
+                    sha256=receipt["sha256"],
+                    helper_sha256="f" * 64,
+                )
+
+        self.enterContext(
+            patch("vm_runner.workspace.prepare_tart_source_install", bind_tart_sources)
+        )
+
         class Provider:
             def __init__(self, host, profile, receipt, save, log, **kwargs):
                 self.profile, self.receipt = profile, receipt
@@ -114,17 +130,18 @@ class WorkspaceTests(unittest.TestCase):
                 with test.assertRaises(LeaseBusy), Lease(test.config["host"]["state"]):
                     test.fail("Source installation escaped the execution lease")
                 test.events.append("install-sources")
+                stream = verified_archive.stream
+                size, checksum = verified_archive.size, verified_archive.sha256
+                test.assertFalse(stream.writable())
                 if self.profile["provider"] == "parallels":
-                    stream = verified_archive.stream
-                    size, checksum = verified_archive.size, verified_archive.sha256
-                    test.assertFalse(stream.writable())
                     test.assertFalse(archive.exists())
-                    data = stream.read()
-                    test.assertEqual(size, len(data))
-                    test.assertEqual(checksum, digest)
                 else:
-                    test.assertIsNone(verified_archive)
-                    data = archive.read_bytes()
+                    test.assertEqual(
+                        self.receipt["sourceHelperSHA256"], verified_archive.helper_sha256
+                    )
+                data = stream.read()
+                test.assertEqual(size, len(data))
+                test.assertEqual(checksum, digest)
                 test.assertEqual(hashlib.sha256(data).hexdigest(), digest)
                 test.source_installs.append(
                     (directory, data, copy.deepcopy(self.receipt["gitSources"]))

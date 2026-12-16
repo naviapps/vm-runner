@@ -518,9 +518,11 @@ needed. From a second host terminal, confirm `tart exec` can run `/usr/bin/id -u
 non-root account, `/usr/bin/uname -m` returns `arm64`, and
 `/usr/bin/sw_vers -productVersion` reports the intended OS.
 
-Profiles that install Git source archives also need `/usr/bin/git` and
-`/usr/bin/python3` (3.9 or newer) from the guest's selected Xcode or Command
-Line Tools. Confirm both commands run as the guest account.
+Profiles that install Git source archives need `/usr/bin/git` from the
+guest's selected Xcode or Command Line Tools. Build the reviewed controller
+companion for ARM64 and a macOS deployment target that the oldest selected
+guest supports. The controller binds the companion and archive bytes before
+boot, and the guest checks both before it publishes Git URL rewrites.
 
 Set `path` and `environment` for tools required by both Actions and
 `verify-workspace`. For example, a guest with Homebrew tools and Xcode can use

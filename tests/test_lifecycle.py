@@ -1687,10 +1687,24 @@ macAddress = "00:00:00:00:00:01"
         archive.write_bytes(b"source archive fixture")
         github.request.return_value = {"status": "queued"}
         vm.install_sources.side_effect = RuntimeError("source setup remains incomplete")
-        captured = {"manifest": [], "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+        captured = {
+            "manifest": [],
+            "bytes": archive.stat().st_size,
+            "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        }
+        snapshot = Mock(helper_sha256="f" * 64)
+
+        def bind(path, receipt, *, os_major):
+            vm.create.assert_not_called()
+            self.assertEqual((path, receipt, os_major), (archive, captured, 26))
+            return nullcontext(snapshot)
+
         vm.create.side_effect = lambda: archive.write_bytes(b"retained archive replaced")
         prepared_source = nullcontext((archive, captured, None))
-        with patch("vm_runner.controller.prepare_sources", return_value=prepared_source):
+        with (
+            patch("vm_runner.controller.prepare_sources", return_value=prepared_source),
+            patch("vm_runner.controller.prepare_tart_source_install", side_effect=bind),
+        ):
             with self.assertRaisesRegex(RuntimeError, "source setup remains incomplete"):
                 run_job(*args)
         github.jit.assert_not_called()
@@ -1698,6 +1712,7 @@ macAddress = "00:00:00:00:00:01"
         vm.launch_runner.assert_not_called()
         vm.install_sources.assert_called_once()
         self.assertEqual(vm.install_sources.call_args.args[2], captured["sha256"])
+        self.assertIs(vm.install_sources.call_args.kwargs["verified_archive"], snapshot)
         self.assertEqual(events, ["vm-stop-restore", "cancel"])
         receipt = json.loads(
             next(Path(self.config["host"]["state"]).glob("jobs/*/receipt.json")).read_text()
@@ -1705,6 +1720,7 @@ macAddress = "00:00:00:00:00:01"
         self.assertEqual(receipt["outcome"], "controller-failed")
         self.assertEqual(receipt["state"], "finished")
         self.assertNotIn("registrationAttempted", receipt)
+        self.assertEqual(receipt["sourceHelperSHA256"], snapshot.helper_sha256)
 
     def test_windows_upload_and_receipt_reuse_the_prepared_source_snapshot(self):
         args, vm, _, github, _, _ = self.runner_fixture(guest=True)

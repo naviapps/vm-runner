@@ -29,7 +29,7 @@ from .state import (
     unfinished_action_receipts,
     write_json,
 )
-from .tart import Tart
+from .tart import Tart, prepare_tart_source_install
 from .vm import (
     DEFAULT_JOB_TIMEOUT,
     StorageUnavailable,
@@ -433,6 +433,15 @@ def run_job(config, repository, run, job, profile, github):
                         windows_upload=vm.runner_platform == "windows",
                     )
                 )
+                if source_archive is not None and vm.runner_platform == "macos":
+                    snapshot = inputs.enter_context(
+                        prepare_tart_source_install(
+                            source_archive,
+                            source_receipt,
+                            os_major=config["profiles"][profile]["os_major"],
+                        )
+                    )
+                    receipt["sourceHelperSHA256"] = snapshot.helper_sha256
             receipt["gitSources"] = source_receipt["manifest"]
             save()
             with phase(receipt, "runner-archive"):
