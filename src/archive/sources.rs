@@ -1,10 +1,12 @@
 //! Write dependency ZIPs and verify offline intake before publication.
 
+mod pins;
+
 use super::workspace_git::{fetch_source, offline_query};
 use super::writer::ZipWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file,
-    file_identity, open_directory, open_member, visit_windows_zip,
+    capture_pins, file_identity, open_directory, open_member, visit_windows_zip,
 };
 use crate::receipt::lower_hex;
 use rustix::fs::{
@@ -14,7 +16,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -46,13 +48,6 @@ struct Pin {
     repository: String,
     revision: String,
     url: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LocalSource {
-    origin: Vec<u8>,
-    pin: Pin,
 }
 
 impl Pack {
@@ -178,9 +173,22 @@ pub(crate) fn write(
     reply(&mut output, archive.finish(offline)?)
 }
 
-pub(crate) fn write_local(pending: &Path, limit: u64, input: impl Read) -> Result<Value> {
-    let sources: Vec<LocalSource> = serde_json::from_reader(input)?;
-    if sources.len() >= MAXIMUM_ZIP_ENTRIES {
+pub(crate) fn write_local(
+    pending: &Path,
+    limit: u64,
+    workspace: &Path,
+    manifest: &str,
+    pin_limit: u64,
+    input: impl Read,
+) -> Result<(Value, Vec<u8>)> {
+    let mut pin_bytes = Vec::new();
+    capture_pins(workspace, manifest, pin_limit, &mut pin_bytes)?;
+    let pins = pins::read(&pin_bytes)?;
+    let origins: BTreeMap<String, Vec<u8>> = serde_json::from_reader(input)?;
+    if pins.keys().ne(origins.keys()) {
+        return Err("Local repositories must match the source manifest exactly".into());
+    }
+    if pins.len() >= MAXIMUM_ZIP_ENTRIES {
         return Err("Source archive has too many entries".into());
     }
     let staging = pending
@@ -188,30 +196,23 @@ pub(crate) fn write_local(pending: &Path, limit: u64, input: impl Read) -> Resul
         .ok_or("Expected a source staging directory")?;
     let name = pending.file_name().ok_or("Expected a source ZIP name")?;
     let mut archive = SourceZip::create(private_directory(staging)?, name, limit)?;
-    for (index, LocalSource { origin, pin }) in sources.into_iter().enumerate() {
+    for (index, ((url, revision), origin)) in
+        pins.into_iter().zip(origins.into_values()).enumerate()
+    {
         let name = format!("{index}.pack");
         let origin = Path::new(OsStr::from_bytes(&origin));
-        let sha256 = export_git_pack(
-            SourceOrigin::Local(origin),
-            &staging.join(&name),
-            &pin.revision,
-        )
-        .map_err(|error| {
-            format!(
-                "Cannot export the pinned local commit for {}: {error}",
-                pin.url
-            )
-        })?;
+        let sha256 = export_git_pack(SourceOrigin::Local(origin), &staging.join(&name), &revision)
+            .map_err(|error| format!("Cannot export the pinned local commit for {url}: {error}"))?;
         archive.append(Pack {
-            repository: pin.repository,
-            revision: pin.revision,
-            url: pin.url,
+            repository: github_repository(&url).unwrap_or(&url).to_owned(),
+            revision,
+            url,
             pack: name.clone(),
             sha256,
         })?;
         unlinkat(&archive.directory, name.as_str(), AtFlags::empty())?;
     }
-    archive.finish(true)
+    Ok((archive.finish(true)?, pin_bytes))
 }
 
 fn invalid(error: zip::result::ZipError) -> String {
@@ -392,23 +393,21 @@ fn file_origin(path: &Path) -> Result<String> {
     Ok(url)
 }
 
-fn valid_github_origin(url: &str) -> bool {
-    let Some((owner, repository)) = url
-        .strip_prefix("https://github.com/")
-        .and_then(|path| path.strip_suffix(".git"))
-        .and_then(|name| name.split_once('/'))
-    else {
-        return false;
-    };
+fn github_repository(url: &str) -> Option<&str> {
+    let name = url
+        .strip_prefix("https://github.com/")?
+        .strip_suffix(".git")?;
+    let (owner, repository) = name.split_once('/')?;
     let repository_character = |byte: u8| byte.is_ascii_alphanumeric() || b"_-".contains(&byte);
-    !owner.is_empty()
+    (!owner.is_empty()
         && owner.bytes().all(repository_character)
         && !repository.is_empty()
         && repository != "."
         && !repository.contains("..")
         && repository
             .bytes()
-            .all(|byte| repository_character(byte) || byte == b'.')
+            .all(|byte| repository_character(byte) || byte == b'.'))
+    .then_some(name)
 }
 
 fn single_pack(repository: &File) -> Result<std::path::PathBuf> {
@@ -444,7 +443,7 @@ pub(crate) fn export_git_pack(
             (local_url.as_str(), None)
         }
         SourceOrigin::GitHub { url, gh } => {
-            if !valid_github_origin(url) {
+            if github_repository(url).is_none() {
                 return Err("Authenticated source export requires the enrolled GitHub URL".into());
             }
             if gh.is_empty() || (!Path::new(gh).is_absolute() && gh.as_bytes().contains(&b'/')) {

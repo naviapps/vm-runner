@@ -10,25 +10,32 @@ from pathlib import Path
 
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
 from .local import _archive_tool, _run_source_git
-from .sources import SOURCE_ZIP_TIMEOUT, pinned_sources, read_pins
+from .sources import MAXIMUM_PIN_BYTES, SOURCE_ZIP_TIMEOUT, manifest_path, read_pins
 from .workspace_source import _identity
 
 
-def _pack(expected, local_repositories, pending, *, maximum_bytes, companion):
+def _pack(workspace, local_repositories, pending, *, source_manifest, maximum_bytes, companion):
     limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
-    sources = [
-        {"origin": list(os.fsencode(local_repositories[url])), "pin": source}
-        for url, source in sorted(expected.items())
-    ]
+    origins = {url: list(os.fsencode(path)) for url, path in local_repositories.items()}
     # Keep the combined export, append and finalization budgets of the separate calls.
     output = _run_source_git(
         companion,
-        ["--write-local-source-zip-v1", pending, str(limit)],
-        timeout=SOURCE_ZIP_TIMEOUT * (2 * len(sources) + 1),
-        input=json.dumps(sources).encode(),
+        [
+            "--write-local-source-zip-v2",
+            pending,
+            str(limit),
+            workspace,
+            source_manifest,
+            str(MAXIMUM_PIN_BYTES),
+        ],
+        timeout=SOURCE_ZIP_TIMEOUT * (2 * len(origins) + 1),
+        input=json.dumps(origins).encode(),
         failure="Cannot prepare the local source archive",
     )
-    return json.loads(output)
+    receipt, _, pins = output.partition(b"\n")
+    if not 0 < len(pins) <= MAXIMUM_PIN_BYTES:
+        raise ValueError("Invalid local source archive receipt")
+    return json.loads(receipt), pins
 
 
 def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=MAXIMUM_BYTES):
@@ -86,14 +93,16 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
     ):
         raise ValueError("Source archive output must be outside the workspace and dependencies")
     companion = _archive_tool()
-    pins = read_pins(workspace, source_manifest, companion=companion)
-    expected = pinned_sources(pins)
-    if local.keys() != expected.keys():
-        raise ValueError("Local repositories must match the source manifest exactly")
+    source_manifest = manifest_path(os.fspath(source_manifest)).as_posix()
     with ExitStack() as opened:
         with staged_output(output, prefix=".local-sources-") as pending:
-            receipt = _pack(
-                expected, local, pending, maximum_bytes=maximum_bytes, companion=companion
+            receipt, pins = _pack(
+                workspace,
+                local,
+                pending,
+                source_manifest=source_manifest,
+                maximum_bytes=maximum_bytes,
+                companion=companion,
             )
             flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
             stream = opened.enter_context(os.fdopen(os.open(pending, flags), "rb", buffering=0))

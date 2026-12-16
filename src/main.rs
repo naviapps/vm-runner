@@ -201,7 +201,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("20");
+            println!("21");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -487,18 +487,32 @@ fn run() -> Check<()> {
                 sha256,
             );
         }
-        Some("--write-local-source-zip-v1") => {
+        Some("--write-local-source-zip-v2") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [pending, limit] = args.as_slice() else {
-                return Err("--write-local-source-zip-v1 requires ARCHIVE MAXIMUM_BYTES".into());
+            let [pending, limit, workspace, manifest, pin_limit] = args.as_slice() else {
+                return Err(
+                    "--write-local-source-zip-v2 requires ARCHIVE MAXIMUM_BYTES ROOT MANIFEST MAXIMUM_PIN_BYTES"
+                        .into(),
+                );
             };
             let limit = limit
                 .to_str()
                 .and_then(|value| value.parse::<u64>().ok())
                 .ok_or("Invalid source ZIP size limit")?;
-            let receipt =
-                archive::sources::write_local(Path::new(pending), limit, io::stdin().lock())?;
-            writeln!(io::stdout().lock(), "{receipt}")?;
+            let (receipt, pins) = archive::sources::write_local(
+                Path::new(pending),
+                limit,
+                Path::new(workspace),
+                manifest
+                    .to_str()
+                    .ok_or("Source manifest path is not UTF-8")?,
+                workspace_limit(pin_limit)?,
+                io::stdin().lock(),
+            )?;
+            let mut output = BufWriter::new(io::stdout().lock());
+            writeln!(output, "{receipt}")?;
+            output.write_all(&pins)?;
+            output.flush()?;
             return Ok(());
         }
         Some("--write-source-packs-v1") => {

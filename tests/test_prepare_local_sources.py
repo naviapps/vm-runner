@@ -123,7 +123,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             )
         self.assertEqual(
             [call.args[0][1] for call in run.call_args_list],
-            ["--tart-extractor-protocol", "--capture-source-pins-v1", "--capture-source-pins-v1"],
+            ["--tart-extractor-protocol", "--capture-source-pins-v1"],
         )
         content = self.output.read_bytes()
         with zipfile.ZipFile(self.output) as packed:
@@ -249,11 +249,11 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 self.assertFalse(list(self.root.glob(".source-intake-*")))
 
     def test_rejects_a_pending_archive_whose_members_differ_from_its_manifest(self):
-        def add_member(expected, repositories, pending, **options):
-            verified = _pack(expected, repositories, pending, **options)
+        def add_member(workspace, repositories, pending, **options):
+            result = _pack(workspace, repositories, pending, **options)
             with zipfile.ZipFile(pending, "a") as packed:
                 packed.writestr("unlisted.pack", b"unlisted content")
-            return verified
+            return result
 
         with (
             patch("vm_runner.prepare_local_sources._pack", side_effect=add_member),
@@ -300,8 +300,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
     def test_rejects_same_size_archive_corruption_with_or_without_rewritten_manifest(self):
         for rewrite in (False, True):
 
-            def change_archive(expected, repositories, pending, **options):
-                verified = _pack(expected, repositories, pending, **options)
+            def change_archive(workspace, repositories, pending, **options):
+                verified, pins = _pack(workspace, repositories, pending, **options)
                 raw = pending.read_bytes()
                 with zipfile.ZipFile(pending) as packed:
                     content = packed.read("0.pack")
@@ -311,7 +311,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                     old = verified["manifest"][0]["sha256"].encode()
                     raw = raw.replace(old, hashlib.sha256(changed).hexdigest().encode(), 1)
                 pending.write_bytes(raw)
-                return verified
+                return verified, pins
 
             with (
                 self.subTest(rewrite=rewrite),
@@ -337,18 +337,59 @@ class PrepareLocalSourcesTests(unittest.TestCase):
     def test_oversized_pin_file_is_rejected_before_git_export(self):
         with self.pin.open("r+b") as pins:
             pins.truncate(MAXIMUM_PIN_BYTES + 1)
-        with (
-            patch("vm_runner.prepare_local_sources._pack") as pack,
-            self.assertRaisesRegex(ValueError, "Source manifest exceeds size limit"),
-        ):
+        with self.assertRaisesRegex(ValueError, "Source manifest exceeds size limit"):
             prepare(
                 self.workspace,
                 {self.tooling_url: self.source},
                 self.output,
                 source_manifest=self.source_manifest,
             )
-        pack.assert_not_called()
         self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.root.glob(".local-sources-*")))
+
+    def test_companion_preserves_pin_document_encodings_and_canonical_identity(self):
+        url = "https://github.com/Test/Tooling.git"
+        document = json.dumps({url: self.revision})
+        for encoding in (
+            "utf-8",
+            "utf-8-sig",
+            "utf-16",
+            "utf-16-be",
+            "utf-16-le",
+            "utf-32",
+            "utf-32-be",
+            "utf-32-le",
+        ):
+            with self.subTest(encoding=encoding):
+                self.pin.write_bytes(document.encode(encoding))
+                receipt = prepare(
+                    self.workspace,
+                    {url: self.source},
+                    self.root / f"{encoding}.zip",
+                    source_manifest=self.source_manifest,
+                )
+                self.assertEqual(
+                    [
+                        (item["url"], item["repository"], item["revision"])
+                        for item in receipt["manifest"]
+                    ],
+                    [(url, "Test/Tooling", self.revision)],
+                )
+
+    def test_companion_rejects_escaped_duplicate_pins_before_publishing(self):
+        self.pin.write_text(
+            f'{{"{self.tooling_url}":"{self.revision}",'
+            f'"\\u0068{self.tooling_url[1:]}":"{self.revision}"}}'
+        )
+        with self.assertRaisesRegex(ValueError, "Duplicate URL in source manifest"):
+            prepare(
+                self.workspace,
+                {self.tooling_url: self.source},
+                self.output,
+                source_manifest=self.source_manifest,
+            )
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.root.glob(".local-sources-*")))
 
     def test_exports_two_local_repositories_with_the_same_path_on_different_hosts(self):
         other_source = self.root / "other checkout"
@@ -378,7 +419,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         ):
             main(self.arguments(f"{self.tooling_url}={self.source}", f"{other_url}={other_source}"))
         source_git.assert_called_once()
-        self.assertEqual(source_git.call_args.args[0][1], "--write-local-source-zip-v1")
+        self.assertEqual(source_git.call_args.args[0][1], "--write-local-source-zip-v2")
         self.assertTrue(source_git.call_args.kwargs["kill_group_on_failure"])
         self.assertEqual(stdout.getvalue().strip(), str(self.output))
         self.assertEqual(self.git_metadata(), metadata)
@@ -406,10 +447,10 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         launcher.write_text(command + "# A\n")
         launcher.chmod(0o700)
 
-        def change_companion(expected, repositories, pending, **options):
-            verified = _pack(expected, repositories, pending, **options)
+        def change_companion(workspace, repositories, pending, **options):
+            result = _pack(workspace, repositories, pending, **options)
             launcher.write_text(command + "# B\n")
-            return verified
+            return result
 
         with (
             patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(launcher)}),
@@ -428,12 +469,12 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
     def test_manifest_drift_leaves_no_output(self):
-        def change_manifest(expected, repositories, pending, **options):
-            verified = _pack(expected, repositories, pending, **options)
+        def change_manifest(workspace, repositories, pending, **options):
+            result = _pack(workspace, repositories, pending, **options)
             self.pin.write_text(
                 json.dumps({"https://forge.example.test/team/updated.git": self.revision})
             )
-            return verified
+            return result
 
         with (
             contextlib.redirect_stderr(io.StringIO()) as stderr,
