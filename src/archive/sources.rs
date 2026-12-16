@@ -16,7 +16,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -27,6 +27,7 @@ use zip::{CompressionMethod, ZipArchive};
 
 const MANIFEST: &str = "manifest.json";
 const MAXIMUM_MANIFEST_BYTES: u64 = 16 * 1024;
+const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
 const BRANCH: &str = "ci-source";
 const BRANCH_REF: &str = "refs/heads/ci-source";
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
@@ -42,12 +43,24 @@ struct Pack {
     sha256: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pin {
     repository: String,
     revision: String,
     url: String,
+}
+
+impl Pin {
+    fn into_pack(self, pack: String, sha256: String) -> Pack {
+        Pack {
+            repository: self.repository,
+            revision: self.revision,
+            url: self.url,
+            pack,
+            sha256,
+        }
+    }
 }
 
 impl Pack {
@@ -153,24 +166,53 @@ impl SourceZip {
     }
 }
 
-pub(crate) fn write(
+pub(crate) fn write_actions(
     pending: &Path,
     limit: u64,
-    offline: bool,
-    commands: impl BufRead,
+    pin_size: usize,
+    mut commands: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
+    const INVALID_RESPONSE: &str = "Source manifest response must be a bounded file";
+    if pin_size > MAXIMUM_PIN_BYTES {
+        return Err(INVALID_RESPONSE.into());
+    }
+    let mut names = Vec::new();
+    (&mut commands)
+        .take((MAXIMUM_PIN_BYTES + 1) as u64)
+        .read_until(b'\n', &mut names)?;
+    if names.last() != Some(&b'\n') {
+        return Err(INVALID_RESPONSE.into());
+    }
+    let enrolled: HashSet<String> = serde_json::from_slice(&names).map_err(|_| INVALID_RESPONSE)?;
+    let mut pin_bytes = vec![0; pin_size];
+    commands
+        .read_exact(&mut pin_bytes)
+        .map_err(|_| "Source manifest length differs")?;
+    let pins = pins::read(&pin_bytes, Some(&enrolled))?;
+    if pins.len() >= MAXIMUM_ZIP_ENTRIES {
+        return Err("Source archive has too many entries".into());
+    }
+
     let parent = pending
         .parent()
         .ok_or("Expected a source staging directory")?;
     let name = pending.file_name().ok_or("Expected a source ZIP name")?;
-    let mut archive = SourceZip::create(open_directory(parent)?, name, limit)?;
-    reply(&mut output, ())?;
-    for line in commands.lines() {
-        archive.append(serde_json::from_str(&line?)?)?;
+    let mut archive = SourceZip::create(private_directory(parent)?, name, limit)?;
+    reply(&mut output, &pins)?;
+    let invalid = "Source manifest identity changed";
+    for (index, pin) in pins.into_iter().enumerate() {
+        let mut digest = [0; 65];
+        commands.read_exact(&mut digest).map_err(|_| invalid)?;
+        let sha256 = digest.strip_suffix(b"\n").ok_or(invalid)?;
+        let sha256 = std::str::from_utf8(sha256).map_err(|_| invalid)?;
+        archive.append(pin.into_pack(format!("{index}.pack"), sha256.to_owned()))?;
         reply(&mut output, ())?;
     }
-    reply(&mut output, archive.finish(offline)?)
+    if !commands.fill_buf()?.is_empty() {
+        return Err(invalid.into());
+    }
+    reply(&mut output, archive.finish(false)?)
 }
 
 pub(crate) fn write_local(
@@ -183,9 +225,10 @@ pub(crate) fn write_local(
 ) -> Result<(Value, Vec<u8>)> {
     let mut pin_bytes = Vec::new();
     capture_pins(workspace, manifest, pin_limit, &mut pin_bytes)?;
-    let pins = pins::read(&pin_bytes)?;
+    let mut pins = pins::read(&pin_bytes, None)?;
+    pins.sort_unstable_by(|left, right| left.url.cmp(&right.url));
     let origins: BTreeMap<String, Vec<u8>> = serde_json::from_reader(input)?;
-    if pins.keys().ne(origins.keys()) {
+    if pins.iter().map(|pin| &pin.url).ne(origins.keys()) {
         return Err("Local repositories must match the source manifest exactly".into());
     }
     if pins.len() >= MAXIMUM_ZIP_ENTRIES {
@@ -196,20 +239,21 @@ pub(crate) fn write_local(
         .ok_or("Expected a source staging directory")?;
     let name = pending.file_name().ok_or("Expected a source ZIP name")?;
     let mut archive = SourceZip::create(private_directory(staging)?, name, limit)?;
-    for (index, ((url, revision), origin)) in
-        pins.into_iter().zip(origins.into_values()).enumerate()
-    {
+    for (index, (pin, origin)) in pins.into_iter().zip(origins.into_values()).enumerate() {
         let name = format!("{index}.pack");
         let origin = Path::new(OsStr::from_bytes(&origin));
-        let sha256 = export_git_pack(SourceOrigin::Local(origin), &staging.join(&name), &revision)
-            .map_err(|error| format!("Cannot export the pinned local commit for {url}: {error}"))?;
-        archive.append(Pack {
-            repository: github_repository(&url).unwrap_or(&url).to_owned(),
-            revision,
-            url,
-            pack: name.clone(),
-            sha256,
+        let sha256 = export_git_pack(
+            SourceOrigin::Local(origin),
+            &staging.join(&name),
+            &pin.revision,
+        )
+        .map_err(|error| {
+            format!(
+                "Cannot export the pinned local commit for {}: {error}",
+                pin.url
+            )
         })?;
+        archive.append(pin.into_pack(name.clone(), sha256))?;
         unlinkat(&archive.directory, name.as_str(), AtFlags::empty())?;
     }
     Ok((archive.finish(true)?, pin_bytes))

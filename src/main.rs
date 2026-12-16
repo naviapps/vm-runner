@@ -201,7 +201,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("21");
+            println!("22");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -515,25 +515,28 @@ fn run() -> Check<()> {
             output.flush()?;
             return Ok(());
         }
-        Some("--write-source-packs-v1") => {
-            arguments.next();
-            let path = arguments.next().ok_or("Expected a source ZIP path")?;
-            let limit = arguments
-                .next()
-                .and_then(|value| value.to_str()?.parse::<u64>().ok())
+        Some("--write-source-packs-v2") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [path, limit, pin_size] = args.as_slice() else {
+                return Err(
+                    "--write-source-packs-v2 requires ARCHIVE MAXIMUM_BYTES PIN_BYTES".into(),
+                );
+            };
+            let limit = limit
+                .to_str()
+                .and_then(|value| value.parse::<u64>().ok())
                 .ok_or("Invalid source ZIP size limit")?;
-            let commands = io::stdin().lock();
-            let output = BufWriter::new(io::stdout().lock());
-            let offline =
-                match (arguments.next().as_deref(), arguments.next()) {
-                    (Some(mode), None) if mode == "offline" => true,
-                    (Some(mode), None) if mode == "actions" => false,
-                    _ => return Err(
-                        "--write-source-packs-v1 requires ARCHIVE MAXIMUM_BYTES actions|offline"
-                            .into(),
-                    ),
-                };
-            return archive::sources::write(Path::new(&path), limit, offline, commands, output);
+            let pin_size = pin_size
+                .to_str()
+                .and_then(|value| value.parse::<usize>().ok())
+                .ok_or("Source manifest response must be a bounded file")?;
+            return archive::sources::write_actions(
+                Path::new(path),
+                limit,
+                pin_size,
+                io::stdin().lock(),
+                BufWriter::new(io::stdout().lock()),
+            );
         }
         _ => {}
     }

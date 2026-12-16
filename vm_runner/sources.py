@@ -23,6 +23,8 @@ from .workspace_source import _safe_name
 
 SOURCE_PACK_WORKERS = 4
 MAXIMUM_PIN_BYTES = 1024 * 1024
+# The response repeats each URL's repository name and includes its pack metadata.
+MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES = 4 * MAXIMUM_PIN_BYTES
 SOURCE_ZIP_TIMEOUT = 300
 
 
@@ -60,7 +62,7 @@ def read_pins(workspace, relative_path, *, companion=None):
     ).stdout
 
 
-def pinned_sources(data, allowed=None):
+def pinned_sources(data):
     def unique_urls(entries):
         pins = dict(entries)
         if len(pins) != len(entries):
@@ -70,10 +72,6 @@ def pinned_sources(data, allowed=None):
     pins = json.loads(data, object_pairs_hook=unique_urls)
     if not isinstance(pins, dict) or not pins:
         raise ValueError("Source manifest must map HTTPS Git URLs to immutable revisions")
-    if allowed is not None and pins.keys() != {
-        f"https://github.com/{name}.git" for name in allowed
-    }:
-        raise ValueError("Source manifest must match the enrolled GitHub repositories")
     result = {}
     for url, revision in pins.items():
         if (
@@ -141,10 +139,12 @@ def _source_zip(companion, *arguments):
             ready, _, _ = select.select([process.stdout], [], [], SOURCE_ZIP_TIMEOUT)
             if not ready:
                 raise subprocess.TimeoutExpired(process.args, SOURCE_ZIP_TIMEOUT)
-            line = process.stdout.readline()
+            line = process.stdout.readline(MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES + 1)
             if not line:
                 check()
                 raise ValueError("Missing dependency source ZIP response")
+            if len(line) > MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES or not line.endswith(b"\n"):
+                raise ValueError("Invalid dependency source ZIP response")
             return json.loads(line)
 
         def check():
@@ -181,22 +181,20 @@ def _source_zip(companion, *arguments):
                 process.stdin.close()
 
 
-def _write_archive(pending, packs, *, companion, maximum_bytes=None):
+def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, maximum_bytes=None):
     """Stream verified packs in pin order and return the Rust writer's receipt."""
     limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
-    with (
-        closing(packs),
-        _source_zip(companion, "--write-source-packs-v1", pending, str(limit), "actions") as (
-            commands,
-            request,
-            receive,
-        ),
-    ):
-        receive()
-        for source, path, verified in packs:
-            item = source | {"pack": path.name, "sha256": verified}
-            request(json.dumps(item, separators=(",", ":")).encode() + b"\n")
-            path.unlink()
+    with _source_zip(
+        companion, "--write-source-packs-v2", pending, str(limit), str(len(pin_bytes))
+    ) as (commands, request, receive):
+        enrolled = json.dumps(list(allowed), separators=(",", ":")).encode()
+        sources = request(enrolled + b"\n" + pin_bytes)
+        with closing(
+            _download_packs(pending.parent, sources, github, allowed, gh=gh, companion=companion)
+        ) as packs:
+            for path, digest in packs:
+                request(digest.encode("ascii") + b"\n")
+                path.unlink()
         commands.close()
         return receive()
 
@@ -214,12 +212,12 @@ def _download_packs(staging, sources, github, allowed, *, gh, companion):
                 task = pool.submit(
                     pack_source, source, path, cancel=cancel, gh=gh, companion=companion
                 )
-                batch[task] = (source, path)
+                batch[task] = path
             # Observe all completed tasks before writing the members in pin order.
             for task in as_completed(batch):
                 task.result()
-            for task, (source, path) in batch.items():
-                yield source, path, task.result()
+            for task, path in batch.items():
+                yield path, task.result()
     finally:
         cancel.set()
         pool.shutdown(wait=True, cancel_futures=True)
@@ -248,7 +246,6 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
     content = base64.b64decode("".join(document["content"].split()), validate=True)
     if len(content) != document["size"]:
         raise RuntimeError("Source manifest length differs")
-    sources = pinned_sources(content, allowed)
     archive = directory / "sources.zip"
     gh = config.get("host", {}).get("gh", "gh")
     companion = _archive_tool()
@@ -257,12 +254,12 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
         with tempfile.TemporaryDirectory(prefix="source-packs-", dir=directory) as temporary:
             staging = Path(temporary)
             pending = staging / archive.name
-            packs = _download_packs(
-                staging, list(sources.values()), github, allowed, gh=gh, companion=companion
-            )
             receipt = _write_archive(
                 pending,
-                packs,
+                content,
+                github,
+                allowed,
+                gh=gh,
                 companion=companion,
                 maximum_bytes=MAXIMUM_BYTES if windows_upload else None,
             )

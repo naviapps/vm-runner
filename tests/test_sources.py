@@ -164,26 +164,38 @@ class SourcesTests(unittest.TestCase):
         )
 
     def test_manifest_requires_each_enrolled_repository_once_at_its_immutable_commit(self):
-        allowed = {"test/source": {"id": 2}}
         revision = "a" * 40
-        pins = {SOURCE_URL: revision}
-        self.assertEqual(
-            pinned_sources(json.dumps(pins), allowed),
-            {SOURCE_URL: {"repository": "test/source", "revision": revision, "url": SOURCE_URL}},
-        )
-        for invalid in (
-            {},
-            [],
-            {SOURCE_URL: "main"},
-            {SOURCE_URL: 7},
-            {SOURCE_URL: revision.upper()},
-            {"https://github.com/test/other.git": revision},
-            pins | {"https://github.com/test/extra.git": revision},
-        ):
-            with self.subTest(pins=invalid), self.assertRaises(ValueError):
-                pinned_sources(json.dumps(invalid), allowed)
-        with self.assertRaises(ValueError):
-            pinned_sources(f'{{"{SOURCE_URL}":"{revision}","{SOURCE_URL}":"{revision}"}}')
+        config = source_config({"test/source": {"id": 2}})
+        invalid = "Source manifest must map HTTPS Git URLs to immutable revisions"
+        enrolled = "Source manifest must match the enrolled GitHub repositories"
+        documents = [
+            (b"{}", invalid),
+            (b"[]", invalid),
+            (b"{\xff}", invalid),
+            (b"{", invalid),
+            (json.dumps({SOURCE_URL: "main"}).encode(), invalid),
+            (json.dumps({SOURCE_URL: 7}).encode(), invalid),
+            (json.dumps({SOURCE_URL: revision.upper()}).encode(), invalid),
+            (json.dumps({"https://github.com/test/other.git": revision}).encode(), enrolled),
+            (
+                f'{{"{SOURCE_URL}":"{revision}","{SOURCE_URL}":"{revision}"}}'.encode(),
+                "Duplicate URL in source manifest",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for content, diagnostic in documents:
+                github = Mock()
+                github.request.return_value = repository_file(content)
+                with (
+                    self.subTest(content=content),
+                    patch("vm_runner.sources.pack_source") as export,
+                    self.assertRaisesRegex(ValueError, f"^{diagnostic}$"),
+                ):
+                    prepare(config, "test/consumer", "c" * 40, github, root)
+                github.verify_repository.assert_not_called()
+                export.assert_not_called()
+                self.assertEqual(list(root.iterdir()), [])
 
     def test_local_manifest_keeps_same_repository_path_on_different_hosts_distinct(self):
         pins = {
@@ -227,14 +239,14 @@ class SourcesTests(unittest.TestCase):
                     json.dumps({SOURCE_URL: "a" * 40, invalid: "b" * 40}).encode()
                 )
                 with self.subTest(url=invalid), patch("vm_runner.sources.pack_source") as export:
-                    with self.assertRaises(ValueError):
+                    with self.assertRaisesRegex(ValueError, "must match the enrolled"):
                         prepare(config, "test/consumer", "c" * 40, github, root)
                     github.verify_repository.assert_not_called()
                     export.assert_not_called()
                     self.assertEqual(list(root.iterdir()), [])
 
     def test_preparation_fetches_only_the_declared_manifest_at_the_job_commit(self):
-        content = json.dumps({SOURCE_URL: "a" * 40}).encode()
+        content = json.dumps({SOURCE_URL: "a" * 40}, indent=2).encode("utf-16")
         github = Mock()
         github.request.return_value = repository_file(content)
         config = source_config({"test/source": {"id": 2}})
@@ -451,8 +463,8 @@ class SourcesTests(unittest.TestCase):
                     self.assertFalse(frozen.exists())
 
     def test_source_fetches_are_bounded_and_preserve_serial_checks_and_pin_order(self):
-        pins = {f"test/source-{index}": "a" * 40 for index in range(5)}
-        allowed = {name: {"id": index + 2} for index, name in enumerate(pins)}
+        pins = {f"test/source-{index}": "a" * 40 for index in (3, 1, 2, 0, 4)}
+        allowed = {name: {"id": index + 2} for index, name in enumerate(sorted(pins))}
         config = source_config(allowed)
         content = json.dumps(
             {f"https://github.com/{name}.git": rev for name, rev in pins.items()}

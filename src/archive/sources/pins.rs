@@ -1,30 +1,36 @@
-//! Read the captured pin document before exporting any local Git objects.
+//! Read a pin document before exporting Git objects.
 
-use super::Result;
+use super::{Pin, Result, github_repository};
 use crate::receipt::lower_hex;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
-use std::{borrow::Cow, collections::BTreeMap, fmt, str};
+use serde_json::Value;
+use std::{borrow::Cow, collections::HashSet, fmt, str};
 
 const INVALID: &str = "Source manifest must map HTTPS Git URLs to immutable revisions";
 const DUPLICATE: &str = "Duplicate URL in source manifest";
-type Pins = BTreeMap<String, String>;
+const UNENROLLED: &str = "Source manifest must match the enrolled GitHub repositories";
 
-pub(super) fn read(bytes: &[u8]) -> Result<Pins> {
+pub(super) fn read(bytes: &[u8], enrolled: Option<&HashSet<String>>) -> Result<Vec<Pin>> {
     struct PinMap;
 
     impl<'de> Visitor<'de> for PinMap {
-        type Value = Pins;
+        type Value = Vec<(String, Value)>;
 
         fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
             output.write_str(INVALID)
         }
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Pins, A::Error> {
-            let mut pins = Pins::new();
-            while let Some((url, revision)) = map.next_entry::<String, String>()? {
-                if pins.insert(url, revision).is_some() {
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut pins = Vec::new();
+            let mut seen = HashSet::new();
+            while let Some(url) = map.next_key::<String>()? {
+                if !seen.insert(url.clone()) {
                     return Err(de::Error::custom(DUPLICATE));
                 }
+                pins.push((url, map.next_value()?));
             }
             Ok(pins)
         }
@@ -40,14 +46,32 @@ pub(super) fn read(bytes: &[u8]) -> Result<Pins> {
         }
     })?;
     json.end().map_err(|_| INVALID)?;
-    if pins.is_empty()
-        || pins
-            .iter()
-            .any(|(url, revision)| !valid_url(url) || !lower_hex(revision, &[40]))
-    {
+    if pins.is_empty() {
         return Err(INVALID.into());
     }
-    Ok(pins)
+    if let Some(enrolled) = enrolled
+        && (pins.len() != enrolled.len()
+            || pins
+                .iter()
+                .any(|(url, _)| github_repository(url).is_none_or(|name| !enrolled.contains(name))))
+    {
+        return Err(UNENROLLED.into());
+    }
+    pins.into_iter()
+        .map(|(url, revision)| {
+            let Value::String(revision) = revision else {
+                return Err(INVALID.into());
+            };
+            if !valid_url(&url) || !lower_hex(&revision, &[40]) {
+                return Err(INVALID.into());
+            }
+            Ok(Pin {
+                repository: github_repository(&url).unwrap_or(&url).to_owned(),
+                revision,
+                url,
+            })
+        })
+        .collect()
 }
 
 fn valid_url(url: &str) -> bool {
