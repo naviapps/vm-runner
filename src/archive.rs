@@ -1,5 +1,6 @@
 //! Pack source archives, inspect retained archives, and safely extract Tart artifacts.
 
+pub(super) mod committed_git;
 pub(super) mod selected_zip;
 pub(super) mod sources;
 pub(super) mod tart_source;

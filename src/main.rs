@@ -18,6 +18,7 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES
        vm-runner-receipt --export-source-git-pack-v1 local ORIGIN_PATH DESTINATION REVISION
        vm-runner-receipt --export-source-git-pack-v1 github HTTPS_URL DESTINATION REVISION GH_EXECUTABLE
+       vm-runner-receipt --validate-committed-git-tree-v1 REPOSITORY REVISION
 
 Summarize one existing local VM lease receipt without consulting the runner.
 
@@ -201,7 +202,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("23");
+            println!("24");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -385,6 +386,19 @@ fn run() -> Check<()> {
                 return Err("--validate-tart-paths-v1 takes no arguments".into());
             }
             return archive::validate_tart_paths(io::stdin().lock());
+        }
+        Some("--validate-committed-git-tree-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [root, revision] = args.as_slice() else {
+                return Err("--validate-committed-git-tree-v1 requires REPOSITORY REVISION".into());
+            };
+            let revision = revision.to_str().ok_or("Invalid Git commit SHA")?;
+            let paths =
+                archive::committed_git::validate(Path::new(root), revision, io::stdin().lock())?;
+            let mut output = BufWriter::new(io::stdout().lock());
+            serde_json::to_writer(&mut output, &paths)?;
+            output.flush()?;
+            return Ok(());
         }
         Some("--validate-source-zip-v1" | "--prepare-source-zip-v1") => {
             let prepare =

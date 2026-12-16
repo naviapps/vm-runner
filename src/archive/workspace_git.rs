@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, Permissions};
+use std::io::{BufWriter, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -203,23 +204,44 @@ fn offline_command() -> Command {
 }
 
 fn run(
-    mut command: Command,
+    command: Command,
     args: &[&str],
     input: Option<File>,
     operation: &str,
     timeout: u64,
 ) -> Result<Vec<u8>> {
-    let mut child = command
+    let child = start(command, args, input)?;
+    finish(
+        child,
+        Instant::now() + Duration::from_secs(timeout),
+        operation,
+    )
+}
+
+fn run_until(
+    command: Command,
+    args: &[&str],
+    input: Option<File>,
+    operation: &str,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    if Instant::now() >= deadline {
+        return Err(format!("{operation} timed out").into());
+    }
+    finish(start(command, args, input)?, deadline, operation)
+}
+
+fn start(mut command: Command, args: &[&str], input: Option<File>) -> Result<Child> {
+    Ok(command
         .args(args)
         .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
-    let result = output(
-        &mut child,
-        Instant::now() + Duration::from_secs(timeout),
-        operation,
-    );
+        .spawn()?)
+}
+
+fn finish(mut child: Child, deadline: Instant, operation: &str) -> Result<Vec<u8>> {
+    let result = output(&mut child, deadline, operation);
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -390,10 +412,123 @@ pub(super) fn state(root: &Path) -> Result<Selection> {
     })
 }
 
+fn parse_committed(listing: &[u8]) -> impl Iterator<Item = Result<(String, Entry)>> {
+    entries(listing).map(|entry| parse_entry(entry, false))
+}
+
 pub(super) fn committed(root: &Path, commit: &str) -> Result<BTreeMap<String, Entry>> {
-    entries(&query(root, &["ls-tree", "-r", "-z", commit])?)
-        .map(|entry| parse_entry(entry, false))
-        .collect()
+    parse_committed(&query(root, &["ls-tree", "-r", "-z", commit])?).collect()
+}
+
+pub(super) struct CommittedTree<'a> {
+    root: &'a Path,
+    commit: String,
+    format_flag: &'static str,
+    deadline: Instant,
+}
+
+impl<'a> CommittedTree<'a> {
+    pub(super) fn new(root: &'a Path, revision: &str) -> Result<Self> {
+        let format_flag = match revision.len() {
+            40 if crate::receipt::lower_hex(revision, &[40]) => "--object-format=sha1",
+            64 if crate::receipt::lower_hex(revision, &[64]) => "--object-format=sha256",
+            _ => return Err("Expected a full lowercase Git commit SHA".into()),
+        };
+        Ok(Self {
+            root,
+            commit: format!("{revision}^{{commit}}"),
+            format_flag,
+            deadline: Instant::now() + Duration::from_secs(30),
+        })
+    }
+
+    fn local_query(&self, args: &[&str], operation: &str) -> Result<Vec<u8>> {
+        let mut command = offline_command();
+        command.arg("-C").arg(self.root);
+        run_until(command, args, None, operation, self.deadline)
+    }
+
+    pub(super) fn entries(&self) -> Result<Vec<(String, Entry)>> {
+        let listing = self.local_query(
+            &["ls-tree", "--full-tree", "-r", "-z", &self.commit],
+            "Committed Git tree query",
+        )?;
+        parse_committed(&listing).collect()
+    }
+
+    pub(super) fn attributes<'p>(
+        &self,
+        paths: impl Iterator<Item = &'p str>,
+        names: &[&str],
+    ) -> Result<Vec<u8>> {
+        let objects = self.local_query(
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ],
+            "Git object directory query",
+        )?;
+        let objects = PathBuf::from(OsStr::from_bytes(
+            objects
+                .strip_suffix(b"\n")
+                .ok_or("Invalid Git object directory")?,
+        ));
+        if !objects.is_absolute() || !objects.is_dir() {
+            return Err("Expected an existing absolute Git object directory".into());
+        }
+
+        // Read the source object store through a fresh Git directory. The real repository's
+        // config, index, info/attributes and checkout do not participate in admission.
+        let scratch = tempfile::Builder::new()
+            .prefix("vm-runner-git-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let mut command = offline_command();
+        command.arg("-C").arg(scratch.path());
+        run_until(
+            command,
+            &[
+                "init",
+                "--bare",
+                "--template=",
+                "--initial-branch=main",
+                self.format_flag,
+            ],
+            None,
+            "Private Git directory initialization",
+            self.deadline,
+        )?;
+        let mut input = BufWriter::new(tempfile::tempfile_in(scratch.path())?);
+        for path in paths {
+            input.write_all(path.as_bytes())?;
+            input.write_all(b"\0")?;
+        }
+        let mut input = input.into_inner()?;
+        input.rewind()?;
+        let query = |args: &[&str], input, operation| {
+            let mut command = offline_command();
+            command
+                .current_dir(scratch.path())
+                .arg("--git-dir")
+                .arg(scratch.path())
+                .args(["-c", "core.attributesFile=/dev/null"])
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .env("GIT_OBJECT_DIRECTORY", &objects);
+            run_until(command, args, input, operation, self.deadline)
+        };
+        query(
+            &["read-tree", &self.commit],
+            None,
+            "Private Git index preparation",
+        )?;
+        let mut args = vec!["check-attr", "--cached", "-z", "--stdin"];
+        args.extend_from_slice(names);
+        let values = query(&args, Some(input), "Committed Git attribute query")?;
+        scratch.close()?;
+        Ok(values)
+    }
 }
 
 pub(super) fn validate_root(root: &Path) -> Result<()> {

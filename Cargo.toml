@@ -15,5 +15,6 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha1 = "0.11.0"
 sha2 = "0.11.1"
 tar = { version = "0.4.46", default-features = false }
+tempfile = "3.27.0"
 unicode-normalization = "0.1.26"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

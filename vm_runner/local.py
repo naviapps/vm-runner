@@ -131,7 +131,7 @@ def _archive_tool(*, timeout=5):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"23":
+    if result.returncode or result.stdout.strip() != b"24":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     return helper
@@ -234,6 +234,37 @@ def validate_tart_paths(members):
         timeout=30,
         failure="Invalid Tart archive member paths",
     )
+
+
+def validate_committed_git_tree(
+    repository,
+    revision,
+    *,
+    label,
+    reserved_roots=(),
+    reserved_components=(),
+    reserved_basenames=(),
+    reserved_suffixes=(),
+    attributes=None,
+    path_prefix="",
+):
+    """Admit a pinned Git tree and return exact paths with directory markers."""
+    policy = {
+        "label": label,
+        "reservedRoots": list(reserved_roots),
+        "reservedComponents": list(reserved_components),
+        "reservedBasenames": list(reserved_basenames),
+        "reservedSuffixes": list(reserved_suffixes),
+        "attributes": {} if attributes is None else attributes,
+        "pathPrefix": path_prefix,
+    }
+    result = _archive_tool().run(
+        ["--validate-committed-git-tree-v1", os.fspath(repository), revision],
+        input=json.dumps(policy, ensure_ascii=False).encode(),
+        timeout=60,
+        failure="Cannot validate committed Git tree",
+    )
+    return json.loads(result.stdout)
 
 
 def _valid_tart_member(member, archive_size):
