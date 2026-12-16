@@ -70,7 +70,9 @@ class _ValidatedSource:
 
 
 @contextmanager
-def _source_snapshot(payload, *, deadline=None, expected_digest=None, writer_identity=None):
+def _source_snapshot(
+    payload, *, deadline=None, expected_digest=None, writer_identity=None, companion=None
+):
     """Freeze and validate the bytes before acquiring guest workspace ownership."""
     from .local import _archive_tool, _capture_file_to
 
@@ -85,9 +87,10 @@ def _source_snapshot(payload, *, deadline=None, expected_digest=None, writer_ide
         options.extend(sorted(SOURCE_RECORDS))
     with tempfile.TemporaryFile(buffering=0) as snapshot:
         try:
-            companion = _archive_tool(
-                timeout=_upload_remaining(deadline) if deadline is not None else 5
-            )
+            if companion is None:
+                companion = _archive_tool(
+                    timeout=_upload_remaining(deadline) if deadline is not None else 5
+                )
             receipt = _capture_file_to(
                 path,
                 snapshot,

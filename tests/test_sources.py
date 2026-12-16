@@ -18,7 +18,7 @@ from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import receipt_binary
 from vm_runner.config import load
 from vm_runner.git_pack import valid_source_url
-from vm_runner.local import export_source_git_pack
+from vm_runner.local import _export_source_git_pack
 from vm_runner.sources import (
     _write_archive,
     pack_source,
@@ -242,7 +242,7 @@ class SourcesTests(unittest.TestCase):
         config["repositories"]["test/consumer"]["source_manifest"] = "ci/build inputs/pins.json"
         with tempfile.TemporaryDirectory() as temporary:
 
-            def export(source, path, *, cancel, gh):
+            def export(source, path, *, cancel, gh, companion):
                 self.assertEqual(source["revision"], "a" * 40)
                 self.assertEqual(gh, config["host"]["gh"])
                 data = b"fixture pack"
@@ -370,22 +370,40 @@ class SourcesTests(unittest.TestCase):
             github.request.return_value = repository_file(content)
             config = source_config({"test/source": {"id": 2}})
 
-            def export(source, destination, **options):
-                return export_source_git_pack(repository, destination, source["revision"])
+            def export(source, destination, *, cancel, gh, companion):
+                return _export_source_git_pack(
+                    repository, destination, source["revision"], cancel=cancel, companion=companion
+                )
 
             with (
                 patch.dict("os.environ", {"GH_TOKEN": "host-management-sentinel"}),
                 patch("vm_runner.sources.pack_source", side_effect=export),
+                patch("subprocess.run", wraps=subprocess.run) as run,
+                prepared(config, "test/consumer", "c" * 40, github, root, windows_upload=True) as (
+                    archive,
+                    receipt,
+                    snapshot,
+                ),
             ):
-                archive, sources = prepare(config, "test/consumer", "c" * 40, github, root)
+                sources = receipt["manifest"]
+                self.assertEqual(snapshot.stream.read(), archive.read_bytes())
+                self.assertEqual(snapshot.sha256, receipt["sha256"])
+            self.assertEqual(
+                [call.args[0][1] for call in run.call_args_list],
+                ["--tart-extractor-protocol", "--capture-file-v1"],
+            )
             github.verify_repository.assert_called_once_with("test/source", {"id": 2})
             self.assertEqual(sources[0]["revision"], revision)
             manifest_path = root / SOURCE_MANIFEST
             manifest_path.parent.mkdir(parents=True)
             manifest_path.write_bytes(content)
             frozen = root / "validated.zip"
-            with patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}):
+            with patch("subprocess.run", wraps=subprocess.run) as run:
                 validated = validate_archive(archive, root, frozen, source_manifest=SOURCE_MANIFEST)
+            self.assertEqual(
+                [call.args[0][1] for call in run.call_args_list],
+                ["--tart-extractor-protocol", "--capture-source-pins-v1"],
+            )
             self.assertEqual(validated["manifest"], sources)
             self.assertEqual(validated["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
             with zipfile.ZipFile(archive) as packed:
@@ -450,7 +468,7 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(identity, allowed[repository])
             verified.append(repository)
 
-        def export(source, path, *, cancel, gh):
+        def export(source, path, *, cancel, gh, companion):
             self.assertEqual(gh, "gh")
             self.assertIn(source["repository"], verified)
             if path.stem == "4":
@@ -481,7 +499,7 @@ class SourcesTests(unittest.TestCase):
         github = Mock()
         github.request.return_value = repository_file(json.dumps({SOURCE_URL: "a" * 40}).encode())
 
-        def export(source, path, *, cancel, gh):
+        def export(source, path, *, cancel, gh, companion):
             path.write_bytes(b"replaced pack")
             return hashlib.sha256(b"verified pack").hexdigest()
 

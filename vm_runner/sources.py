@@ -91,7 +91,7 @@ def pinned_sources(data, allowed=None):
     return result
 
 
-def pack_source(source, destination, *, cancel=None, gh="gh"):
+def pack_source(source, destination, *, cancel=None, gh="gh", companion=None):
     """Export an enrolled GitHub revision with the host's existing gh session."""
     from .local import _export_source_git_pack
 
@@ -119,6 +119,7 @@ def pack_source(source, destination, *, cancel=None, gh="gh"):
         gh=os.path.abspath(executable),
         cancel=cancel,
         env=env,
+        companion=companion,
     )
 
 
@@ -180,15 +181,13 @@ def _source_zip(companion, *arguments):
                 process.stdin.close()
 
 
-def _write_archive(pending, packs, *, maximum_bytes=None, offline=False):
+def _write_archive(pending, packs, *, companion, maximum_bytes=None, offline=False):
     """Stream verified packs in pin order and return the Rust writer's receipt."""
-    from .local import _archive_tool
-
     limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
     mode = "offline" if offline else "actions"
     with (
         closing(packs),
-        _source_zip(_archive_tool(), "--write-source-packs-v1", pending, str(limit), mode) as (
+        _source_zip(companion, "--write-source-packs-v1", pending, str(limit), mode) as (
             commands,
             request,
             receive,
@@ -203,7 +202,7 @@ def _write_archive(pending, packs, *, maximum_bytes=None, offline=False):
         return receive()
 
 
-def _download_packs(staging, sources, github, allowed, *, gh):
+def _download_packs(staging, sources, github, allowed, *, gh, companion):
     cancel = threading.Event()
     pool = ThreadPoolExecutor(max_workers=SOURCE_PACK_WORKERS)
     try:
@@ -213,7 +212,10 @@ def _download_packs(staging, sources, github, allowed, *, gh):
                 repository = source["repository"]
                 github.verify_repository(repository, allowed[repository])
                 path = staging / f"{index}.pack"
-                batch[pool.submit(pack_source, source, path, cancel=cancel, gh=gh)] = (source, path)
+                task = pool.submit(
+                    pack_source, source, path, cancel=cancel, gh=gh, companion=companion
+                )
+                batch[task] = (source, path)
             # Observe all completed tasks before writing the members in pin order.
             for task in as_completed(batch):
                 task.result()
@@ -227,6 +229,8 @@ def _download_packs(staging, sources, github, allowed, *, gh):
 @contextmanager
 def prepared(config, repository, head, github, directory, *, windows_upload=False):
     """Keep a frozen Windows upload independent of its retained archive path."""
+    from .local import _archive_tool
+
     identity = config["repositories"][repository]
     allowed = identity.get("sources", {})
     if not allowed:
@@ -248,21 +252,31 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
     sources = pinned_sources(content, allowed)
     archive = directory / "sources.zip"
     gh = config.get("host", {}).get("gh", "gh")
+    companion = _archive_tool()
     with ExitStack() as resources:
         snapshot = None
         with tempfile.TemporaryDirectory(prefix="source-packs-", dir=directory) as temporary:
             staging = Path(temporary)
             pending = staging / archive.name
-            packs = _download_packs(staging, list(sources.values()), github, allowed, gh=gh)
+            packs = _download_packs(
+                staging, list(sources.values()), github, allowed, gh=gh, companion=companion
+            )
             receipt = _write_archive(
-                pending, packs, maximum_bytes=MAXIMUM_BYTES if windows_upload else None
+                pending,
+                packs,
+                companion=companion,
+                maximum_bytes=MAXIMUM_BYTES if windows_upload else None,
             )
             if windows_upload:
                 from .local_windows import _source_snapshot
 
                 # This ZIP contains only the Rust writer's canonical members.
                 snapshot = resources.enter_context(
-                    _source_snapshot(pending, writer_identity=(receipt["bytes"], receipt["sha256"]))
+                    _source_snapshot(
+                        pending,
+                        writer_identity=(receipt["bytes"], receipt["sha256"]),
+                        companion=companion,
+                    )
                 )
             pending.replace(archive)
         yield archive, receipt, snapshot
@@ -272,20 +286,27 @@ def validate_archive(
     archive, captured, destination, *, source_manifest, maximum_bytes=MAXIMUM_BYTES
 ):
     """Freeze offline Git sources and verify the captured pins before any VM operation."""
+    from .local import _archive_tool
+
+    companion = _archive_tool()
     return validate_pinned_archive(
         archive,
         destination,
-        pin_bytes=read_pins(captured, source_manifest),
+        pin_bytes=read_pins(captured, source_manifest, companion=companion),
         maximum_bytes=maximum_bytes,
+        companion=companion,
     )
 
 
-def validate_pinned_archive(archive, destination, *, pin_bytes, maximum_bytes=MAXIMUM_BYTES):
+def validate_pinned_archive(
+    archive, destination, *, pin_bytes, maximum_bytes=MAXIMUM_BYTES, companion=None
+):
     """Freeze and verify offline Git sources against previously captured pin bytes."""
     from .local import _archive_tool
 
     expected = pinned_sources(pin_bytes)
-    companion = _archive_tool()
+    if companion is None:
+        companion = _archive_tool()
     encoded = json.dumps(list(expected.values()), separators=(",", ":")).encode()
     with staged_output(destination, prefix=".source-intake-") as staged:
         companion.verify()

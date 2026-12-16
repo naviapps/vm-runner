@@ -275,14 +275,18 @@ def read_tart_source_members(source: TartSourceArchive) -> dict:
 
 def export_source_git_pack(repository, destination, revision) -> str:
     """Publish a locally pinned shallow Git pack and return its verified SHA-256."""
-    env = {key: os.environ[key] for key in ("HOME", "TMPDIR") if key in os.environ}
-    env["PATH"] = "/usr/bin:/bin"
-    origin = Path(repository).resolve(strict=True)
-    return _export_source_git_pack(origin, destination, revision, env=env)
+    return _export_source_git_pack(repository, destination, revision)
 
 
-def _export_source_git_pack(origin, destination, revision, *, env, gh=None, cancel=None):
-    companion = _archive_tool()
+def _export_source_git_pack(
+    origin, destination, revision, *, env=None, gh=None, cancel=None, companion=None
+):
+    if env is None:
+        env = {key: os.environ[key] for key in ("HOME", "TMPDIR") if key in os.environ}
+        env["PATH"] = "/usr/bin:/bin"
+    if gh is None:
+        origin = Path(origin).resolve(strict=True)
+    companion = _archive_tool() if companion is None else companion
     cancel = threading.Event() if cancel is None else cancel
     # A cancelled process group cannot remove its own scratch directory.
     with staged_output(Path(destination), prefix=".source-git-pack-") as pending:

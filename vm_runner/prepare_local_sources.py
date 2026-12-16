@@ -8,28 +8,30 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
-from .local import export_source_git_pack
+from .local import _archive_tool, _export_source_git_pack
 from .sources import _write_archive, pinned_sources, read_pins
 from .workspace_source import _identity
 
 
-def _pack_repository(local, source, destination):
+def _pack_repository(local, source, destination, *, companion):
     try:
-        return export_source_git_pack(local, destination, source["revision"])
+        return _export_source_git_pack(local, destination, source["revision"], companion=companion)
     except ValueError as error:
         raise ValueError(
             f"Cannot export the pinned local commit for {source['url']}: {error}"
         ) from error
 
 
-def _pack(expected, local_repositories, pending, *, maximum_bytes):
+def _pack(expected, local_repositories, pending, *, maximum_bytes, companion):
     def packs():
         for index, (url, source) in enumerate(sorted(expected.items())):
             path = pending.parent / f"{index}.pack"
-            verified = _pack_repository(local_repositories[url], source, path)
+            verified = _pack_repository(local_repositories[url], source, path, companion=companion)
             yield source, path, verified
 
-    return _write_archive(pending, packs(), maximum_bytes=maximum_bytes, offline=True)
+    return _write_archive(
+        pending, packs(), companion=companion, maximum_bytes=maximum_bytes, offline=True
+    )
 
 
 def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=MAXIMUM_BYTES):
@@ -86,13 +88,16 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
         for path in (workspace, *local.values())
     ):
         raise ValueError("Source archive output must be outside the workspace and dependencies")
-    pins = read_pins(workspace, source_manifest)
+    companion = _archive_tool()
+    pins = read_pins(workspace, source_manifest, companion=companion)
     expected = pinned_sources(pins)
     if local.keys() != expected.keys():
         raise ValueError("Local repositories must match the source manifest exactly")
     with ExitStack() as opened:
         with staged_output(output, prefix=".local-sources-") as pending:
-            receipt = _pack(expected, local, pending, maximum_bytes=maximum_bytes)
+            receipt = _pack(
+                expected, local, pending, maximum_bytes=maximum_bytes, companion=companion
+            )
             flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
             stream = opened.enter_context(os.fdopen(os.open(pending, flags), "rb", buffering=0))
             initial = os.fstat(stream.fileno())
@@ -103,7 +108,7 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
             if (size, digest) != (receipt["bytes"], receipt["sha256"]):
                 raise ValueError("Source archive changed after writing")
             stream.seek(0)
-            if read_pins(workspace, source_manifest) != pins:
+            if read_pins(workspace, source_manifest, companion=companion) != pins:
                 raise ValueError("Workspace pins changed while preparing offline sources")
             if size != initial.st_size or _identity(pending.lstat()) != _identity(initial):
                 raise ValueError("Source archive changed while preparing offline sources")

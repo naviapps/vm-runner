@@ -253,6 +253,7 @@ def verify_workspace(
                 source_archive,
                 pin_bytes=pin_bytes,
                 maximum_bytes=maximum_bytes,
+                companion=companion,
             )
             if windows:
                 # The verified copy is private. Keep the same read-only inode
