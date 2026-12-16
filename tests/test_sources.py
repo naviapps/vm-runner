@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -22,9 +23,9 @@ from vm_runner.local import _export_source_git_pack
 from vm_runner.sources import (
     _write_archive,
     pack_source,
-    pinned_sources,
     prepared,
     validate_archive,
+    validate_pinned_archive,
 )
 
 
@@ -197,33 +198,30 @@ class SourcesTests(unittest.TestCase):
                 export.assert_not_called()
                 self.assertEqual(list(root.iterdir()), [])
 
-    def test_local_manifest_keeps_same_repository_path_on_different_hosts_distinct(self):
-        pins = {
-            "https://git.example.org/group/team/library": "a" * 40,
-            "https://source.example.org:8443/group/team/library": "b" * 40,
-        }
-        self.assertEqual(
-            pinned_sources(json.dumps(pins)),
-            {
-                url: {"repository": url, "revision": revision, "url": url}
-                for url, revision in pins.items()
-            },
-        )
-
     def test_manifest_requires_plain_canonical_https_urls(self):
-        for invalid in (
-            "test/source",
-            "http://git.example.org/project",
-            "https://operator@git.example.org/project",
-            "https://git.example.org/project?rev=main",
-            "https://git.example.org/project#branch",
-            "https://Git.Example.Org/project",
-            "https://git.example.org/a/../project",
-            "https://git.example.org/./project",
-            "https://git.example.org/pro\tject",
-        ):
-            with self.subTest(url=invalid), self.assertRaises(ValueError):
-                pinned_sources(json.dumps({invalid: "a" * 40}))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive, destination = root / "source.zip", root / "offline.zip"
+            archive.touch()
+            for invalid in (
+                "test/source",
+                "http://git.example.org/project",
+                "https://operator@git.example.org/project",
+                "https://git.example.org/project?rev=main",
+                "https://git.example.org/project#branch",
+                "https://Git.Example.Org/project",
+                "https://git.example.org/a/../project",
+                "https://git.example.org/./project",
+                "https://git.example.org/pro\tject",
+            ):
+                with (
+                    self.subTest(url=invalid),
+                    self.assertRaisesRegex(ValueError, "must map HTTPS Git URLs"),
+                ):
+                    validate_pinned_archive(
+                        archive, destination, pin_bytes=json.dumps({invalid: "a" * 40}).encode()
+                    )
+            self.assertFalse(destination.exists())
 
     def test_actions_reject_unenrolled_urls_before_fetching_any_dependency(self):
         config = source_config({"test/source": {"id": 2}})
@@ -461,6 +459,82 @@ class SourcesTests(unittest.TestCase):
                         "Offline source archive: requires a readable regular file", result.stderr
                     )
                     self.assertFalse(frozen.exists())
+
+    def test_partial_offline_pin_count_times_out_with_an_inherited_pipe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive, destination = root / "source.zip", root / "offline.zip"
+            child_started = root / "child-started"
+            archive.touch()
+            companion = root / "companion"
+            program = root / "companion.py"
+            program.write_text(
+                "import subprocess, sys\n"
+                "from pathlib import Path\n"
+                "sys.stdin.buffer.read()\n"
+                "Path(sys.argv[3]).write_bytes(b'staged')\n"
+                "sys.stdout.buffer.write(b'\\x00\\x00')\n"
+                "sys.stdout.flush()\n"
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"Path({os.fspath(child_started)!r}).touch()\n"
+            )
+            companion.write_text(
+                f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B {shlex.quote(str(program))} "$@"\n'
+            )
+            companion.chmod(0o700)
+            with (
+                patch("vm_runner.sources.SOURCE_ZIP_TIMEOUT", 1.0),
+                self.assertRaises(subprocess.TimeoutExpired) as error,
+            ):
+                validate_pinned_archive(
+                    archive,
+                    destination,
+                    pin_bytes=json.dumps({SOURCE_URL: "a" * 40}).encode(),
+                    companion=Mock(path=companion),
+                )
+            self.assertEqual(error.exception.timeout, 1.0)
+            self.assertTrue(child_started.exists())
+            self.assertFalse(destination.exists())
+            self.assertFalse(list(root.glob(".source-intake-*")))
+
+    def test_offline_pin_count_allows_verification_past_the_initial_timeout(self):
+        pins = json.dumps({SOURCE_URL: "a" * 40}).encode()
+        content = b"verified archive"
+        receipt = {
+            "bytes": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "manifest": [{"url": SOURCE_URL, "revision": "a" * 40}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive, destination = root / "source.zip", root / "offline.zip"
+            archive.touch()
+
+            def spawn(command, *, stdout, **_options):
+                def communicate(*, input, timeout):
+                    if input is not None:
+                        self.assertEqual(input, pins)
+                        os.write(stdout.fileno(), (1).to_bytes(4, "big"))
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    Path(command[3]).write_bytes(content)
+                    os.write(stdout.fileno(), json.dumps(receipt).encode())
+                    return None, b""
+
+                process = Mock(returncode=0)
+                process.communicate.side_effect = communicate
+                return process
+
+            with (
+                patch("vm_runner.state.subprocess.Popen", side_effect=spawn),
+                patch("vm_runner.state.time.monotonic", side_effect=[10.0, 10.0, 311.0]),
+            ):
+                self.assertEqual(
+                    validate_pinned_archive(
+                        archive, destination, pin_bytes=pins, companion=Mock(path="companion")
+                    ),
+                    receipt,
+                )
+            self.assertEqual(destination.read_bytes(), content)
 
     def test_source_fetches_are_bounded_and_preserve_serial_checks_and_pin_order(self):
         pins = {f"test/source-{index}": "a" * 40 for index in (3, 1, 2, 0, 4)}

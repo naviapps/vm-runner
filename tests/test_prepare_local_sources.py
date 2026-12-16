@@ -375,6 +375,13 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                     ],
                     [(url, "Test/Tooling", self.revision)],
                 )
+                verified = validate_archive(
+                    self.root / f"{encoding}.zip",
+                    self.workspace,
+                    self.root / f"{encoding}.verified.zip",
+                    source_manifest=self.source_manifest,
+                )
+                self.assertEqual(verified, receipt)
 
     def test_companion_rejects_escaped_duplicate_pins_before_publishing(self):
         self.pin.write_text(
@@ -425,6 +432,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertEqual(self.git_metadata(), metadata)
         self.assertFalse(list(self.root.glob(".local-sources-*")))
         destination = self.root / "verified.zip"
+        # The archive's order belongs to the writer, independent of pin order.
+        self.pin.write_bytes(json.dumps(dict(reversed(locked.items()))).encode("utf-16"))
         verified = validate_archive(
             self.output, self.workspace, destination, source_manifest=self.source_manifest
         )

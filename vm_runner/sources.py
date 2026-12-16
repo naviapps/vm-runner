@@ -17,7 +17,6 @@ from urllib.parse import quote
 
 from .archive_paths import MAXIMUM_BYTES
 from .artifacts import staged_output
-from .git_pack import valid_source_url
 from .state import run_cancellable
 from .workspace_source import _safe_name
 
@@ -25,6 +24,8 @@ SOURCE_PACK_WORKERS = 4
 MAXIMUM_PIN_BYTES = 1024 * 1024
 # The response repeats each URL's repository name and includes its pack metadata.
 MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES = 4 * MAXIMUM_PIN_BYTES
+MAXIMUM_OFFLINE_RECEIPT_BYTES = 32 * 1024
+PIN_COUNT_BYTES = 4
 SOURCE_ZIP_TIMEOUT = 300
 
 
@@ -60,33 +61,6 @@ def read_pins(workspace, relative_path, *, companion=None):
         ["--capture-source-pins-v1", workspace, path.as_posix(), str(MAXIMUM_PIN_BYTES)],
         failure="Cannot capture source manifest",
     ).stdout
-
-
-def pinned_sources(data):
-    def unique_urls(entries):
-        pins = dict(entries)
-        if len(pins) != len(entries):
-            raise ValueError("Duplicate URL in source manifest")
-        return pins
-
-    pins = json.loads(data, object_pairs_hook=unique_urls)
-    if not isinstance(pins, dict) or not pins:
-        raise ValueError("Source manifest must map HTTPS Git URLs to immutable revisions")
-    result = {}
-    for url, revision in pins.items():
-        if (
-            not valid_source_url(url)
-            or not isinstance(revision, str)
-            or not re.fullmatch(r"[a-f0-9]{40}", revision)
-        ):
-            raise ValueError("Source manifest must map HTTPS Git URLs to immutable revisions")
-        # GitHub consumers identify the repository by its API name in retained receipts.
-        name = url.removeprefix("https://github.com/").removesuffix(".git")
-        repository = (
-            name if valid_repository(name) and url == f"https://github.com/{name}.git" else url
-        )
-        result[url] = {"repository": repository, "revision": revision, "url": url}
-    return result
 
 
 def pack_source(source, destination, *, cancel=None, gh="gh", companion=None):
@@ -300,25 +274,46 @@ def validate_pinned_archive(
     """Freeze and verify offline Git sources against previously captured pin bytes."""
     from .local import _archive_tool
 
-    expected = pinned_sources(pin_bytes)
     if companion is None:
         companion = _archive_tool()
-    encoded = json.dumps(list(expected.values()), separators=(",", ":")).encode()
-    with staged_output(destination, prefix=".source-intake-") as staged:
+    invalid = "Offline source archive: invalid capture receipt"
+    with (
+        staged_output(destination, prefix=".source-intake-") as staged,
+        tempfile.TemporaryFile(dir=staged.parent) as output,
+    ):
+        # A positional read cannot block on a partial frame or move the helper's write offset.
+        def pin_count():
+            encoded = os.pread(output.fileno(), PIN_COUNT_BYTES, 0)
+            if len(encoded) != PIN_COUNT_BYTES:
+                return None
+            count = int.from_bytes(encoded, "big")
+            # Each pin contains at least the 40 bytes of its Git revision.
+            if not 0 < count <= len(pin_bytes) // 40:
+                raise ValueError(invalid)
+            return count
+
+        def verification_timeout():
+            if (count := pin_count()) is not None:
+                # Allow one ZIP copy and up to one extraction and five Git checks per pack.
+                return SOURCE_ZIP_TIMEOUT * (1 + 2 * count)
+            return None
+
         companion.verify()
         result = run_cancellable(
             [
                 companion.path,
-                "--verify-offline-source-zip-v1",
+                "--verify-offline-source-zip-v2",
                 Path(archive).resolve(strict=True),
                 staged,
                 str(maximum_bytes),
             ],
             threading.Event(),
-            input=encoded,
-            # Allow one ZIP copy and up to one extraction and five Git checks per pack.
-            timeout=SOURCE_ZIP_TIMEOUT * (1 + 2 * len(expected)),
+            input=pin_bytes,
+            stdout=output,
+            timeout=SOURCE_ZIP_TIMEOUT,
+            extend_timeout=verification_timeout,
             cancel_message="Offline source archive verification cancelled",
+            kill_group_on_failure=True,
         )
         companion.verify()
         if result.returncode:
@@ -326,7 +321,14 @@ def validate_pinned_archive(
                 result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
             )
             raise ValueError(diagnostic or "Offline source archive verification failed")
-        receipt = json.loads(result.stdout)
+        encoded = os.pread(output.fileno(), MAXIMUM_OFFLINE_RECEIPT_BYTES + 1, PIN_COUNT_BYTES)
+        count = pin_count()
+        if count is None or len(encoded) > MAXIMUM_OFFLINE_RECEIPT_BYTES:
+            raise ValueError(invalid)
+        try:
+            receipt = json.loads(encoded)
+        except ValueError as error:
+            raise ValueError(invalid) from error
         if (
             not isinstance(receipt, dict)
             or type(size := receipt.get("bytes")) is not int
@@ -335,6 +337,7 @@ def validate_pinned_archive(
             or not isinstance(digest := receipt.get("sha256"), str)
             or re.fullmatch(r"[0-9a-f]{64}", digest) is None
             or not isinstance(receipt.get("manifest"), list)
+            or len(receipt["manifest"]) != count
         ):
-            raise ValueError("Offline source archive: invalid capture receipt")
+            raise ValueError(invalid)
     return receipt

@@ -43,8 +43,7 @@ struct Pack {
     sha256: String,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 struct Pin {
     repository: String,
     revision: String,
@@ -306,24 +305,12 @@ fn read_manifest(archive: &mut ZipArchive<BufReader<File>>, limit: u64) -> Resul
     Ok(manifest)
 }
 
-fn match_pins(manifest: &[Pack], input: impl Read) -> Result<()> {
-    // Compact identities are smaller than the full manifest, which also includes pack digests.
-    let mut encoded = Vec::new();
-    input
-        .take(MAXIMUM_MANIFEST_BYTES + 1)
-        .read_to_end(&mut encoded)?;
-    if encoded.len() as u64 > MAXIMUM_MANIFEST_BYTES {
-        return Err("Source manifest differs from captured pins".into());
-    }
-    let mut expected = HashMap::new();
-    for pin in serde_json::from_slice::<Vec<Pin>>(&encoded)? {
-        if expected
-            .insert(pin.url, (pin.repository, pin.revision))
-            .is_some()
-        {
-            return Err("Source manifest differs from captured pins".into());
-        }
-    }
+fn match_pins(manifest: &[Pack], pins: Vec<Pin>) -> Result<()> {
+    // The pin reader already rejected duplicate URLs.
+    let mut expected: HashMap<_, _> = pins
+        .into_iter()
+        .map(|pin| (pin.url, (pin.repository, pin.revision)))
+        .collect();
     for item in manifest {
         if expected
             .remove(&item.url)
@@ -616,8 +603,23 @@ pub(crate) fn verify_offline(
     source: &Path,
     staged: &Path,
     limit: u64,
-    pins: impl Read,
+    input: impl Read,
+    output: &mut impl Write,
 ) -> Result<Value> {
+    let mut pin_bytes = Vec::new();
+    input
+        .take((MAXIMUM_PIN_BYTES + 1) as u64)
+        .read_to_end(&mut pin_bytes)?;
+    if pin_bytes.len() > MAXIMUM_PIN_BYTES {
+        return Err("Source manifest exceeds size limit".into());
+    }
+    let pins = pins::read(&pin_bytes, None)?;
+    if pins.len() >= MAXIMUM_ZIP_ENTRIES {
+        return Err("Source archive has too many entries".into());
+    }
+    output.write_all(&u32::try_from(pins.len())?.to_be_bytes())?;
+    output.flush()?;
+
     let parent = staged
         .parent()
         .ok_or("Expected a source staging directory")?;

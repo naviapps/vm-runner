@@ -201,7 +201,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("22");
+            println!("23");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -418,11 +418,11 @@ fn run() -> Check<()> {
             writeln!(io::stderr().lock(), "{receipt}")?;
             return Ok(());
         }
-        Some("--verify-offline-source-zip-v1") => {
+        Some("--verify-offline-source-zip-v2") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [source, staged, limit] = args.as_slice() else {
                 return Err(
-                    "--verify-offline-source-zip-v1 requires SOURCE STAGED MAXIMUM_BYTES".into(),
+                    "--verify-offline-source-zip-v2 requires SOURCE STAGED MAXIMUM_BYTES".into(),
                 );
             };
             let limit = limit
@@ -430,13 +430,14 @@ fn run() -> Check<()> {
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|limit| *limit > 0)
                 .ok_or("Invalid source ZIP size limit")?;
+            let mut output = BufWriter::new(io::stdout().lock());
             let receipt = archive::sources::verify_offline(
                 Path::new(source),
                 Path::new(staged),
                 limit,
                 io::stdin().lock(),
+                &mut output,
             )?;
-            let mut output = BufWriter::new(io::stdout().lock());
             serde_json::to_writer(&mut output, &receipt)?;
             output.flush()?;
             return Ok(());
