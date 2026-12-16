@@ -6,19 +6,22 @@ import os
 import re
 import select
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote
 
 from .archive_paths import MAXIMUM_BYTES
 from .artifacts import staged_output
 from .state import run_cancellable
-from .workspace_source import _safe_name
+from .workspace_source import _identity, _safe_name
 
 SOURCE_PACK_WORKERS = 4
 MAXIMUM_PIN_BYTES = 1024 * 1024
@@ -275,15 +278,54 @@ def validate_pinned_archive(
     archive, destination, *, pin_bytes, maximum_bytes=MAXIMUM_BYTES, companion=None
 ):
     """Freeze and verify offline Git sources against previously captured pin bytes."""
+    with (
+        staged_output(destination, prefix=".source-intake-") as staged,
+        _verified_pinned_archive(archive, staged, pin_bytes, maximum_bytes, companion) as verified,
+    ):
+        return verified.receipt
+
+
+@dataclass(frozen=True)
+class VerifiedOfflineArchive:
+    """The private file whose contents were verified by the offline ZIP helper."""
+
+    path: Path
+    stream: BinaryIO
+    receipt: dict
+    identity: tuple[int, ...]
+
+    def verify(self):
+        changed = "Offline source archive: verified snapshot changed"
+        try:
+            descriptor = _identity(os.fstat(self.stream.fileno()))
+            named = _identity(self.path.lstat())
+        except OSError as error:
+            raise ValueError(changed) from error
+        if descriptor != self.identity or named != self.identity:
+            raise ValueError(changed)
+
+
+@contextmanager
+def capture_pinned_archive(
+    archive, directory, *, pin_bytes, maximum_bytes=MAXIMUM_BYTES, companion=None
+):
+    """Keep the verified ZIP private from capture through upload."""
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".source-intake-") as private:
+        staged = Path(private) / "sources.zip"
+        with _verified_pinned_archive(
+            archive, staged, pin_bytes, maximum_bytes, companion
+        ) as verified:
+            yield verified
+
+
+@contextmanager
+def _verified_pinned_archive(archive, staged, pin_bytes, maximum_bytes, companion):
     from .local import _archive_tool
 
     if companion is None:
         companion = _archive_tool()
     invalid = "Offline source archive: invalid capture receipt"
-    with (
-        staged_output(destination, prefix=".source-intake-") as staged,
-        tempfile.TemporaryFile(dir=staged.parent) as output,
-    ):
+    with tempfile.TemporaryFile(dir=staged.parent) as output:
         # A positional read cannot block on a partial frame or move the helper's write offset.
         def pin_count():
             encoded = os.pread(output.fileno(), PIN_COUNT_BYTES, 0)
@@ -332,15 +374,26 @@ def validate_pinned_archive(
             receipt = json.loads(encoded)
         except ValueError as error:
             raise ValueError(invalid) from error
-        if (
-            not isinstance(receipt, dict)
-            or type(size := receipt.get("bytes")) is not int
-            or not 0 < size <= maximum_bytes
-            or staged.stat().st_size != size
-            or not isinstance(digest := receipt.get("sha256"), str)
-            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-            or not isinstance(receipt.get("manifest"), list)
-            or len(receipt["manifest"]) != count
-        ):
-            raise ValueError(invalid)
-    return receipt
+    if (
+        not isinstance(receipt, dict)
+        or type(size := receipt.get("bytes")) is not int
+        or not 0 < size <= maximum_bytes
+        or not isinstance(digest := receipt.get("sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        or not isinstance(receipt.get("manifest"), list)
+        or len(receipt["manifest"]) != count
+        or not isinstance(identity := receipt.pop("stagedIdentity", None), list)
+        or len(identity) != 6
+        or any(type(value) is not int for value in identity)
+        or identity[2:4] != [stat.S_IFREG | stat.S_IRUSR, size]
+    ):
+        raise ValueError(invalid)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        descriptor = os.open(staged, flags)
+    except OSError as error:
+        raise ValueError("Offline source archive: verified snapshot changed") from error
+    with os.fdopen(descriptor, "rb", buffering=0) as stream:
+        verified = VerifiedOfflineArchive(staged, stream, receipt, tuple(identity))
+        verified.verify()
+        yield verified

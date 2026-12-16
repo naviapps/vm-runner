@@ -8,7 +8,8 @@ use super::workspace_git::{fetch_source, offline_query};
 use super::writer::ZipWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file,
-    capture_pins, file_identity, hex_digest, open_directory, open_member, visit_windows_zip,
+    capture_pins, file_identity, hex_digest, open_directory, open_member, stat_identity,
+    visit_windows_zip,
 };
 use crate::receipt::lower_hex;
 use crate::source_git_pack::{self, BRANCH_REF};
@@ -602,10 +603,8 @@ pub(crate) fn verify_offline(
         .parent()
         .ok_or("Expected a source staging directory")?;
     let directory = private_directory(parent)?;
-    let mut sealed = new_private_file(
-        &directory,
-        staged.file_name().ok_or("Expected a source ZIP name")?,
-    )?;
+    let name = staged.file_name().ok_or("Expected a source ZIP name")?;
+    let mut sealed = new_private_file(&directory, name)?;
     let mut receipt = capture_file(source, limit, &mut sealed).map_err(|error| {
         let text = error.to_string();
         format!(
@@ -614,9 +613,31 @@ pub(crate) fn verify_offline(
         )
     })?;
     fchmod(&sealed, Mode::RUSR)?;
-    if sealed.metadata()?.len() == 0 {
+    let captured = fstat(&sealed)?;
+    if captured.st_size == 0 {
         return Err("Expected an ordinary source ZIP".into());
     }
+    const CHANGED: &str = "Staged source archive changed during Git verification";
+    if FileType::from_raw_mode(captured.st_mode) != FileType::RegularFile
+        || Mode::from_raw_mode(captured.st_mode) != Mode::RUSR
+        || captured.st_uid != rustix::process::geteuid().as_raw()
+        || captured.st_nlink != 1
+        || receipt["bytes"].as_u64() != Some(u64::try_from(captured.st_size)?)
+    {
+        return Err(CHANGED.into());
+    }
+    let recheck = |file: &File| -> Result<()> {
+        require_directory_identity(parent, &directory)?;
+        let current = fstat(file)?;
+        let named = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
+        if stat_identity(&current) != stat_identity(&captured)
+            || stat_identity(&named) != stat_identity(&captured)
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    };
+    recheck(&sealed)?;
     sealed.rewind()?;
     let mut archive = ZipArchive::new(BufReader::new(sealed)).map_err(invalid)?;
     let (manifest, encoded) = read_manifest(&mut archive, limit, MAXIMUM_MANIFEST_BYTES)?;
@@ -633,6 +654,17 @@ pub(crate) fn verify_offline(
         fs::remove_dir_all(&mirror)?;
         result?;
     }
+    recheck(&archive.into_inner().into_inner())?;
+    let nanoseconds =
+        |seconds: i128, fraction: i128| i64::try_from(seconds * 1_000_000_000 + fraction);
+    receipt["stagedIdentity"] = json!([
+        captured.st_dev,
+        captured.st_ino,
+        captured.st_mode,
+        captured.st_size,
+        nanoseconds(captured.st_mtime.into(), captured.st_mtime_nsec.into())?,
+        nanoseconds(captured.st_ctime.into(), captured.st_ctime_nsec.into())?,
+    ]);
     receipt["manifest"] = serde_json::to_value(manifest)?;
     receipt["manifestSHA256"] = json!(hex_digest(&Sha256::digest(&encoded)));
     Ok(receipt)

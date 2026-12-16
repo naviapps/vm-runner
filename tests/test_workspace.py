@@ -94,15 +94,17 @@ class WorkspaceTests(unittest.TestCase):
         test = self
 
         @contextmanager
-        def bind_tart_sources(archive, receipt, *, os_major):
+        def bind_tart_sources(archive, receipt, *, os_major, captured, companion):
             self.assertEqual(os_major, 26)
-            with archive.open("rb") as stream:
-                yield SimpleNamespace(
-                    stream=stream,
-                    size=receipt["bytes"],
-                    sha256=receipt["sha256"],
-                    helper_sha256="f" * 64,
-                )
+            self.assertEqual(archive, captured.path)
+            self.assertEqual(receipt, captured.receipt)
+            captured.verify()
+            yield SimpleNamespace(
+                stream=captured.stream,
+                size=receipt["bytes"],
+                sha256=receipt["sha256"],
+                helper_sha256="f" * 64,
+            )
 
         self.enterContext(
             patch("vm_runner.workspace.prepare_tart_source_install", bind_tart_sources)
@@ -779,13 +781,13 @@ class WorkspaceTests(unittest.TestCase):
     def test_source_validation_uses_captured_pin_bytes_and_freezes_archive_before_execution(self):
         archive, _, _ = self.source_archive()
         original = archive.read_bytes()
-        validate = workspace.validate_pinned_archive
+        capture = workspace.capture_pinned_archive
 
-        def validate_captured(*args, **kwargs):
+        def capture_with_changed_pins(*args, **kwargs):
             (self.source / "source-pins.json").write_text(
                 '{"https://forge.example.test/team/tooling.git":"main"}'
             )
-            return validate(*args, **kwargs)
+            return capture(*args, **kwargs)
 
         execute = self.execution.side_effect
 
@@ -794,7 +796,9 @@ class WorkspaceTests(unittest.TestCase):
             return execute(*args, **kwargs)
 
         self.execution.side_effect = execute_frozen
-        with patch.object(workspace, "validate_pinned_archive", side_effect=validate_captured):
+        with patch.object(
+            workspace, "capture_pinned_archive", side_effect=capture_with_changed_pins
+        ):
             _, receipt = self.verify(sources=archive, source_manifest="source-pins.json")
         self.assertEqual(receipt["exitCode"], 0)
         self.assertEqual(self.source_installs[0][1], original)

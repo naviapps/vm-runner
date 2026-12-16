@@ -218,6 +218,8 @@ to send the verified file directly. The saved ZIP remains available afterward.
 
 Pass the archive and the same pin file together before `--`. Direct execution uses
 local mirrors without injecting credentials or fetching private dependencies.
+It retains the host-verified ZIP through transfer. The guest checks its length
+and checksum before creating any mirrors.
 
 ```sh
 vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \

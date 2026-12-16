@@ -7,7 +7,7 @@ import stat
 import struct
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -151,7 +151,7 @@ class _TartSourceInstall:
 
 
 @contextmanager
-def prepare_tart_source_install(archive, receipt, *, os_major):
+def prepare_tart_source_install(archive, receipt, *, os_major, captured=None, companion=None):
     """Bind the ZIP and freeze the exact reviewed companion before the VM starts."""
     from .local import _archive_tool
 
@@ -165,17 +165,29 @@ def prepare_tart_source_install(archive, receipt, *, os_major):
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
     ):
         raise ValueError(invalid)
-    companion = _archive_tool()
+    if companion is None:
+        companion = _archive_tool()
+    if captured is None:
+        source = _open_source_file(path)
+    else:
+        if captured.path != path or captured.receipt != receipt:
+            raise ValueError(invalid)
+        captured.verify()
+        source = nullcontext(captured.stream)
     # Tart inherits each descriptor's actual offset, including after a retry.
-    with tempfile.TemporaryFile(buffering=0) as helper, _open_source_file(path) as stream:
-        before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_size != size:
-            raise ValueError(invalid)
-        if copy_with_digest(stream, None, maximum_bytes=size, overflow_message=invalid) != (
-            size,
-            digest,
-        ):
-            raise ValueError(invalid)
+    with source as stream, tempfile.TemporaryFile(buffering=0) as helper:
+        if captured is None:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size != size:
+                raise ValueError(invalid)
+            if copy_with_digest(stream, None, maximum_bytes=size, overflow_message=invalid) != (
+                size,
+                digest,
+            ):
+                raise ValueError(invalid)
+            identity = _identity(before)
+        else:
+            identity = captured.identity
         with _open_source_file(companion.path) as executable:
             executable_info = os.fstat(executable.fileno())
             if not stat.S_ISREG(executable_info.st_mode):
@@ -187,9 +199,7 @@ def prepare_tart_source_install(archive, receipt, *, os_major):
             raise ValueError("VM Runner archive executable changed during Tart source preflight")
         helper.seek(0)
         _require_mac_arm64_source_helper(helper, helper_size, os_major)
-        prepared = _TartSourceInstall(
-            path, stream, _identity(before), size, digest, helper, helper_digest
-        )
+        prepared = _TartSourceInstall(path, stream, identity, size, digest, helper, helper_digest)
         prepared.verify()
         yield prepared
 

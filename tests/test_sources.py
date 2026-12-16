@@ -17,16 +17,19 @@ from unittest.mock import Mock, patch
 from tests._git_fixtures import git_line as fixture_git
 from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import receipt_binary
+from vm_runner import sources as source_inputs
 from vm_runner.config import load
 from vm_runner.local import _export_source_git_pack
 from vm_runner.sources import (
     _write_archive,
+    capture_pinned_archive,
     pack_source,
     prepared,
     validate_archive,
     validate_pinned_archive,
 )
 from vm_runner.windows_guest_files import MAXIMUM_RECORD_BYTES
+from vm_runner.workspace_source import _identity
 
 
 def prepare(config, repository, head, github, directory):
@@ -418,6 +421,49 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(fixture_git(mirror, "rev-list", "--all"), revision)
             self.assertNotIn("credential", (mirror / "config").read_text())
 
+            original = archive.read_bytes()
+            with capture_pinned_archive(archive, root, pin_bytes=content) as capture:
+                self.assertEqual(capture.path.name, "sources.zip")
+                self.assertEqual(capture.path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(capture.path.stat().st_mode & 0o777, 0o400)
+                self.assertFalse(capture.stream.writable())
+                self.assertEqual(capture.receipt, validated)
+                archive.write_bytes(b"caller ZIP replaced after capture")
+                capture.verify()
+                self.assertEqual(capture.stream.read(), original)
+
+                replacement = capture.path.with_suffix(".replacement")
+                replacement.write_bytes(original)
+                replacement.chmod(0o400)
+                replacement.replace(capture.path)
+                with self.assertRaisesRegex(ValueError, "verified snapshot changed"):
+                    capture.verify()
+            self.assertTrue(capture.stream.closed)
+            self.assertFalse(capture.path.parent.exists())
+
+            archive.write_bytes(original)
+            run = source_inputs.run_cancellable
+
+            def rewrite_after_verification(command, *args, **kwargs):
+                result = run(command, *args, **kwargs)
+                staged = Path(command[3])
+                info = staged.stat()
+                staged.chmod(0o600)
+                staged.write_bytes(b"X" + original[1:])
+                os.utime(staged, ns=(info.st_atime_ns, info.st_mtime_ns))
+                staged.chmod(0o400)
+                return result
+
+            with (
+                patch.object(
+                    source_inputs, "run_cancellable", side_effect=rewrite_after_verification
+                ),
+                self.assertRaisesRegex(ValueError, "verified snapshot changed"),
+                capture_pinned_archive(archive, root, pin_bytes=content),
+            ):
+                self.fail("Modified ZIP was accepted")
+            self.assertFalse(list(root.glob(".source-intake-*")))
+
     def test_offline_source_archive_refuses_nonregular_inputs_without_blocking(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -503,8 +549,11 @@ class SourcesTests(unittest.TestCase):
                         self.assertEqual(input, pins)
                         os.write(stdout.fileno(), (1).to_bytes(4, "big"))
                         raise subprocess.TimeoutExpired(command, timeout)
-                    Path(command[3]).write_bytes(content)
-                    os.write(stdout.fileno(), json.dumps(receipt).encode())
+                    staged = Path(command[3])
+                    staged.write_bytes(content)
+                    staged.chmod(0o400)
+                    response = receipt | {"stagedIdentity": _identity(staged.stat())}
+                    os.write(stdout.fileno(), json.dumps(response).encode())
                     return None, b""
 
                 process = Mock(returncode=0)

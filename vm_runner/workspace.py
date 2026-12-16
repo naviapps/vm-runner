@@ -28,9 +28,10 @@ from .guest_environment import (
 )
 from .local_windows import _ValidatedSource, _VerifiedGitSources
 from .parallels import prepare_windows_source_helper
-from .sources import manifest_path, validate_pinned_archive
+from .sources import capture_pinned_archive, manifest_path
 from .tart import Tart, prepare_tart_source_install
 from .vm import DEFAULT_JOB_TIMEOUT
+from .workspace_source import _identity
 
 MAXIMUM_COMMAND_TIMEOUT = 86400
 SOURCE_BYTES_RANGE = f"1..{MAXIMUM_BYTES} bytes ({MAXIMUM_BYTES // (1024 * 1024)} MiB maximum)"
@@ -101,6 +102,28 @@ def _payload(root, archive_file, maximum_bytes, request, archive_format, compani
         raise ValueError("Source archive exceeds size limit")
     archive_file.seek(0)
     return provenance, pin_bytes
+
+
+def _unlink_windows_sources(source):
+    source.verify()
+    source.path.unlink()
+    before = os.fstat(source.stream.fileno())
+    identity = _identity(before)
+    # Removing the private name changes ctime but must preserve the file and its contents.
+    if before.st_nlink or identity[:-1] != source.identity[:-1]:
+        raise ValueError("Verified Windows source archive changed during detachment")
+
+    def verify():
+        if _identity(os.fstat(source.stream.fileno())) != identity:
+            raise ValueError("Verified Windows source archive changed before upload")
+
+    return _VerifiedGitSources(
+        source.stream,
+        source.receipt["bytes"],
+        source.receipt["sha256"],
+        verify,
+        manifest_sha256=source.receipt["manifestSHA256"],
+    )
 
 
 def verify_workspace(
@@ -249,34 +272,32 @@ def verify_workspace(
         }
         if command_input is not None:
             context["commandInput"] = command_input
-        source_archive = staging / "sources.zip"
         source_options = {}
         if sources is not None:
-            verified = context["sources"] = validate_pinned_archive(
-                sources,
-                source_archive,
-                pin_bytes=pin_bytes,
-                maximum_bytes=maximum_bytes,
-                companion=companion,
+            captured_sources = resources.enter_context(
+                capture_pinned_archive(
+                    sources,
+                    staging,
+                    pin_bytes=pin_bytes,
+                    maximum_bytes=maximum_bytes,
+                    companion=companion,
+                )
             )
+            source_archive = captured_sources.path
+            verified = context["sources"] = captured_sources.receipt
             if windows:
                 helper = prepare_windows_source_helper(config["host"])
                 source_options["source_helper"] = helper
                 context["sourceHelperSHA256"] = helper.sha256
-                # The verified copy is private. Keep the same read-only inode
-                # until upload finishes without staging a second archive.
-                stream = resources.enter_context(source_archive.open("rb"))
-                source_archive.unlink()
-                source_options["verified_archive"] = _VerifiedGitSources(
-                    stream,
-                    verified["bytes"],
-                    verified["sha256"],
-                    manifest_sha256=verified["manifestSHA256"],
-                )
+                source_options["verified_archive"] = _unlink_windows_sources(captured_sources)
             else:
                 snapshot = resources.enter_context(
                     prepare_tart_source_install(
-                        source_archive, verified, os_major=selected["os_major"]
+                        source_archive,
+                        verified,
+                        os_major=selected["os_major"],
+                        captured=captured_sources,
+                        companion=companion,
                     )
                 )
                 source_options["verified_archive"] = snapshot

@@ -335,6 +335,20 @@ fn tart_installs_the_exact_verified_offline_manifest() {
         let receipt: Value = serde_json::from_slice(&captured.stdout[4..]).unwrap();
         assert_eq!(receipt["manifest"], manifest, "{name}");
         assert_eq!(receipt["manifestSHA256"], sha256(&encoded), "{name}");
+        let staged = verified.symlink_metadata().unwrap();
+        assert_eq!(staged.mode() & 0o777, 0o400, "{name}");
+        assert_eq!(
+            receipt["stagedIdentity"],
+            json!([
+                staged.dev(),
+                staged.ino(),
+                staged.mode(),
+                staged.len(),
+                staged.mtime() * 1_000_000_000 + staged.mtime_nsec(),
+                staged.ctime() * 1_000_000_000 + staged.ctime_nsec(),
+            ]),
+            "{name}"
+        );
         let installed = fixture.install_tart(
             &job,
             &fs::read(verified).unwrap(),
