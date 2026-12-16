@@ -13,16 +13,18 @@ import zipfile
 from pathlib import Path, PureWindowsPath
 from unittest.mock import Mock, patch
 
-from tests._parallels_fixtures import guest_inspection, sealed_policy
+from tests._parallels_fixtures import guest_inspection, sealed_policy, windows_source_helper_fixture
 from tests._receipt_fixture import receipt_binary
 from vm_runner import windows_input_desktop, windows_local_guest, windows_runner_guest
 from vm_runner.local_windows import _ValidatedSource, prepare_owned_source_archive
 from vm_runner.parallels import (
+    SOURCE_PACK_HELPER,
     STOP_OBSERVATION_SECONDS,
     STOP_PROBE_SECONDS,
     Parallels,
     WindowsRunner,
     invocation,
+    prepare_windows_source_helper,
     runner_source,
     script_frame,
     validate_machine,
@@ -610,6 +612,9 @@ class ParallelsTests(unittest.TestCase):
         self.vm.is_running = Mock(return_value=True)
         root = Path(self.temporary.name).resolve() / "guest"
         self.guest_path = lambda value: root.joinpath(*PureWindowsPath(value).parts[1:])
+        git_path = self.guest_path(self.profile["git"])
+        git_path.parent.mkdir(parents=True)
+        git_path.touch()
         self.runner_directory = r"C:\work\vm-runner-job"
         self.guest_path(self.runner_directory).mkdir(parents=True)
         data = os.urandom(size)
@@ -634,14 +639,26 @@ class ParallelsTests(unittest.TestCase):
         self.source_calls, self.restored_mirrors = [], []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
+        helper_path = Path(self.temporary.name) / SOURCE_PACK_HELPER
+        self.vm.host.update(windows_source_helper_fixture(helper_path))
+        self.helper = prepare_windows_source_helper(self.vm.host)
+        self.guest_helper = None
+        helper_path.write_bytes(b"different host executable after preflight")
 
-        def git(command, **options):
-            self.assertNotIn("GH_TOKEN", options["env"])
-            self.assertIn("rev-parse", command)
-            return Mock(returncode=0, stdout=self.source_revision.encode())
-
-        def restore(_git, stream, mirror, revision):
-            # Random bytes exercise the chunk boundary independently of Git pack format.
+        def run(command, **options):
+            if Path(command[0]) == git_path:
+                self.assertNotIn("GH_TOKEN", options["env"])
+                self.assertIn("rev-parse", command)
+                return Mock(returncode=0, stdout=self.source_revision.encode())
+            self.assertEqual(Path(command[0]), self.guest_helper)
+            self.assertEqual(command[1], "--prepare-source-git-pack-windows-v1")
+            self.assertEqual(Path(command[2]), git_path)
+            mirror = Path(command[3])
+            revision = command[4]
+            self.assertEqual(command[5], hashlib.sha256(data).hexdigest())
+            self.assertEqual(int(command[6]), len(data))
+            self.assertGreater(int(command[7]), 0)
+            stream = options["stdin"]
             self.assertEqual(stream.tell(), 0)
             self.assertEqual(
                 hashlib.file_digest(stream, "sha256").digest(), hashlib.sha256(data).digest()
@@ -650,14 +667,32 @@ class ParallelsTests(unittest.TestCase):
             mirror.mkdir()
             (mirror / "shallow").write_text(revision + "\n")
             self.restored_mirrors.append(mirror)
+            return Mock(returncode=0, stdout=b"")
 
         def transport(script, **options):
             if "input" not in options:  # Private ACL setup, no command payload.
+                if "{'complete'}" in script:
+                    if self.guest_helper and self.guest_helper.read_bytes() == self.helper.program:
+                        return Mock(stdout=b"complete\r\n")
+                return Mock(stdout=b"")
+            if "Windows source helper requires an unused private transfer path" in script:
+                self.source_calls.append(("source-helper", {}, options))
+                extract = [value for action, value, _ in self.source_calls if action == "extract"]
+                self.assertEqual(len(extract), 1)
+                work = Path(extract[0]["archive"]).parent
+                self.assertIn("CreateNew", script)
+                self.assertIn("Get-FileHash", script)
+                self.assertIn(self.helper.sha256, script)
+                self.guest_helper = work / SOURCE_PACK_HELPER
+                self.assertFalse(self.guest_helper.exists())
+                payload = base64.b64decode(options["input"], validate=True)
+                self.assertEqual(payload, self.helper.program)
+                self.guest_helper.write_bytes(payload)
                 return Mock(stdout=b"")
             value = json.loads(options["input"])
             action = value["action"]
             self.source_calls.append((action, value, options))
-            for key in ("directory", "work", "workspace", "archive"):
+            for key in ("directory", "work", "workspace", "archive", "sourceHelper"):
                 if key in value:
                     value[key] = str(self.guest_path(value[key]))
             if action == "initialize":
@@ -681,10 +716,8 @@ class ParallelsTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(255, ["dropped-source-setup"])
             if self.setup_pending:
                 return Mock(stdout=b'{"pending":true}')
-            with (
-                patch.object(windows_runner_guest.subprocess, "run", side_effect=git),
-                patch.object(windows_runner_guest, "restore_git_pack", side_effect=restore),
-            ):
+            value["git"] = str(git_path)
+            with patch.object(windows_runner_guest.subprocess, "run", side_effect=run):
                 result = windows_runner_guest.prepare_sources(value)
             if self.drop_setup:
                 self.drop_setup = False
@@ -694,12 +727,32 @@ class ParallelsTests(unittest.TestCase):
         self.vm.powershell = Mock(side_effect=transport)
         return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
+    def install_sources(self, directory, archive, digest, log, **options):
+        self.vm.install_sources(
+            directory, archive, digest, log, source_helper=self.helper, **options
+        )
+
+    def test_source_helper_must_have_the_reviewed_digest_and_native_pe_header(self):
+        executable = Path(self.temporary.name) / SOURCE_PACK_HELPER
+        host = windows_source_helper_fixture(executable)
+        path = executable.with_suffix(".link")
+        path.symlink_to(executable)
+        with self.assertRaisesRegex(ValueError, "Cannot open the reviewed"):
+            prepare_windows_source_helper(dict(host, windows_source_helper=str(path)))
+        valid = executable.read_bytes()
+        executable.write_bytes(valid[:-1] + b"!")
+        with self.assertRaisesRegex(ValueError, "checksum differs"):
+            prepare_windows_source_helper(host)
+        for options in ({"machine": 0x8664}, {"flags": 0x2002}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "ARM64 PE32\\+"):
+                prepare_windows_source_helper(windows_source_helper_fixture(executable, **options))
+
     def test_sources_use_existing_chunk_upload_and_recover_lost_chunk_and_setup_ack(self):
         chunk_bytes = windows_local_guest.SOURCE_CHUNK_BYTES
         archive, digest = self.source_archive(size=2 * chunk_bytes + 100)
         self.drop_chunk, self.drop_setup = True, True
         with patch("vm_runner.local_windows.time.sleep"):
-            self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         transfer = self.receipt["sourceTransfer"]
         self.assertNotEqual(transfer["name"], self.receipt["name"])
         self.assertTrue(transfer["sourceArchive"]["complete"])
@@ -713,7 +766,13 @@ class ParallelsTests(unittest.TestCase):
         actions = [call[0] for call in self.source_calls]
         self.assertEqual(actions.count("initialize"), 1)
         self.assertEqual(actions.count("extract"), 1)
+        self.assertEqual(actions.count("source-helper"), 1)
         self.assertEqual(actions.count("sources"), 2)
+        self.assertLess(actions.index("source-owned"), actions.index("source-helper"))
+        self.assertLess(actions.index("source-helper"), actions.index("sources"))
+        setup = [value for action, value, _ in self.source_calls if action == "sources"]
+        self.assertEqual(setup[0]["sourceHelper"], str(self.guest_helper))
+        self.assertEqual(setup[0]["sourceHelperSHA256"], self.helper.sha256)
         chunks = [call[1] for call in self.source_calls if call[0] == "chunk"]
         self.assertEqual(
             [chunk["offset"] for chunk in chunks], [0, 0, chunk_bytes, 2 * chunk_bytes]
@@ -733,6 +792,41 @@ class ParallelsTests(unittest.TestCase):
         self.assertFalse(any(action == "execute" for action in actions))
         self.assertFalse(any(key in self.receipt for key in ("registrationAttempted", "runnerID")))
 
+    def test_source_helper_transfer_failure_does_not_start_source_setup(self):
+        archive, digest = self.source_archive()
+        transport = self.vm.powershell.side_effect
+
+        def fail(script, **options):
+            if "Windows source helper requires an unused private transfer path" in script:
+                raise subprocess.CalledProcessError(1, ["helper-transfer"])
+            return transport(script, **options)
+
+        self.vm.powershell.side_effect = fail
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+        self.assertFalse(any(action == "sources" for action, _, _ in self.source_calls))
+        self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
+
+    def test_source_helper_lost_ack_is_inspected_without_replaying_the_executable_upload(self):
+        archive, digest = self.source_archive()
+        transport = self.vm.powershell.side_effect
+        helper_sends = 0
+
+        def drop_ack(script, **options):
+            nonlocal helper_sends
+            result = transport(script, **options)
+            if "Windows source helper requires an unused private transfer path" in script:
+                helper_sends += 1
+                raise subprocess.CalledProcessError(255, ["lost-helper-ack"])
+            return result
+
+        self.vm.powershell.side_effect = drop_ack
+        self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+        self.assertEqual(helper_sends, 1)
+        transfer = self.receipt["sourceTransfer"]
+        self.assertTrue(transfer["helperTransferAcknowledgmentRecovered"])
+        self.assertTrue(transfer["setupComplete"])
+
     def test_source_acl_transport_loss_does_not_reinitialize_or_repeat_upload(self):
         archive, digest = self.source_archive()
         transport = self.vm.powershell.side_effect
@@ -747,7 +841,7 @@ class ParallelsTests(unittest.TestCase):
 
         self.vm.powershell.side_effect = lost
         with patch("vm_runner.local_windows.time.sleep"):
-            self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertEqual(attempts, [attempts[0], attempts[0]])
         actions = [call[0] for call in self.source_calls]
         self.assertEqual(actions.count("initialize"), 1)
@@ -763,14 +857,22 @@ class ParallelsTests(unittest.TestCase):
         invalid_zip = b"not a ZIP"
         archive.write_bytes(invalid_zip)
         with self.assertRaisesRegex(RuntimeError, "configured checksum"):
-            self.vm.install_sources(self.runner_directory, archive, "0" * 64, io.BytesIO())
+            self.install_sources(self.runner_directory, archive, "0" * 64, io.BytesIO())
         with self.assertRaisesRegex(ValueError, "(?i)zip"):
-            self.vm.install_sources(
+            self.install_sources(
                 self.runner_directory,
                 archive,
                 hashlib.sha256(invalid_zip).hexdigest(),
                 io.BytesIO(),
             )
+        self.vm.powershell.assert_not_called()
+        self.assertNotIn("sourceTransfer", self.receipt)
+
+    def test_source_helper_capture_from_a_different_host_pin_never_reaches_the_guest(self):
+        archive, digest = self.source_archive()
+        self.vm.host["windows_source_helper_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "differs from its host pin"):
+            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceTransfer", self.receipt)
 
@@ -786,7 +888,7 @@ class ParallelsTests(unittest.TestCase):
                 archive.write_bytes(b"replacement after verification")
 
         self.vm.save.side_effect = save
-        self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+        self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         transfer = self.receipt["sourceTransfer"]
         chunks = [value for action, value, _ in self.source_calls if action == "chunk"]
         self.assertEqual(b"".join(base64.b64decode(chunk["data"]) for chunk in chunks), accepted)
@@ -803,7 +905,7 @@ class ParallelsTests(unittest.TestCase):
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
 
         with self.assertRaisesRegex(ValueError, "ownership record"):
-            self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
 
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceTransfer", self.receipt)
@@ -814,7 +916,7 @@ class ParallelsTests(unittest.TestCase):
         with prepare_owned_source_archive(archive) as (_, source):
             archive.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "Owned Windows source archive changed"):
-                self.vm.install_sources(
+                self.install_sources(
                     self.runner_directory, archive, digest, io.BytesIO(), verified_archive=source
                 )
         self.vm.powershell.assert_not_called()
@@ -831,7 +933,7 @@ class ParallelsTests(unittest.TestCase):
             ),
         ):
             archive.unlink()
-            self.vm.install_sources(
+            self.install_sources(
                 self.runner_directory,
                 archive,
                 digest,
@@ -851,7 +953,7 @@ class ParallelsTests(unittest.TestCase):
         archive, digest = self.source_archive()
         self.drop_setup_before = True
         with patch("vm_runner.parallels.time.sleep"):
-            self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertTrue(self.receipt["sourceTransfer"]["setupComplete"])
         self.assertEqual(self.receipt["sourceTransfer"]["setupTransportRetries"], 1)
         self.assertEqual(len(self.restored_mirrors), 1)
@@ -862,7 +964,8 @@ class ParallelsTests(unittest.TestCase):
         attempts = []
 
         def lost(script, **options):
-            if options.get("input") and json.loads(options["input"])["action"] == "sources":
+            payload = options.get("input", b"")
+            if payload.startswith(b"{") and json.loads(payload)["action"] == "sources":
                 attempts.append(options["input"])
                 raise subprocess.CalledProcessError(255, ["lost-setup"])
             return normal(script, **options)
@@ -870,7 +973,7 @@ class ParallelsTests(unittest.TestCase):
         self.vm.powershell.side_effect = lost
         with patch("vm_runner.parallels.time.sleep"):
             with self.assertRaisesRegex(RuntimeError, "inspection failed"):
-                self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+                self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertEqual(len(attempts), 3)
         self.assertTrue(all(payload == attempts[0] for payload in attempts))
         self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
@@ -881,7 +984,8 @@ class ParallelsTests(unittest.TestCase):
         transport = self.vm.powershell.side_effect
 
         def denied(script, **options):
-            if options.get("input") and json.loads(options["input"])["action"] == "sources":
+            payload = options.get("input", b"")
+            if payload.startswith(b"{") and json.loads(payload)["action"] == "sources":
                 raise subprocess.CalledProcessError(
                     1, ["foreign-owner"], stderr=b"private response"
                 )
@@ -889,7 +993,7 @@ class ParallelsTests(unittest.TestCase):
 
         self.vm.powershell.side_effect = denied
         with self.assertRaisesRegex(RuntimeError, "ownership inspection failed") as error:
-            self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+            self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertNotIn("private response", str(error.exception))
         self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
         self.assertEqual(len(self.restored_mirrors), 0)
@@ -904,7 +1008,7 @@ class ParallelsTests(unittest.TestCase):
                 0, clock[0] + seconds
             )
             with self.assertRaisesRegex(TimeoutError, "remains incomplete"):
-                self.vm.install_sources(self.runner_directory, archive, digest, io.BytesIO())
+                self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertEqual(clock[0], 120)
         self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
         self.assertEqual(len(self.restored_mirrors), 0)

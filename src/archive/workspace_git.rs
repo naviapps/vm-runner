@@ -180,27 +180,7 @@ fn offline_command() -> Command {
             command.env(name, value);
         }
     }
-    command
-        .envs([
-            ("GIT_ALLOW_PROTOCOL", ""),
-            ("GIT_ATTR_NOSYSTEM", "1"),
-            ("GIT_CONFIG_GLOBAL", "/dev/null"),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("GIT_NO_LAZY_FETCH", "1"),
-            ("GIT_NO_REPLACE_OBJECTS", "1"),
-            ("GIT_OPTIONAL_LOCKS", "0"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-            ("LC_ALL", "C"),
-        ])
-        .args([
-            "--no-pager",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "protocol.allow=never",
-        ]);
+    crate::source_git_pack::configure_offline_git(&mut command, "/dev/null");
     command
 }
 

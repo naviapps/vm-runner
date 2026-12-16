@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tests._git_fixtures import export_pack, git_line
+from tests._receipt_fixture import receipt_binary
 from vm_runner import windows_guest_files
 from vm_runner import windows_local_guest as local_guest
 from vm_runner import windows_runner_guest as guest
@@ -490,7 +492,9 @@ class SourceSetupTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         for name in ("runner", "work", "workspace"):
-            (self.root / name).mkdir()
+            (self.root / name).mkdir(mode=0o700)
+        self.helper = self.root / "work/vm-runner-source-pack.exe"
+        self.helper.write_bytes(b"reviewed source pack helper fixture")
         self.spec = {
             "directory": str(self.root / "runner"),
             "work": str(self.root / "work"),
@@ -498,7 +502,9 @@ class SourceSetupTests(unittest.TestCase):
             "lease": "owned-source-transfer",
             "bytes": 123,
             "sha256": "b" * 64,
-            "git": r"C:\tools\git\cmd\git.exe",
+            "git": str(self.root / "git.exe"),
+            "sourceHelper": str(self.helper),
+            "sourceHelperSHA256": hashlib.sha256(self.helper.read_bytes()).hexdigest(),
         }
         for name in ("work", "workspace"):
             (self.root / name / "lease.json").write_text(json.dumps({"lease": self.spec["lease"]}))
@@ -518,27 +524,45 @@ class SourceSetupTests(unittest.TestCase):
         self.restores = 0
         self.mirror_revision = self.item["revision"]
 
-        def git(command, **options):
-            location = command.index("-C")
-            mirror, operation = Path(command[location + 1]), command[location + 2]
-            stdout = b""
-            if operation == "index-pack":
+        def run(command, **options):
+            environment = options["env"]
+            self.assertEqual(environment["GIT_ALLOW_PROTOCOL"], "file")
+            self.assertNotIn("GIT_DIR", environment)
+            self.assertNotIn("GH_TOKEN", environment)
+            if command[0] == str(self.helper):
+                _, operation, git, mirror, revision, sha256, size, timeout = command
+                self.assertEqual(operation, "--prepare-source-git-pack-windows-v1")
+                self.assertEqual(git, self.spec["git"])
+                self.assertEqual(revision, self.item["revision"])
+                self.assertEqual(sha256, self.item["sha256"])
+                self.assertTrue(0 < int(timeout) / 1000 < options["timeout"] <= 90)
                 self.restores += 1
-                digest = "a" * 40
-                objects = mirror / "objects/pack"
-                objects.mkdir(parents=True)
                 self.assertEqual(options["stdin"].tell(), 0)
-                (objects / f"pack-{digest}.pack").write_bytes(options["stdin"].read())
-                stdout = f"pack\t{digest}".encode()
-            if operation == "cat-file":
-                stdout = b"commit"
-            if operation == "rev-parse":
-                stdout = self.mirror_revision.encode()
-            return Mock(returncode=0, stdout=stdout)
+                data = options["stdin"].read()
+                self.assertEqual(len(data), int(size))
+                if hashlib.sha256(data).hexdigest() != sha256:
+                    return Mock(returncode=1)
+                Path(mirror).mkdir()
+                (Path(mirror) / "shallow").write_bytes((revision + "\n").encode("ascii"))
+                return Mock(returncode=0)
+            self.assertEqual(command[0], self.spec["git"])
+            self.assertEqual(command[-3:], ["rev-parse", "--verify", "HEAD^{commit}"])
+            self.assertEqual(options["stdin"], subprocess.DEVNULL)
+            return Mock(returncode=0, stdout=self.mirror_revision.encode())
 
         self.real_run = guest.subprocess.run
-        self.native = patch.object(guest.subprocess, "run", side_effect=git).start()
+        self.native = patch.object(guest.subprocess, "run", side_effect=run).start()
         self.addCleanup(patch.stopall)
+
+    def use_host_helper(self):
+        # Exercise the versioned guest handoff and real Git on a Unix test host.
+        binary = shlex.quote(str(receipt_binary()))
+        self.helper.write_text(
+            '#!/bin/sh\n[ "$1" = --prepare-source-git-pack-windows-v1 ] || exit 1\n'
+            f'exec {binary} --restore-source-git-pack-v1 "$3" "$4" "$5" "$6"\n'
+        )
+        self.helper.chmod(0o700)
+        self.spec["sourceHelperSHA256"] = hashlib.sha256(self.helper.read_bytes()).hexdigest()
 
     def test_source_records_never_publish_partial_json(self):
         original_dump = guest.json.dump
@@ -579,6 +603,37 @@ class SourceSetupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Completed source setup changed"):
             guest.prepare_sources(self.spec)
 
+    def test_replay_rejects_pack_changes_without_preparing_again(self):
+        self.assertEqual(guest.prepare_sources(self.spec), {"complete": True})
+        (self.root / "runner/sources/0.pack").write_bytes(b"changed")
+        calls = self.native.call_count
+        with self.assertRaisesRegex(ValueError, "Source archive checksum changed"):
+            guest.prepare_sources(self.spec)
+        self.assertEqual(self.native.call_count, calls)
+
+    def test_helper_checksum_is_required_before_moving_or_preparing_sources(self):
+        self.helper.write_bytes(b"unreviewed helper replacement")
+        with self.assertRaisesRegex(ValueError, "Source pack helper checksum changed"):
+            guest.prepare_sources(self.spec)
+        self.assertEqual(guest.prepare_sources(self.spec), {"pending": True})
+        self.assertTrue((self.root / "workspace").is_dir())
+        self.native.assert_not_called()
+
+    def test_matching_helper_bytes_outside_lease_are_rejected(self):
+        outside = self.root / self.helper.name
+        self.helper.rename(outside)
+        with self.assertRaisesRegex(ValueError, "requires the leased helper"):
+            guest.prepare_sources(dict(self.spec, sourceHelper=str(outside)))
+        self.native.assert_not_called()
+
+    def test_linked_helper_cannot_be_run(self):
+        destination = self.root / self.helper.name
+        self.helper.rename(destination)
+        self.helper.symlink_to(destination)
+        with self.assertRaisesRegex(ValueError, "Unsafe Windows guest path"):
+            guest.prepare_sources(self.spec)
+        self.native.assert_not_called()
+
     def test_setup_only_acknowledges_the_bare_mirrors_pinned_head(self):
         git = shutil.which("git")
         if git is None:
@@ -591,6 +646,7 @@ class SourceSetupTests(unittest.TestCase):
             return git_line(repository, *arguments, executable=git)
 
         with patch.object(guest.subprocess, "run", self.real_run):
+            self.use_host_helper()
             run("init", "--initial-branch=ci-source")
             for message in ("first", "pinned"):
                 run("commit", "--allow-empty", "--no-gpg-sign", "-m", message)
@@ -627,6 +683,7 @@ class SourceSetupTests(unittest.TestCase):
             self.assertEqual({path: path.read_bytes() for path in recorded}, recorded)
 
     def write_pack_fixture(self, *, contents="checkout", suffix=b""):
+        self.use_host_helper()
         executable = shutil.which("git")
         if executable is None:
             self.skipTest("The source mirror fixture requires Git")
@@ -702,7 +759,7 @@ class SourceSetupTests(unittest.TestCase):
     def test_pack_with_parent_history_is_rejected_before_publication(self):
         with patch.object(guest.subprocess, "run", self.real_run):
             self.write_pack_fixture(contents="history")
-            with self.assertRaisesRegex(ValueError, "objects outside its pinned revision"):
+            with self.assertRaisesRegex(RuntimeError, "Source pack preparation failed"):
                 guest.prepare_sources(self.spec)
             self.assertFalse((self.root / "runner/gitconfig").exists())
             self.assertEqual(guest.prepare_sources(self.spec), {"pending": True})
@@ -737,6 +794,7 @@ class SourceSetupTests(unittest.TestCase):
         entries = []
         self.pack.unlink()
         with patch.object(guest.subprocess, "run", self.real_run):
+            self.use_host_helper()
             for index, url in enumerate(urls):
                 origin = self.root / f"origin-{index}"
                 origin.mkdir()
@@ -784,10 +842,11 @@ class SourceSetupTests(unittest.TestCase):
 
     def test_pack_corruption_retains_partial_claim_without_retrying_restore(self):
         self.pack.write_bytes(b"changed")
-        with self.assertRaisesRegex(ValueError, "checksum changed"):
+        with self.assertRaisesRegex(RuntimeError, "Source pack preparation failed"):
             guest.prepare_sources(self.spec)
         self.assertEqual(guest.prepare_sources(self.spec), {"pending": True})
-        self.native.assert_not_called()
+        self.native.assert_called_once()
+        self.assertFalse((self.root / "runner/gitconfig").exists())
 
     def test_wrong_lease_and_revision_fail_before_completion(self):
         (self.root / "workspace/lease.json").write_text('{"lease":"foreign"}')

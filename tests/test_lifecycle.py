@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from tests._parallels_fixtures import windows_source_helper_fixture
 from tests._receipt_fixture import receipt_binary
 from vm_runner.__main__ import launch_agent
 from vm_runner.config import load, match_profile, run_label
@@ -201,10 +202,18 @@ class LifecycleTests(unittest.TestCase):
                 'home = "~/Parallels/vm-runner-windows-11-arm64.pvm"',
                 'home = "${VM_RUNNER_WINDOWS_VM_HOME}"',
             )
+            .replace(
+                "poll_seconds = 60",
+                'windows_source_helper = "${VM_RUNNER_WINDOWS_SOURCE_HELPER}"\n'
+                f'windows_source_helper_sha256 = "{"a" * 64}"\npoll_seconds = 60',
+            )
         )
         paths = {
             "TART_HOME": str(self.root / "External Disk/Tart"),
             "VM_RUNNER_WINDOWS_VM_HOME": str(self.root / "External Disk/Parallels/Windows 11.pvm"),
+            "VM_RUNNER_WINDOWS_SOURCE_HELPER": str(
+                self.root / "VM tools/vm-runner-source-pack.exe"
+            ),
         }
         with patch.dict(os.environ, paths | {"GH_TOKEN": "management-secret"}):
             captured = {}
@@ -213,6 +222,9 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(captured, paths)
         self.assertNotEqual(literal["host"]["tart_home"], paths["TART_HOME"])
         self.assertEqual(config["host"]["tart_home"], paths["TART_HOME"])
+        self.assertEqual(
+            config["host"]["windows_source_helper"], paths["VM_RUNNER_WINDOWS_SOURCE_HELPER"]
+        )
         self.assertEqual(
             config["profiles"]["windows-11"]["home"], paths["VM_RUNNER_WINDOWS_VM_HOME"]
         )
@@ -368,6 +380,54 @@ macAddress = "00:00:00:00:00:01"
                     serve(self.config, once=True)
                 recovery.assert_not_called()
                 github.return_value.queued.assert_not_called()
+
+    def test_daemon_captures_windows_source_helper_before_the_worker_lease(self):
+        repository = "example/desktop-app"
+        self.config["repositories"][repository]["sources"] = {"example/dep": {"id": 2}}
+        candidate = (repository, {}, {}, "windows-11")
+        executable = self.root / "vm-runner-source-pack.exe"
+        self.config["host"].update(windows_source_helper_fixture(executable))
+        expected = executable.read_bytes()
+        state = self.config["host"]["state"]
+        real_lease = Lease
+
+        def replace_after_preflight(path, *, daemon=False):
+            if recover.call_count == 1 and not daemon:
+                executable.write_bytes(b"helper replaced when acquiring worker lease")
+            return real_lease(path, daemon=daemon)
+
+        with (
+            patch("vm_runner.controller.GitHub"),
+            patch("vm_runner.controller.recover") as recover,
+            patch("vm_runner.controller.ready_jobs", return_value=[candidate]),
+            patch("vm_runner.controller.run_job", return_value=self.root / "job") as run,
+            patch("vm_runner.controller.Lease", side_effect=replace_after_preflight),
+            patch("sys.stdout"),
+        ):
+            self.assertEqual(serve(self.config, once=True), self.root / "job")
+            self.assertEqual(run.call_args.kwargs["windows_source_helper"].program, expected)
+            run.assert_called_once()
+        self.assertTrue(executable.read_bytes().startswith(b"helper replaced"))
+        with real_lease(state):
+            pass
+
+    def test_unavailable_windows_source_helper_does_not_block_other_profiles(self):
+        repository = "example/desktop-app"
+        self.config["repositories"][repository]["sources"] = {"example/dep": {"id": 2}}
+        candidates = [(repository, {}, {}, profile) for profile in ("windows-11", "macos-26")]
+        with (
+            patch("vm_runner.controller.GitHub") as github,
+            patch("vm_runner.controller.recover"),
+            patch("vm_runner.controller.ready_jobs", return_value=candidates),
+            patch("vm_runner.controller.run_job", side_effect=InterruptedError("done")) as run,
+            patch("sys.stderr"),
+        ):
+            with self.assertRaisesRegex(ValueError, "require host.windows_source_helper"):
+                serve(self.config, once=True)
+            run.assert_not_called()
+            with self.assertRaisesRegex(InterruptedError, "done"):
+                serve(self.config)
+            run.assert_called_once_with(self.config, *candidates[1], github.return_value)
 
     def test_unmounted_tart_leaves_mac_jobs_queued_without_blocking_windows(self):
         github = Mock()
@@ -1724,10 +1784,14 @@ macAddress = "00:00:00:00:00:01"
 
     def test_windows_upload_and_receipt_reuse_the_prepared_source_snapshot(self):
         args, vm, _, github, _, _ = self.runner_fixture(guest=True)
+        args = (*args[:4], "windows-11", github)
         repository = args[1]
         self.config["repositories"][repository].update(
             source_manifest="ci/sources.json", sources={"example/source": {"id": 7}}
         )
+        executable = self.root / "vm-runner-source-pack.exe"
+        self.config["host"].update(windows_source_helper_fixture(executable))
+        expected_helper = executable.read_bytes()
         pins = (
             b'{"https://github.com/example/source.git":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
         )
@@ -1744,9 +1808,12 @@ macAddress = "00:00:00:00:00:01"
             archive = next(Path(self.config["host"]["state"]).glob("jobs/*/sources.zip"))
             original = archive.read_bytes()
             archive.write_bytes(b"changed retained archive")
+            executable.write_bytes(b"changed retained helper")
 
-        def install(destination, archive, digest, log, *, verified_archive):
+        def install(destination, archive, digest, log, *, source_helper, verified_archive):
             nonlocal uploaded
+            self.assertEqual(source_helper.program, expected_helper)
+            self.assertEqual(source_helper.sha256, hashlib.sha256(expected_helper).hexdigest())
             uploaded = verified_archive.stream
             size, checksum = verified_archive.size, verified_archive.sha256
             self.assertEqual(digest, hashlib.sha256(original).hexdigest())
@@ -1770,6 +1837,7 @@ macAddress = "00:00:00:00:00:01"
         self.assertTrue(uploaded.closed)
         receipt = json.loads((directory / "receipt.json").read_text())
         self.assertEqual(receipt["sourceArchiveSHA256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(receipt["sourceHelperSHA256"], hashlib.sha256(expected_helper).hexdigest())
         self.assertEqual(receipt["gitSources"][0]["repository"], "example/source")
         self.assertEqual(receipt["gitSources"][0]["pack"], "0.pack")
         github.jit.assert_not_called()

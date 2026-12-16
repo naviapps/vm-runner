@@ -435,6 +435,7 @@ dependencies = [
  "tar",
  "tempfile",
  "unicode-normalization",
+ "windows-sys",
  "zip",
 ]
 

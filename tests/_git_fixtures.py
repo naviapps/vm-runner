@@ -1,7 +1,8 @@
+import hashlib
 import os
 import subprocess
 
-from vm_runner.git_pack import restore_git_pack
+from tests._receipt_fixture import receipt_binary
 
 
 def git(root, *arguments, executable="/usr/bin/git", text=False, input=None, stdin=None):
@@ -53,7 +54,21 @@ def export_pack(root, destination, revision, *, executable="/usr/bin/git"):
 
 
 def restore_pack(stream, mirror, revision):
-    def run(*arguments, stdin=None):
-        return git(mirror.parent, *arguments, stdin=stdin, text=True).strip()
-
-    restore_git_pack(run, stream, mirror, revision)
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    stream.seek(0)
+    subprocess.run(
+        [
+            str(receipt_binary()),
+            "--restore-source-git-pack-v1",
+            mirror,
+            revision,
+            digest,
+            str(size),
+        ],
+        stdin=stream,
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )

@@ -11,6 +11,7 @@ use super::{
     capture_pins, file_identity, open_directory, open_member, visit_windows_zip,
 };
 use crate::receipt::lower_hex;
+use crate::source_git_pack::{self, BRANCH_REF};
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, linkat, mkdirat, openat,
     renameat_with, statat, unlinkat,
@@ -30,8 +31,6 @@ use zip::{CompressionMethod, ZipArchive};
 const MANIFEST: &str = "manifest.json";
 const MAXIMUM_MANIFEST_BYTES: u64 = 16 * 1024;
 const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
-const BRANCH: &str = "ci-source";
-const BRANCH_REF: &str = "refs/heads/ci-source";
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
 const ZIP_LIMIT: &str = "Source archive exceeds size limit";
 
@@ -359,41 +358,8 @@ fn match_pins(manifest: &[Pack], pins: Vec<Pin>) -> Result<()> {
     Ok(())
 }
 
-fn init_pack_repository(repository: &File) -> Result<()> {
-    offline_query(
-        repository,
-        &[
-            "init",
-            "--bare",
-            "--template=",
-            "--object-format=sha1",
-            "--initial-branch",
-            BRANCH,
-        ],
-        None,
-        "Offline source pack verification",
-    )?;
-    Ok(())
-}
-
-fn check_pack_objects(repository: &File) -> Result<()> {
-    if !offline_query(
-        repository,
-        &[
-            "fsck",
-            "--full",
-            "--strict",
-            "--unreachable",
-            "--no-reflogs",
-        ],
-        None,
-        "Offline source pack verification",
-    )?
-    .is_empty()
-    {
-        return Err("Source pack contains objects outside its pinned revision".into());
-    }
-    Ok(())
+fn pack_query(repository: &File) -> impl Fn(&[&str], Option<File>) -> Result<Vec<u8>> {
+    move |args, input| offline_query(repository, args, input, "Offline source pack verification")
 }
 
 fn install_pack(
@@ -403,36 +369,15 @@ fn install_pack(
     revision: &str,
     sha256: Option<&str>,
 ) -> Result<()> {
-    let git = |args: &[&str], input| {
-        offline_query(mirror, args, input, "Offline source pack verification")
-    };
-    init_pack_repository(mirror)?;
-    let mut boundary = new_private_file(mirror, "shallow")?;
-    writeln!(boundary, "{revision}")?;
-    let installed = git(&["index-pack", "--stdin", "--strict"], Some(file))?;
-    let pack = std::str::from_utf8(&installed)?
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("pack\t"))
-        .filter(|digest| lower_hex(digest, &[40]))
-        .ok_or("Source pack was not installed")?;
-    let stored = open_member(mirror, &format!("objects/pack/pack-{pack}.pack"))?;
-    let metadata = stored.metadata()?;
-    if !metadata.is_file() || metadata.len() != size {
-        return Err("Source pack contains trailing data".into());
-    }
-    if let Some(expected) = sha256 {
-        // Check the installed bytes even if the caller retained a writable input descriptor.
-        let content = DigestReader::new(BufReader::new(stored), size);
-        if content.finish()? != expected {
-            return Err("Source pack checksum changed".into());
-        }
-    }
-    if git(&["cat-file", "-t", revision], None)? != b"commit\n" {
-        return Err("Source pack revision is not a commit".into());
-    }
-    git(&["update-ref", BRANCH_REF, revision], None)?;
-    check_pack_objects(mirror)
+    source_git_pack::install(
+        file,
+        size,
+        revision,
+        sha256,
+        pack_query(mirror),
+        || new_private_file(mirror, "shallow"),
+        |path| open_member(mirror, path),
+    )
 }
 
 pub(crate) enum SourceOrigin<'a> {
@@ -537,7 +482,7 @@ pub(crate) fn export_git_pack(
             Err(Errno::NOENT) => {}
             Err(error) => return Err(error.into()),
         }
-        init_pack_repository(&stage)?;
+        source_git_pack::init(pack_query(&stage))?;
         fetch_source(&stage, url, &format!("{revision}:{BRANCH_REF}"), gh)?;
         if offline_query(
             &stage,
@@ -553,7 +498,7 @@ pub(crate) fn export_git_pack(
             SourceMember::open_with_owner(&stage, &path, Some(rustix::process::geteuid().as_raw()))
                 .map_err(|_| "Source Git fetch did not produce a single ordinary pack")?;
         let (_, digest) = pack.read_file("Source pack changed while hashing", |_, _| Ok(()))?;
-        check_pack_objects(&stage)?;
+        source_git_pack::check_objects(pack_query(&stage))?;
         pack.recheck("Source pack changed during Git verification")?;
         require_directory_identity(parent, &directory)?;
         linkat(&pack.parent, pack.leaf, &directory, name, AtFlags::empty())?;
@@ -576,13 +521,7 @@ pub(crate) fn restore_git_pack(
     revision: &str,
     sha256: &str,
 ) -> Result<()> {
-    if !lower_hex(revision, &[40]) || !lower_hex(sha256, &[64]) {
-        return Err("Source pack requires a full SHA-1 commit and lowercase SHA-256 digest".into());
-    }
-    let before = input.metadata()?;
-    if size == 0 || !before.is_file() || before.len() != size || input.stream_position()? != 0 {
-        return Err("Expected an unread ordinary source pack of the declared size".into());
-    }
+    let before = source_git_pack::check_input(&mut input, size, revision, sha256)?;
     let parent = mirror
         .parent()
         .ok_or("Expected a source staging directory")?;

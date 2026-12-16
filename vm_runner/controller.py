@@ -15,7 +15,12 @@ from pathlib import Path
 from .artifacts import copy_with_digest
 from .config import DEFAULT_POLL_SECONDS, match_profile
 from .github import GitHub, GitHubError, GitHubPaginationChanged, queued_job_reason
-from .parallels import Parallels, WindowsRunner
+from .parallels import (
+    Parallels,
+    WindowsRunner,
+    WindowsSourceHelperError,
+    prepare_windows_source_helper,
+)
 from .sources import prepared as prepare_sources
 from .state import (
     ExecutionInterrupted,
@@ -398,8 +403,17 @@ def require_worker_resources(config, profile):
         require_external_storage(worker["home"], uuid)
 
 
-def run_job(config, repository, run, job, profile, github):
+def _windows_source_helper_for_job(config, repository, profile):
+    worker = config["profiles"][profile]
+    if worker["provider"] == "parallels" and config["repositories"][repository].get("sources"):
+        return prepare_windows_source_helper(config["host"])
+    return None
+
+
+def run_job(config, repository, run, job, profile, github, *, windows_source_helper=None):
     require_worker_resources(config, profile)
+    if windows_source_helper is None:
+        windows_source_helper = _windows_source_helper_for_job(config, repository, profile)
     github.verify_repository(repository, config["repositories"][repository])
     directory, receipt = new_receipt(config, profile, repository=repository, run=run, job=job)
     save = lambda: write_json(directory / "receipt.json", receipt)
@@ -442,6 +456,8 @@ def run_job(config, repository, run, job, profile, github):
                         )
                     )
                     receipt["sourceHelperSHA256"] = snapshot.helper_sha256
+            if windows_source_helper is not None:
+                receipt["sourceHelperSHA256"] = windows_source_helper.sha256
             receipt["gitSources"] = source_receipt["manifest"]
             save()
             with phase(receipt, "runner-archive"):
@@ -466,6 +482,8 @@ def run_job(config, repository, run, job, profile, github):
                 digest = source_receipt["sha256"]
                 if snapshot is not None:
                     options["verified_archive"] = snapshot
+                if windows_source_helper is not None:
+                    options["source_helper"] = windows_source_helper
                 with phase(receipt, "install-sources"):
                     vm.install_sources(destination, source_archive, digest, log, **options)
                 receipt["sourceArchiveSHA256"] = digest
@@ -625,7 +643,22 @@ def serve(config, once=False):
                     continue
             if selected is None:
                 try:
-                    selected = next(ready_jobs(config, github, once=once), None)
+                    for candidate in ready_jobs(config, github, once=once):
+                        try:
+                            source_helper = _windows_source_helper_for_job(
+                                config, candidate[0], candidate[-1]
+                            )
+                        except WindowsSourceHelperError as error:
+                            if once:
+                                raise
+                            print(
+                                f"{candidate[-1]}: {error}; leaving jobs queued",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            continue
+                        selected = candidate
+                        break
                 except GitHubPaginationChanged as error:
                     if once:
                         raise
@@ -634,8 +667,10 @@ def serve(config, once=False):
                 try:
                     with Lease(config["host"]["state"]):
                         recover(config, github)
-                        directory = run_job(config, *selected, github)
+                        options = {"windows_source_helper": source_helper} if source_helper else {}
+                        directory = run_job(config, *selected, github, **options)
                         selected = None
+                        source_helper = None
                 except LeaseBusy:
                     if once:
                         raise

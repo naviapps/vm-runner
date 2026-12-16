@@ -5,10 +5,13 @@ import hashlib
 import json
 import os
 import re
+import stat
+import struct
 import subprocess
 import time
 import uuid
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, WINDOWS_ARCHIVE, store_chunks
@@ -22,6 +25,7 @@ from .windows_runner_guest import (
     RUNNER_OWNER_FIELDS,
     RUNNER_PROCESS_FIELDS,
     RUNNER_TERMINAL_PHASES,
+    SOURCE_PACK_HELPER,
     STATUS_BYTES_LIMIT,
 )
 
@@ -32,6 +36,67 @@ WINDOWS_INPUT_DESKTOP_SOURCE = Path(__file__).with_name("windows_input_desktop.p
 ARTIFACT_RECOVERY_SECONDS = 180
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
+SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
+
+
+class WindowsSourceHelperError(ValueError):
+    """The reviewed Windows source companion is unavailable."""
+
+
+@dataclass(frozen=True)
+class WindowsSourceHelper:
+    program: bytes
+    sha256: str
+
+
+def prepare_windows_source_helper(host):
+    """Capture the exact reviewed native companion before acquiring a VM for a job."""
+    path, digest = host.get("windows_source_helper"), host.get("windows_source_helper_sha256")
+    if (
+        not isinstance(path, str)
+        or not Path(path).is_absolute()
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise WindowsSourceHelperError(
+            "Windows offline Git sources require host.windows_source_helper "
+            "and host.windows_source_helper_sha256"
+        )
+    try:
+        with open(
+            path,
+            "rb",
+            opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+        ) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 64 <= info.st_size <= SOURCE_HELPER_LIMIT:
+                raise WindowsSourceHelperError("Expected a bounded, regular Windows source helper")
+            program = stream.read(SOURCE_HELPER_LIMIT + 1)
+    except OSError as error:
+        raise WindowsSourceHelperError("Cannot open the reviewed Windows source helper") from error
+    if len(program) != info.st_size or hashlib.sha256(program).hexdigest() != digest:
+        raise WindowsSourceHelperError("Windows source helper checksum differs from its pin")
+
+    invalid = "Expected a native Windows ARM64 PE32+ console source helper"
+    pe_offset = struct.unpack_from("<I", program, 60)[0]
+    if not program.startswith(b"MZ") or not 64 <= pe_offset <= len(program) - 24:
+        raise WindowsSourceHelperError(invalid)
+    magic, machine, sections, optional_size, flags = struct.unpack_from(
+        "<4sHH12xHH", program, pe_offset
+    )
+    optional = pe_offset + 24
+    if (
+        magic != b"PE\0\0"
+        or machine != 0xAA64
+        or sections == 0
+        or flags & 0x2002 != 0x0002  # Executable image, without the DLL flag.
+        or optional_size < 112
+        or optional + optional_size + 40 * sections > len(program)
+        or struct.unpack_from("<H", program, optional)[0] != 0x20B
+        or struct.unpack_from("<H", program, optional + 68)[0] != 3
+    ):
+        raise WindowsSourceHelperError(invalid)
+    return WindowsSourceHelper(program, digest)
 
 
 def runner_source():
@@ -922,7 +987,9 @@ class Parallels:
             "Windows runner launch remains ambiguous; restore the baseline without replay"
         )
 
-    def install_sources(self, directory, archive, digest, log, *, verified_archive=None):
+    def install_sources(
+        self, directory, archive, digest, log, *, source_helper, verified_archive=None
+    ):
         # Keep the proven local upload protocol and its independent lease, but
         # share this provider and its single stop/restore boundary.
         from .local_windows import (
@@ -933,6 +1000,12 @@ class Parallels:
 
         if not (git := self.profile.get("git")):
             raise ValueError("Windows profile git is required to install offline Git sources")
+        if not isinstance(source_helper, WindowsSourceHelper):
+            raise TypeError("Expected the reviewed Windows source helper captured before the job")
+        if source_helper.sha256 != self.host.get("windows_source_helper_sha256"):
+            raise WindowsSourceHelperError(
+                "Captured Windows source helper differs from its host pin"
+            )
         if (
             directory != str(PureWindowsPath(self.profile["work_root"]) / self.name)
             or "sourceTransfer" in self.receipt
@@ -958,6 +1031,41 @@ class Parallels:
             session = WindowsSession(Path(archive).parent, transfer, self.save, self, log)
             session._upload_snapshot(prepared)
 
+        helper_path = str(PureWindowsPath(session.work) / SOURCE_PACK_HELPER)
+        # The archive transport has already set the transfer ACL and verified its
+        # ownership. Publish the executable outside the extracted source tree.
+        paths = (
+            RUNNER_PATH_CHECK
+            + "$p="
+            + quote(helper_path)
+            + ";$h="
+            + quote(source_helper.sha256)
+            + ";"
+        )
+        check = "(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -eq $h"
+        script = (
+            paths
+            + "if(-not(Test-RunnerPath "
+            + quote(session.work)
+            + " $true) -or (Test-RunnerPath $p $false)){"
+            "throw 'Windows source helper requires an unused private transfer path'};"
+            "$f=[IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
+            "try {$b=[Convert]::FromBase64String([Console]::In.ReadToEnd());$f.Write($b,0,$b.Length)}"
+            " finally {$f.Dispose()};"
+            "if(-not(" + check + ")){throw 'Windows source helper checksum mismatch'};"
+        )
+        try:
+            session._transport(script, input=base64.b64encode(source_helper.program), timeout=120)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.returncode != 255:
+                raise
+            # Inspect the exact file after a lost reply without replaying its creation.
+            inspection = paths + "if((Test-RunnerPath $p $false) -and (" + check + ")){'complete'}"
+            recovered = self._idempotent_powershell(inspection, "Windows source helper inspection")
+            if recovered.stdout.strip() != b"complete":
+                raise RuntimeError("Windows source helper transfer could not be verified") from None
+            transfer["helperTransferAcknowledgmentRecovered"] = True
+            self.save()
         value = {
             "action": "sources",
             "directory": directory,
@@ -967,6 +1075,8 @@ class Parallels:
             "sha256": digest,
             "bytes": size,
             "git": git,
+            "sourceHelper": helper_path,
+            "sourceHelperSHA256": source_helper.sha256,
         }
         script = python_stdin_script(self.profile, runner_source(), isolated=True)
         deadline, failures = time.monotonic() + 120, 0

@@ -1,5 +1,24 @@
 """Example responses from the Parallels host and Windows guest."""
 
+import hashlib
+import struct
+
+
+def windows_source_helper_fixture(path, *, machine=0xAA64, flags=0x0002):
+    """Write a synthetic console executable header for host preflight tests."""
+    pe_offset, optional_size = 64, 112
+    program = bytearray(pe_offset + 24 + optional_size + 40)
+    program[:2] = b"MZ"
+    struct.pack_into("<I", program, 60, pe_offset)
+    struct.pack_into("<4sHH12xHH", program, pe_offset, b"PE\0\0", machine, 1, optional_size, flags)
+    struct.pack_into("<H", program, pe_offset + 24, 0x20B)
+    struct.pack_into("<H", program, pe_offset + 24 + 68, 3)
+    path.write_bytes(program)
+    return {
+        "windows_source_helper": str(path),
+        "windows_source_helper_sha256": hashlib.sha256(program).hexdigest(),
+    }
+
 
 def sealed_policy():
     return {

@@ -1,11 +1,20 @@
 [package]
 name = "vm-runner-receipt"
 version = "0.1.0"
+default-run = "vm-runner-receipt"
 edition = "2024"
 license = "MIT"
 publish = false
 rust-version = "1.99.1"
 description = "Verify retained VM Runner receipts and artifacts"
+
+[features]
+windows-source-pack = ["dep:windows-sys"]
+
+[[bin]]
+name = "vm-runner-source-pack"
+path = "src/windows_source_pack.rs"
+required-features = ["windows-source-pack"]
 
 [dependencies]
 caseless = "0.2.2"
@@ -18,3 +27,11 @@ tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
 unicode-normalization = "0.1.26"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", optional = true, features = [
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }

@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 from tests._git_fixtures import export_pack
 from tests._git_fixtures import git as fixture_git
+from tests._parallels_fixtures import windows_source_helper_fixture
 from tests._receipt_fixture import receipt_binary
 from vm_runner import local, workspace, workspace_snapshot
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, LeaseBusy
@@ -82,6 +83,8 @@ class WorkspaceTests(unittest.TestCase):
                 },
             },
         }
+        self.windows_source_helper = self.root / "vm-runner-source-pack.exe"
+        self.config["host"].update(windows_source_helper_fixture(self.windows_source_helper))
         self.events, self.uploads, self.argv = [], [], []
         self.command_inputs = []
         self.payloads, self.tart_transfers, self.tart_commands = [], [], []
@@ -126,7 +129,9 @@ class WorkspaceTests(unittest.TestCase):
             def cleanup(self):
                 test.events.append("cleanup")
 
-            def install_sources(self, directory, archive, digest, log, *, verified_archive=None):
+            def install_sources(
+                self, directory, archive, digest, log, *, source_helper=None, verified_archive=None
+            ):
                 with test.assertRaises(LeaseBusy), Lease(test.config["host"]["state"]):
                     test.fail("Source installation escaped the execution lease")
                 test.events.append("install-sources")
@@ -135,6 +140,10 @@ class WorkspaceTests(unittest.TestCase):
                 test.assertFalse(stream.writable())
                 if self.profile["provider"] == "parallels":
                     test.assertFalse(archive.exists())
+                    test.assertEqual(self.receipt["sourceHelperSHA256"], source_helper.sha256)
+                    test.assertEqual(
+                        source_helper.sha256, hashlib.sha256(source_helper.program).hexdigest()
+                    )
                 else:
                     test.assertEqual(
                         self.receipt["sourceHelperSHA256"], verified_archive.helper_sha256
@@ -617,6 +626,10 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(self.source_installs[-1][1], original)
                 installed = self.source_installs[-1][0]
                 if profile == "windows":
+                    self.assertEqual(
+                        receipt["workspace"]["sourceHelperSHA256"],
+                        self.config["host"]["windows_source_helper_sha256"],
+                    )
                     self.assertEqual(installed, "C:\\jobs\\" + receipt["name"])
                     env = self.argv[-1][0]["environment"]
                     self.assertEqual(env["GIT_CONFIG_GLOBAL"], installed + "\\gitconfig")
@@ -637,6 +650,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
                 self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
                 self.assertNotIn("CARGO_NET_GIT_FETCH_WITH_CLI", env)
+
                 self.assertNotIn("host-management-sentinel", repr(self.argv[-1]))
                 self.assertEqual(
                     json.loads((directory / "workspace.json").read_text()), receipt["workspace"]
@@ -646,6 +660,14 @@ class WorkspaceTests(unittest.TestCase):
         )
         self.assertEqual(len(self.argv), 2)
         self.assertTrue(all(not path.exists() for path in self.payloads))
+
+    def test_windows_offline_sources_require_the_pinned_helper_before_execution(self):
+        archive, _, _ = self.source_archive()
+        self.windows_source_helper.write_bytes(self.windows_source_helper.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "checksum differs"):
+            self.verify(profile="windows", sources=archive, source_manifest="source-pins.json")
+        self.execution.assert_not_called()
+        self.assertEqual(self.events, [])
 
     def test_workspace_requires_both_archive_and_manifest_before_execution(self):
         for options in ({"sources": self.root / "archive.zip"}, {"source_manifest": "pins.json"}):

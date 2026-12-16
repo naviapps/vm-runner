@@ -566,9 +566,20 @@ Windows or change passwords, lock or sleep policies. It keeps the system awake
 only for the lifetime of a job. Install [Python for Windows ARM64](https://www.python.org/downloads/windows/)
 and set `python` to its absolute executable path in the profile. For offline Git
 source delivery, install [Git for Windows](https://gitforwindows.org/) and set
-`git` to the executable's absolute path. Local checks without Git sources need
-only Python. With the example profile, create empty work and workspace directories
-and verify that Python runs natively.
+`git` to the executable's absolute path. Build the companion from the same
+reviewed VM Runner revision in an MSVC environment with the ARM64 Rust target.
+
+```powershell
+cargo build --locked --release --target aarch64-pc-windows-msvc --features windows-source-pack --bin vm-runner-source-pack
+Get-FileHash target\aarch64-pc-windows-msvc\release\vm-runner-source-pack.exe -Algorithm SHA256
+```
+
+Copy the reviewed executable to the controller. Set
+`host.windows_source_helper` to its absolute path and
+`host.windows_source_helper_sha256` to its lowercase SHA-256. The controller
+checks the executable before a Windows job with offline sources acquires the
+worker. Local checks without Git sources need only Python. With the example
+profile, create empty work and workspace directories and verify native Python.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path 'C:\vm-runner\work', 'C:\w'

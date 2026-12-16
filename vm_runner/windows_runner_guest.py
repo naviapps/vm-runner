@@ -12,7 +12,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 if __package__:
-    from .git_pack import restore_git_pack, source_artifact, verify_git_source_digest
+    from .git_pack import source_artifact
     from .windows_guest_files import (
         command_environment,
         plain_metadata,
@@ -30,6 +30,7 @@ RUNNER_EXIT_PHASES = ("exited", "failed")
 RUNNER_STATE_PHASES = ("starting", "running", *RUNNER_EXIT_PHASES)
 RUNNER_TERMINAL_PHASES = (*RUNNER_EXIT_PHASES, "lost")
 RUNNER_OBSERVED_PHASES = ("absent", *RUNNER_STATE_PHASES, "lost")
+SOURCE_PACK_HELPER = "vm-runner-source-pack.exe"
 _GIT_CONFIGURATION = "[core]\nlongpaths = true\nautocrlf = false\n"
 
 
@@ -260,7 +261,18 @@ def logs(spec):
 def prepare_sources(spec):
     """Publish one leased upload and prepare the job's local Git sources."""
     directory = plain(Path(spec["directory"]), True)
-    expected = {key: spec[key] for key in ("work", "workspace", "lease", "sha256", "bytes")}
+    expected = {
+        key: spec[key]
+        for key in (
+            "work",
+            "workspace",
+            "lease",
+            "sha256",
+            "bytes",
+            "sourceHelper",
+            "sourceHelperSHA256",
+        )
+    }
     control = directory / ".source-setup"
 
     def publish_record(name, value):
@@ -295,8 +307,18 @@ def prepare_sources(spec):
         if read_json(path / ".source-upload.json") != upload:
             raise ValueError(message)
 
+    work = Path(spec["work"])
+    helper = Path(spec["sourceHelper"])
+    git = Path(spec["git"])
+    if not helper.is_absolute() or helper != work / SOURCE_PACK_HELPER or not git.is_absolute():
+        raise ValueError("Source setup requires the leased helper and an absolute Git path")
+    require_leases(spec["lease"], work, message="Source transfer lease changed")
+    deadline = time.monotonic() + 90
+    with plain(helper).open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != spec["sourceHelperSHA256"]:
+            raise ValueError("Source pack helper checksum changed")
+
     if complete is None:
-        require_leases(spec["lease"], Path(spec["work"]), message="Source transfer lease changed")
         workspace = Path(spec["workspace"])
         transferred(workspace)
         if source.exists() or source.is_symlink():
@@ -310,7 +332,10 @@ def prepare_sources(spec):
     configuration = _GIT_CONFIGURATION
     # Source setup accepts only this lease's local archives and mirrors.
     environment = {
-        key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("GIT_")
+        and key.upper() not in {"ACTIONS_RUNNER_INPUT_JITCONFIG", "GITHUB_TOKEN", "GH_TOKEN"}
     }
     environment.update(
         GIT_ALLOW_PROTOCOL="file",
@@ -321,45 +346,72 @@ def prepare_sources(spec):
         GIT_NO_LAZY_FETCH="1",
         GIT_NO_REPLACE_OBJECTS="1",
     )
-    deadline = time.monotonic() + 90
 
-    def git(*arguments, stdin=None):
+    def remaining_time():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Source mirror setup exceeded its deadline")
-        result = subprocess.run(
+        return remaining
+
+    for index, item in enumerate(manifest):
+        payload = source / source_artifact(item, index)
+        before = plain_metadata(payload)
+        mirror = payload.with_suffix(".git")
+        revision = item["revision"]
+        with payload.open("rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not os.path.samestat(before, metadata):
+                raise ValueError("Source pack changed while opening")
+            if complete is None:
+                remaining = remaining_time()
+                # Leave the helper time to terminate Git and discard its staging area.
+                helper_timeout_ms = int((remaining - 0.5) * 1000)
+                if helper_timeout_ms < 1:
+                    raise TimeoutError("Source mirror setup exceeded its deadline")
+                result = subprocess.run(
+                    [
+                        str(helper),
+                        "--prepare-source-git-pack-windows-v1",
+                        str(git),
+                        str(mirror),
+                        revision,
+                        item["sha256"],
+                        str(metadata.st_size),
+                        str(helper_timeout_ms),
+                    ],
+                    env=environment,
+                    stdin=stream,
+                    capture_output=True,
+                    timeout=remaining,
+                    check=False,
+                )
+                if result.returncode:
+                    raise RuntimeError("Source pack preparation failed")
+            elif hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
+                raise ValueError("Source archive checksum changed")
+        plain(mirror, True)
+        if plain(mirror / "shallow").read_bytes() != (revision + "\n").encode("ascii"):
+            raise ValueError("Source mirror shallow boundary differs")
+        head = subprocess.run(
             [
-                spec["git"],
+                str(git),
                 "-c",
                 "core.hooksPath=" + os.devnull,
                 "-c",
                 "credential.helper=",
-                *map(str, arguments),
+                "-C",
+                str(mirror),
+                "rev-parse",
+                "--verify",
+                "HEAD^{commit}",
             ],
             env=environment,
-            stdin=stdin,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            timeout=remaining,
+            timeout=remaining_time(),
             check=False,
         )
-        if result.returncode:
-            raise RuntimeError("Source mirror setup failed")
-        return result.stdout.decode("utf-8").strip()
-
-    for index, item in enumerate(manifest):
-        payload = plain(source / source_artifact(item, index))
-        mirror = payload.with_suffix(".git")
-        revision = item["revision"]
-        with payload.open("rb") as stream:
-            verify_git_source_digest(
-                stream, item["sha256"], message="Source archive checksum changed"
-            )
-            if complete is None:
-                restore_git_pack(git, stream, mirror, revision)
-        plain(mirror, True)
-        if plain(mirror / "shallow").read_bytes() != (revision + "\n").encode("ascii"):
-            raise ValueError("Source mirror shallow boundary differs")
-        if git("-C", mirror, "rev-parse", "--verify", "HEAD^{commit}") != revision:
+        if head.returncode or head.stdout.decode("utf-8").strip() != revision:
             raise ValueError("Source mirror revision differs")
         configuration += '[url "' + mirror.as_uri() + '"]\n insteadOf = ' + item["url"] + "\n"
     content = configuration.encode("utf-8")

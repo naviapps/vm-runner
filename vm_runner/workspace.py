@@ -27,6 +27,7 @@ from .guest_environment import (
     windows_profile_environment,
 )
 from .local_windows import _ValidatedSource
+from .parallels import prepare_windows_source_helper
 from .sources import manifest_path, read_pins, validate_pinned_archive
 from .tart import Tart, prepare_tart_source_install
 from .vm import DEFAULT_JOB_TIMEOUT
@@ -256,6 +257,9 @@ def verify_workspace(
                 companion=companion,
             )
             if windows:
+                helper = prepare_windows_source_helper(config["host"])
+                source_options["source_helper"] = helper
+                context["sourceHelperSHA256"] = helper.sha256
                 # The verified copy is private. Keep the same read-only inode
                 # until upload finishes without staging a second archive.
                 stream = resources.enter_context(source_archive.open("rb"))
@@ -281,8 +285,7 @@ def verify_workspace(
             if sources is not None:
                 session.receipt["gitSources"] = context["sources"]["manifest"]
                 session.receipt["sourceArchiveSHA256"] = context["sources"]["sha256"]
-                if not windows:
-                    session.receipt["sourceHelperSHA256"] = context["sourceHelperSHA256"]
+                session.receipt["sourceHelperSHA256"] = context["sourceHelperSHA256"]
             session.save()
             if on_job_ready is not None:
                 state = Path(config["host"]["state"]).resolve()

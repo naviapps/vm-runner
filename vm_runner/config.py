@@ -21,7 +21,14 @@ DEFAULT_RUN_LABEL_PREFIX = "vm-runner-run"
 DEFAULT_LAUNCH_AGENT_LABEL = "com.naviapps.vm-runner"
 DEFAULT_POLL_SECONDS = 30
 
-HOST_PATHS = {"state": None, "tart_home": "TART_HOME", "tart": None, "prlctl": None, "gh": None}
+HOST_PATHS = {
+    "state": None,
+    "tart_home": "TART_HOME",
+    "tart": None,
+    "prlctl": None,
+    "gh": None,
+    "windows_source_helper": "VM_RUNNER_WINDOWS_SOURCE_HELPER",
+}
 HOST_LABELS = {
     "runner_label": DEFAULT_RUNNER_LABEL,
     "run_label_prefix": DEFAULT_RUN_LABEL_PREFIX,
@@ -123,7 +130,9 @@ def load(path, *, path_environment=None):
     host = _table(
         config.get("host"),
         "host",
-        fields=HOST_PATHS.keys() | HOST_LABELS.keys() | {"tart_volume_uuid", "poll_seconds"},
+        fields=HOST_PATHS.keys()
+        | HOST_LABELS.keys()
+        | {"tart_volume_uuid", "poll_seconds", "windows_source_helper_sha256"},
     )
     profiles = _table(config.get("profiles"), "profiles")
     repositories = _table(config.setdefault("repositories", {}), "repositories")
@@ -148,6 +157,17 @@ def load(path, *, path_environment=None):
             variable,
             path_environment,
         )
+    if "windows_source_helper" in host or "windows_source_helper_sha256" in host:
+        digest = host.get("windows_source_helper_sha256")
+        if (
+            "windows_source_helper" not in host
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError(
+                "Set host.windows_source_helper and a lowercase SHA-256 "
+                "in host.windows_source_helper_sha256 together"
+            )
     if "tart_volume_uuid" in host:
         if "tart_home" not in host:
             raise ValueError("host.tart_volume_uuid requires an explicit host.tart_home")

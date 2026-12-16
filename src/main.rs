@@ -1,5 +1,7 @@
 mod archive;
+mod digest;
 mod receipt;
+mod source_git_pack;
 
 use receipt::Location;
 use serde_json::Value;
