@@ -33,7 +33,16 @@ pub(super) struct Selection {
 }
 
 fn query(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    // These builtins do not invoke filters, hooks or fsmonitor. Never use status or diff.
+    offline_query(root, args, None, "Local Git metadata query")
+}
+
+pub(super) fn offline_query(
+    root: &Path,
+    args: &[&str],
+    input: Option<File>,
+    operation: &str,
+) -> Result<Vec<u8>> {
+    // Call only builtins that do not invoke project code, filters, hooks or fsmonitor.
     let mut command = Command::new("/usr/bin/git");
     command.env_clear();
     for name in ["HOME", "TMPDIR", "PATH"] {
@@ -64,11 +73,15 @@ fn query(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         ])
         .arg(root)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let result = output(&mut child, Instant::now() + Duration::from_secs(30));
+    let result = output(
+        &mut child,
+        Instant::now() + Duration::from_secs(30),
+        operation,
+    );
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -76,7 +89,7 @@ fn query(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     result
 }
 
-fn output(child: &mut Child, deadline: Instant) -> Result<Vec<u8>> {
+fn output(child: &mut Child, deadline: Instant, operation: &str) -> Result<Vec<u8>> {
     let mut pipe = child
         .stdout
         .take()
@@ -84,7 +97,7 @@ fn output(child: &mut Child, deadline: Instant) -> Result<Vec<u8>> {
     let timeout = || {
         deadline
             .checked_duration_since(Instant::now())
-            .ok_or("Local Git metadata query timed out")
+            .ok_or_else(|| format!("{operation} timed out"))
     };
     let mut bytes = Vec::new();
     let mut buffer = [0; 65536];
@@ -100,7 +113,7 @@ fn output(child: &mut Child, deadline: Instant) -> Result<Vec<u8>> {
             break;
         }
         if bytes.len() as u64 + count as u64 > MAXIMUM_BYTES {
-            return Err("Git metadata query exceeds size limit".into());
+            return Err(format!("{operation} exceeds size limit").into());
         }
         bytes.extend_from_slice(&buffer[..count]);
     }
@@ -109,7 +122,7 @@ fn output(child: &mut Child, deadline: Instant) -> Result<Vec<u8>> {
             return if status.success() {
                 Ok(bytes)
             } else {
-                Err("Local Git metadata query failed".into())
+                Err(format!("{operation} failed").into())
             };
         }
         std::thread::sleep(timeout()?.min(Duration::from_millis(5)));

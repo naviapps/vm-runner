@@ -6,7 +6,6 @@ import os
 import re
 import select
 import shlex
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -18,7 +17,7 @@ from urllib.parse import quote
 
 from .archive_paths import MAXIMUM_BYTES
 from .artifacts import staged_output
-from .git_pack import export_git_pack, restore_git_pack, valid_source_url
+from .git_pack import export_git_pack, valid_source_url
 from .state import run_cancellable
 from .workspace_source import _safe_name
 
@@ -360,54 +359,42 @@ def validate_archive(
 
 def validate_pinned_archive(archive, destination, *, pin_bytes, maximum_bytes=MAXIMUM_BYTES):
     """Freeze and verify offline Git sources against previously captured pin bytes."""
-    from .local import _archive_tool, _capture_file
+    from .local import _archive_tool
 
     expected = pinned_sources(pin_bytes)
     companion = _archive_tool()
+    encoded = json.dumps(list(expected.values()), separators=(",", ":")).encode()
     with staged_output(destination, prefix=".source-intake-") as staged:
-        capture = _capture_file(
-            Path(archive).resolve(strict=True),
-            staged,
-            maximum_bytes,
-            companion,
-            label="Offline source archive",
+        companion.verify()
+        result = run_cancellable(
+            [
+                companion.path,
+                "--verify-offline-source-zip-v1",
+                Path(archive).resolve(strict=True),
+                staged,
+                str(maximum_bytes),
+            ],
+            threading.Event(),
+            input=encoded,
+            # Allow one ZIP copy and up to one extraction and five Git checks per pack.
+            timeout=SOURCE_ZIP_TIMEOUT * (1 + 2 * len(expected)),
+            cancel_message="Offline source archive verification cancelled",
         )
-        manifest = _verify_archive(staged, expected, maximum_bytes, companion)
-    return capture | {"manifest": manifest}
-
-
-def _verify_archive(archive, expected, maximum_bytes, companion):
-    """Verify every Git source in a ZIP already held in private staging."""
-    git = _offline_git(
-        "-c",
-        "protocol.allow=never",
-        path=os.environ.get("PATH"),
-        timeout=30,
-        error="Offline source pack verification failed",
-    )
-    with (
-        tempfile.TemporaryDirectory(prefix="source-check-", dir=archive.parent) as temporary,
-        _source_zip(
-            companion, "--read-source-packs-v1", archive, str(maximum_bytes), temporary
-        ) as (_, request, receive),
-    ):
-        manifest = receive()
-        seen = set()
-        for item in manifest:
-            url = item["url"]
-            identity = {key: item[key] for key in ("repository", "revision", "url")}
-            if url in seen or expected.get(url) != identity:
-                raise ValueError("Source manifest differs from captured pins")
-            seen.add(url)
-        if seen != expected.keys():
-            raise ValueError("Source archive omits captured pins")
-        staging = Path(temporary)
-        mirror = staging / "verify.git"
-        for item in manifest:
-            request(b"\n")
-            payload = staging / item["pack"]
-            with payload.open("rb") as stream:
-                restore_git_pack(git, stream, mirror, item["revision"])
-            payload.unlink()
-            shutil.rmtree(mirror)
-    return manifest
+        companion.verify()
+        if result.returncode:
+            diagnostic = (
+                result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
+            )
+            raise ValueError(diagnostic or "Offline source archive verification failed")
+        receipt = json.loads(result.stdout)
+        if (
+            not isinstance(receipt, dict)
+            or type(size := receipt.get("bytes")) is not int
+            or not 0 < size <= maximum_bytes
+            or staged.stat().st_size != size
+            or not isinstance(digest := receipt.get("sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or not isinstance(receipt.get("manifest"), list)
+        ):
+            raise ValueError("Offline source archive: invalid capture receipt")
+    return receipt

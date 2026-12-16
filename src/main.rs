@@ -199,7 +199,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("15");
+            println!("16");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -378,8 +378,31 @@ fn run() -> Check<()> {
             writeln!(io::stderr().lock(), "{receipt}")?;
             return Ok(());
         }
-        Some("--write-source-packs-v1" | "--read-source-packs-v1") => {
-            let extract = arguments.next().as_deref() == Some(OsStr::new("--read-source-packs-v1"));
+        Some("--verify-offline-source-zip-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [source, staged, limit] = args.as_slice() else {
+                return Err(
+                    "--verify-offline-source-zip-v1 requires SOURCE STAGED MAXIMUM_BYTES".into(),
+                );
+            };
+            let limit = limit
+                .to_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|limit| *limit > 0)
+                .ok_or("Invalid source ZIP size limit")?;
+            let receipt = archive::sources::verify_offline(
+                Path::new(source),
+                Path::new(staged),
+                limit,
+                io::stdin().lock(),
+            )?;
+            let mut output = BufWriter::new(io::stdout().lock());
+            serde_json::to_writer(&mut output, &receipt)?;
+            output.flush()?;
+            return Ok(());
+        }
+        Some("--write-source-packs-v1") => {
+            arguments.next();
             let path = arguments.next().ok_or("Expected a source ZIP path")?;
             let limit = arguments
                 .next()
@@ -387,27 +410,6 @@ fn run() -> Check<()> {
                 .ok_or("Invalid source ZIP size limit")?;
             let commands = io::stdin().lock();
             let output = BufWriter::new(io::stdout().lock());
-            if extract {
-                use rustix::fs::{Mode, OFlags, open};
-
-                let staging = arguments
-                    .next()
-                    .ok_or("Expected a source pack staging directory")?;
-                if arguments.next().is_some() {
-                    return Err(
-                        "--read-source-packs-v1 requires ARCHIVE MAXIMUM_BYTES STAGING".into(),
-                    );
-                }
-                let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                let archive = File::from(open(Path::new(&path), flags, Mode::empty())?);
-                return archive::sources::read(
-                    archive,
-                    Path::new(&staging),
-                    limit,
-                    commands,
-                    output,
-                );
-            }
             let offline =
                 match (arguments.next().as_deref(), arguments.next()) {
                     (Some(mode), None) if mode == "offline" => true,

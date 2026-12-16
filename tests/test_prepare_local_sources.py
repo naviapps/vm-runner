@@ -123,11 +123,9 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
     def test_prepare_returns_a_receipt_for_the_published_archive(self):
         repositories = {self.tooling_url: self.source}
-        with patch("vm_runner.sources.restore_git_pack") as restore:
-            receipt = prepare(
-                self.workspace, repositories, self.output, source_manifest=self.source_manifest
-            )
-        restore.assert_not_called()
+        receipt = prepare(
+            self.workspace, repositories, self.output, source_manifest=self.source_manifest
+        )
         content = self.output.read_bytes()
         with zipfile.ZipFile(self.output) as packed:
             self.assertEqual(receipt["manifest"], json.loads(packed.read("manifest.json")))
@@ -290,7 +288,6 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                     packed.writestr("extra.pack", b"unlisted bytes")
             with (
                 self.subTest(extra=extra),
-                patch("vm_runner.sources.restore_git_pack") as restore,
                 self.assertRaisesRegex(ValueError, expected_error),
             ):
                 validate_archive(
@@ -299,8 +296,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                     destination,
                     source_manifest=self.source_manifest,
                 )
-            restore.assert_not_called()
             self.assertFalse(destination.exists())
+            self.assertFalse(list(self.root.glob(".source-intake-*")))
 
     def test_rejects_a_pack_changed_between_git_verification_and_archiving(self):
         def change_pack(repository, source, path):
@@ -395,28 +392,17 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             main(self.arguments(f"{self.tooling_url}={self.source}", f"{other_url}={other_source}"))
         self.assertEqual(stdout.getvalue().strip(), str(self.output))
         self.assertEqual(self.git_metadata(), metadata)
-        scratch_counts = []
-        run = subprocess.run
-
-        def observe_import(command, **kwargs):
-            if "index-pack" in command:
-                staging = Path(kwargs["stdin"].name).parent.parent
-                scratch_counts.append(
-                    (len(list(staging.rglob("*.pack"))), len(list(staging.rglob("*.git"))))
-                )
-            return run(command, **kwargs)
-
-        with patch("vm_runner.sources.subprocess.run", side_effect=observe_import):
-            verified = validate_archive(
-                self.output,
-                self.workspace,
-                self.root / "verified.zip",
-                source_manifest=self.source_manifest,
-            )
-        self.assertEqual(scratch_counts, [(1, 1), (1, 1)])
+        destination = self.root / "verified.zip"
+        verified = validate_archive(
+            self.output, self.workspace, destination, source_manifest=self.source_manifest
+        )
+        content = destination.read_bytes()
+        self.assertEqual(content, self.output.read_bytes())
+        self.assertEqual(verified["bytes"], len(content))
+        self.assertEqual(verified["sha256"], hashlib.sha256(content).hexdigest())
         manifest = verified["manifest"]
         self.assertEqual({source["url"]: source["revision"] for source in manifest}, locked)
-        with zipfile.ZipFile(self.output) as archive:
+        with zipfile.ZipFile(destination) as archive:
             for source in manifest:
                 imported = self.restore_mirror(archive, source)
                 self.assertEqual(

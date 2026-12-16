@@ -1,21 +1,26 @@
-//! Host dependency ZIPs. Git verification and acquisition stay with the caller.
+//! Write dependency ZIPs and verify offline intake before publication.
 
+use super::workspace_git::offline_query;
 use super::writer::ZipWriter;
 use super::{
-    DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, open_directory, visit_windows_zip,
+    DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file, open_directory,
+    visit_windows_zip,
 };
 use crate::receipt::lower_hex;
-use rustix::fs::{FileType, Mode, OFlags, openat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, openat, unlinkat};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use zip::{CompressionMethod, ZipArchive};
 
 const MANIFEST: &str = "manifest.json";
 const MAXIMUM_MANIFEST_BYTES: u64 = 16 * 1024;
+const BRANCH: &str = "ci-source";
+const BRANCH_REF: &str = "refs/heads/ci-source";
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
 const ZIP_LIMIT: &str = "Source archive exceeds size limit";
 
@@ -27,6 +32,14 @@ struct Pack {
     url: String,
     pack: String,
     sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin {
+    repository: String,
+    revision: String,
+    url: String,
 }
 
 impl Pack {
@@ -50,7 +63,7 @@ fn reply(output: &mut impl Write, message: impl Serialize) -> Result<()> {
 }
 
 fn new_private_file(directory: &File, name: impl AsRef<Path>) -> io::Result<File> {
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
     Ok(openat(directory, name.as_ref(), flags, Mode::RUSR | Mode::WUSR)?.into())
 }
 
@@ -116,24 +129,13 @@ pub(crate) fn write(
     )
 }
 
-pub(crate) fn read(
-    archive: File,
-    staging: &Path,
-    limit: u64,
-    mut commands: impl BufRead,
-    mut output: impl Write,
-) -> Result<()> {
-    let metadata = archive.metadata()?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return Err("Expected an ordinary source ZIP".into());
-    }
-    if metadata.len() > limit {
-        return Err(ZIP_LIMIT.into());
-    }
-    let invalid = |error| format!("Invalid source ZIP: {error}");
-    let mut archive = ZipArchive::new(BufReader::new(archive)).map_err(invalid)?;
+fn invalid(error: zip::result::ZipError) -> String {
+    format!("Invalid source ZIP: {error}")
+}
+
+fn read_manifest(archive: &mut ZipArchive<BufReader<File>>, limit: u64) -> Result<Vec<Pack>> {
     let mut members = HashSet::new();
-    visit_windows_zip(&mut archive, limit, invalid, |_, name, directory, entry| {
+    visit_windows_zip(archive, limit, invalid, |_, name, directory, entry| {
         if directory
             || !matches!(
                 entry.compression(),
@@ -173,24 +175,150 @@ pub(crate) fn read(
         return Err("Source archive members differ from its manifest".into());
     }
 
-    let staging = open_directory(staging)?;
-    reply(&mut output, &manifest)?;
-    for item in manifest {
-        // The caller restores and removes the previous pack before requesting another.
-        let mut advance = [0];
-        commands.read_exact(&mut advance)?;
-        if advance != *b"\n" {
-            return Err("Invalid source ZIP extraction request".into());
+    Ok(manifest)
+}
+
+fn match_pins(manifest: &[Pack], input: impl Read) -> Result<()> {
+    // Compact identities are smaller than the full manifest, which also includes pack digests.
+    let mut encoded = Vec::new();
+    input
+        .take(MAXIMUM_MANIFEST_BYTES + 1)
+        .read_to_end(&mut encoded)?;
+    if encoded.len() as u64 > MAXIMUM_MANIFEST_BYTES {
+        return Err("Source manifest differs from captured pins".into());
+    }
+    let mut expected = HashMap::new();
+    for pin in serde_json::from_slice::<Vec<Pin>>(&encoded)? {
+        if expected
+            .insert(pin.url, (pin.repository, pin.revision))
+            .is_some()
+        {
+            return Err("Source manifest differs from captured pins".into());
         }
+    }
+    for item in manifest {
+        if expected
+            .remove(&item.url)
+            .as_ref()
+            .is_none_or(|(repository, revision)| {
+                repository != &item.repository || revision != &item.revision
+            })
+        {
+            return Err("Source manifest differs from captured pins".into());
+        }
+    }
+    if !expected.is_empty() {
+        return Err("Source archive omits captured pins".into());
+    }
+    Ok(())
+}
+
+fn restore_pack(mirror: &Path, file: File, size: u64, revision: &str) -> Result<()> {
+    let git = |args: &[&str], input| {
+        offline_query(mirror, args, input, "Offline source pack verification")
+    };
+    DirBuilder::new().mode(0o700).create(mirror)?;
+    git(
+        &[
+            "init",
+            "--bare",
+            "--template=",
+            "--object-format=sha1",
+            "--initial-branch",
+            BRANCH,
+        ],
+        None,
+    )?;
+    let mut boundary = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(mirror.join("shallow"))?;
+    writeln!(boundary, "{revision}")?;
+    let installed = git(&["index-pack", "--stdin", "--strict"], Some(file))?;
+    let pack = std::str::from_utf8(&installed)?
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("pack\t"))
+        .filter(|digest| lower_hex(digest, &[40]))
+        .ok_or("Source pack was not installed")?;
+    let stored = mirror
+        .join("objects/pack")
+        .join(format!("pack-{pack}.pack"));
+    if stored.metadata()?.len() != size {
+        return Err("Source pack contains trailing data".into());
+    }
+    if git(&["cat-file", "-t", revision], None)? != b"commit\n" {
+        return Err("Source pack revision is not a commit".into());
+    }
+    git(&["update-ref", BRANCH_REF, revision], None)?;
+    if !git(
+        &[
+            "fsck",
+            "--full",
+            "--strict",
+            "--unreachable",
+            "--no-reflogs",
+        ],
+        None,
+    )?
+    .is_empty()
+    {
+        return Err("Source pack contains objects outside its pinned revision".into());
+    }
+    fs::remove_dir_all(mirror)?;
+    Ok(())
+}
+
+pub(crate) fn verify_offline(
+    source: &Path,
+    staged: &Path,
+    limit: u64,
+    pins: impl Read,
+) -> Result<Value> {
+    let parent = staged
+        .parent()
+        .ok_or("Expected a source staging directory")?;
+    let directory = open_directory(parent)?;
+    let metadata = fstat(&directory)?;
+    if metadata.st_uid != rustix::process::geteuid().as_raw() || metadata.st_mode & 0o077 != 0 {
+        return Err("Expected a private source staging directory".into());
+    }
+    let mut sealed = new_private_file(
+        &directory,
+        staged.file_name().ok_or("Expected a source ZIP name")?,
+    )?;
+    let mut receipt = capture_file(source, limit, &mut sealed).map_err(|error| {
+        let text = error.to_string();
+        format!(
+            "Offline source archive: {}",
+            text.strip_prefix("Input capture ").unwrap_or(&text)
+        )
+    })?;
+    fchmod(&sealed, Mode::RUSR)?;
+    if sealed.metadata()?.len() == 0 {
+        return Err("Expected an ordinary source ZIP".into());
+    }
+    sealed.rewind()?;
+    let mut archive = ZipArchive::new(BufReader::new(sealed)).map_err(invalid)?;
+    let manifest = read_manifest(&mut archive, limit)?;
+    match_pins(&manifest, pins)?;
+
+    let mirror = parent.join("verify.git");
+    for item in &manifest {
         let entry = archive.by_name(&item.pack).map_err(invalid)?;
         let size = entry.size();
         let mut content = DigestReader::new(entry, size);
-        let mut file = new_private_file(&staging, &item.pack)?;
+        let mut file = new_private_file(&directory, &item.pack)?;
+        // Keep the verified bytes on one descriptor and free them after Git consumes it.
+        unlinkat(&directory, &item.pack, AtFlags::empty())?;
         let count = io::copy(&mut content, &mut file)?;
         if count != size || content.finish()? != item.sha256 {
             return Err("Source pack checksum changed".into());
         }
-        reply(&mut output, ())?;
+        file.rewind()?;
+        restore_pack(&mirror, file, size, &item.revision)?;
     }
-    Ok(())
+    receipt["manifest"] = serde_json::to_value(manifest)?;
+    Ok(receipt)
 }
