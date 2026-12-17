@@ -174,7 +174,7 @@ mod tests {
             let size = archive.len() as u64;
             let digest = hex_digest(&Sha256::digest(&archive));
             let extract =
-                |digest, size| super::extract(&source, &workspace, digest, size, &reserved);
+                |digest: &str, size| super::extract(&source, &workspace, digest, size, &reserved);
             assert!(
                 extract(&"0".repeat(64), size)
                     .unwrap_err()
