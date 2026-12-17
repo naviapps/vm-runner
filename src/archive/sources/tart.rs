@@ -1,12 +1,12 @@
 //! Install a hosted source ZIP in a private Tart job directory.
 
 use super::{
-    DigestReader, MANIFEST, Result, file_origin, github_repository, invalid, new_private_file,
-    pins, private_directory, read_manifest, require_directory_identity, restore_git_pack,
-    stage_pack,
+    DIRECTORY_FLAGS, DigestReader, MANIFEST, Result, file_origin, github_repository,
+    install_archive_pack, invalid, new_private_file, pins, private_directory, read_manifest,
+    require_directory_identity,
 };
 use crate::receipt::lower_hex;
-use rustix::fs::{AtFlags, Mode, RenameFlags, mkdirat, renameat_with, statat, unlinkat};
+use rustix::fs::{AtFlags, Mode, RenameFlags, mkdirat, openat, renameat_with, statat, unlinkat};
 use rustix::io::Errno;
 use std::collections::HashSet;
 use std::fs::{File, Permissions};
@@ -88,15 +88,16 @@ pub(crate) fn install(directory: &Path, bytes: u64, sha256: &str, input: impl Re
     let installed_sources = directory.join(SOURCES);
     let mut config = new_private_file(&stage, CONFIG)?;
     for (index, item) in manifest.iter().enumerate() {
-        let (file, size) = stage_pack(&mut archive, &stage, item)?;
         let name = format!("{index}.git");
-        restore_git_pack(
-            &sources.join(&name),
-            file,
-            size,
-            &item.revision,
-            &item.sha256,
-        )?;
+        mkdirat(&owned_sources, name.as_str(), Mode::RWXU)?;
+        let mirror = openat(
+            &owned_sources,
+            name.as_str(),
+            DIRECTORY_FLAGS,
+            Mode::empty(),
+        )?
+        .into();
+        install_archive_pack(&mut archive, &stage, &mirror, item)?;
         let origin = file_origin(&installed_sources.join(name))?;
         // Both URLs use alphabets that can be embedded literally in Git config.
         writeln!(config, "[url \"{origin}\"]\n\tinsteadOf = {}", item.url)?;
@@ -104,6 +105,7 @@ pub(crate) fn install(directory: &Path, bytes: u64, sha256: &str, input: impl Re
     new_private_file(&owned_sources, MANIFEST)?.write_all(&encoded)?;
 
     require_directory_identity(directory, &job)?;
+    require_directory_identity(&sources, &owned_sources)?;
     renameat_with(&stage, SOURCES, &job, SOURCES, RenameFlags::NOREPLACE)?;
     if let Err(error) = renameat_with(&stage, CONFIG, &job, CONFIG, RenameFlags::NOREPLACE) {
         renameat_with(&job, SOURCES, &stage, SOURCES, RenameFlags::NOREPLACE)?;

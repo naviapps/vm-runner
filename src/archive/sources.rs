@@ -325,11 +325,12 @@ fn read_manifest(
     Ok((manifest, bytes))
 }
 
-fn stage_pack(
+fn install_archive_pack(
     archive: &mut ZipArchive<BufReader<File>>,
     directory: &File,
+    mirror: &File,
     item: &Pack,
-) -> Result<(File, u64)> {
+) -> Result<()> {
     let entry = archive.by_name(&item.pack).map_err(invalid)?;
     let size = entry.size();
     let mut content = DigestReader::new(entry, size);
@@ -341,7 +342,13 @@ fn stage_pack(
         return Err(format!("Source pack checksum changed: {}", item.pack).into());
     }
     file.rewind()?;
-    Ok((file, size))
+    let before = source_git_pack::check_input(&mut file, size, &item.revision, &item.sha256)?;
+    // Git consumes the same private descriptor whose bytes were just checked.
+    install_pack(mirror, file.try_clone()?, size, &item.revision, None)?;
+    if file_identity(&file.metadata()?) != file_identity(&before) {
+        return Err("Source pack changed during Git verification".into());
+    }
+    Ok(())
 }
 
 fn match_pins(manifest: &[Pack], pins: Vec<Pin>) -> Result<()> {
@@ -645,11 +652,10 @@ pub(crate) fn verify_offline(
 
     let mirror = parent.join("verify.git");
     for item in &manifest {
-        let (file, size) = stage_pack(&mut archive, &directory, item)?;
         mkdirat(&directory, "verify.git", Mode::RWXU)?;
         let result = (|| {
             let mirror = openat(&directory, "verify.git", DIRECTORY_FLAGS, Mode::empty())?.into();
-            install_pack(&mirror, file, size, &item.revision, None)
+            install_archive_pack(&mut archive, &directory, &mirror, item)
         })();
         fs::remove_dir_all(&mirror)?;
         result?;

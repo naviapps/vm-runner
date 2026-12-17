@@ -408,6 +408,24 @@ fn hosted_tart_rejects_unlisted_members_and_late_pack_failure_without_publishing
         "Source pack checksum changed: 1.pack",
     );
     assert_eq!(fixture.staging.read_dir().unwrap().count(), 0);
+
+    let blob = String::from_utf8(git(
+        &fixture.repository,
+        &["hash-object", "-w", "--stdin"],
+        b"unreachable",
+    ))
+    .unwrap();
+    let extra = fixture.pack(&blob);
+    manifest[1]["sha256"] = json!(sha256(&extra));
+    let archive = hosted_zip(
+        &serde_json::to_vec(&manifest).unwrap(),
+        &[("0.pack", &pack), ("1.pack", &extra)],
+    );
+    rejected(
+        fixture.install_tart(&fixture.staging, &archive, archive.len(), &sha256(&archive)),
+        "objects outside its pinned revision",
+    );
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 0);
 }
 
 #[test]
