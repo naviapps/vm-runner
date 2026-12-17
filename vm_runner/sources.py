@@ -379,7 +379,7 @@ def _verified_pinned_archive(archive, staged, pin_bytes, maximum_bytes, companio
 
         def verification_timeout():
             if (count := pin_count()) is not None:
-                # Allow one ZIP copy and up to one extraction and five Git checks per pack.
+                # Allow one ZIP copy and budget for extraction and four Git commands per pack.
                 return SOURCE_ZIP_TIMEOUT * (1 + 2 * count)
             return None
 

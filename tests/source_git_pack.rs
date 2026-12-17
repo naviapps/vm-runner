@@ -635,6 +635,34 @@ fn rejects_wrong_or_invalid_pack_bytes_and_cleans_staging() {
 }
 
 #[test]
+fn rejects_null_and_non_commit_pack_revisions() {
+    let fixture = Fixture::new();
+    let empty_pack = git(&fixture.repository, &["pack-objects", "--stdout"], b"");
+    fixture.reject(
+        &empty_pack,
+        &"0".repeat(40),
+        &sha256(&empty_pack),
+        empty_pack.len(),
+        "full SHA-1 commit",
+    );
+
+    let tree =
+        String::from_utf8(git(&fixture.repository, &["rev-parse", "HEAD^{tree}"], b"")).unwrap();
+    let pack = git(
+        &fixture.repository,
+        &["pack-objects", "--stdout", "--revs"],
+        tree.as_bytes(),
+    );
+    fixture.reject(
+        &pack,
+        tree.trim_end(),
+        &sha256(&pack),
+        pack.len(),
+        "verification failed",
+    );
+}
+
+#[test]
 fn requires_private_staging_and_preserves_existing_destinations() {
     let fixture = Fixture::new();
     let pack = fixture.pack("");

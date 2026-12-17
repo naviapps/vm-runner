@@ -8,6 +8,7 @@ use std::process::Command;
 
 const BRANCH: &str = "ci-source";
 pub(crate) const BRANCH_REF: &str = "refs/heads/ci-source";
+const NULL_SHA1: &str = "0000000000000000000000000000000000000000";
 
 pub(crate) fn configure_offline_git(command: &mut Command, null: &str) {
     command
@@ -40,7 +41,8 @@ pub(crate) fn check_input(
     revision: &str,
     sha256: &str,
 ) -> Check<Metadata> {
-    if !lower_hex(revision, 40) || !lower_hex(sha256, 64) {
+    // Git interprets the null object ID as a request to delete the branch.
+    if !lower_hex(revision, 40) || revision == NULL_SHA1 || !lower_hex(sha256, 64) {
         return Err("Source pack requires a full SHA-1 commit and lowercase SHA-256 digest".into());
     }
     let metadata = input.metadata()?;
@@ -119,12 +121,7 @@ pub(crate) fn install(
         // The caller may retain a writable descriptor to the input.
         verify_digest(&stored, size, expected)?;
     }
-    if !matches!(
-        git(&["cat-file", "-t", revision], None)?.as_slice(),
-        b"commit\n" | b"commit\r\n"
-    ) {
-        return Err("Source pack revision is not a commit".into());
-    }
+    // Git only accepts an existing commit as the new value of a branch.
     git(&["update-ref", BRANCH_REF, revision], None)?;
     check_objects(git)
 }
