@@ -124,30 +124,26 @@ fn staged_identity(metadata: &Stat) -> Result<Value> {
 }
 
 struct SourceZip {
-    directory: File,
     archive: ZipWriter<BufWriter<File>>,
     manifest: Vec<Pack>,
     remaining: u64,
 }
 
 impl SourceZip {
-    fn create(directory: File, name: &OsStr, limit: u64) -> Result<Self> {
-        let file = new_private_file(&directory, name)?;
+    fn create(directory: &File, name: &OsStr, limit: u64) -> Result<Self> {
+        let file = new_private_file(directory, name)?;
         Ok(Self {
-            directory,
             archive: ZipWriter::new(BufWriter::new(file), limit, ZIP_LIMIT),
             manifest: Vec::new(),
             remaining: limit,
         })
     }
 
-    fn append(&mut self, item: Pack) -> Result<()> {
+    fn write_pack(&mut self, name: &str, member: &SourceMember<'_>) -> Result<String> {
         if self.manifest.len() >= MAXIMUM_ZIP_ENTRIES - 1 {
             return Err("Source archive has too many entries".into());
         }
-        item.check(self.manifest.len())?;
         let changed = "Source pack changed after Git verification";
-        let member = SourceMember::open(&self.directory, &item.pack).map_err(|_| changed)?;
         if FileType::from_raw_mode(member.before.st_mode) != FileType::RegularFile {
             return Err(changed.into());
         }
@@ -155,17 +151,25 @@ impl SourceZip {
             if size > self.remaining {
                 return Err(EXPANDED_LIMIT.into());
             }
-            self.archive.stored_file(&item.pack, size, file)
+            self.archive.stored_file(name, size, file)
         })?;
+        self.remaining -= size;
+        Ok(digest)
+    }
+
+    fn append(&mut self, directory: &File, item: Pack) -> Result<()> {
+        item.check(self.manifest.len())?;
+        let changed = "Source pack changed after Git verification";
+        let member = SourceMember::open(directory, &item.pack).map_err(|_| changed)?;
+        let digest = self.write_pack(&item.pack, &member)?;
         if digest != item.sha256 {
             return Err(changed.into());
         }
-        self.remaining -= size;
         self.manifest.push(item);
         Ok(())
     }
 
-    fn finish(mut self, bounded_manifest: bool) -> Result<(Value, File)> {
+    fn finish(mut self, bounded_manifest: bool) -> Result<Value> {
         if self.manifest.is_empty() {
             return Err("Source manifest must be a nonempty list".into());
         }
@@ -179,13 +183,12 @@ impl SourceZip {
         self.archive
             .stored_file(MANIFEST, encoded.len() as u64, encoded.as_slice())?;
         let (bytes, sha256) = self.archive.finish()?;
-        let receipt = json!({
+        Ok(json!({
             "bytes": bytes,
             "sha256": sha256,
             "manifest": self.manifest,
             "manifestSHA256": hex_digest(&Sha256::digest(&encoded)),
-        });
-        Ok((receipt, self.directory))
+        }))
     }
 }
 
@@ -272,7 +275,7 @@ pub(crate) fn write_actions(
     let upload = upload_name
         .map(|name| detach_upload(&directory, name))
         .transpose()?;
-    let mut archive = SourceZip::create(directory, name, limit)?;
+    let mut archive = SourceZip::create(&directory, name, limit)?;
     reply(&mut output, &pins)?;
     let invalid = "Source manifest identity changed";
     for (index, pin) in pins.into_iter().enumerate() {
@@ -280,13 +283,16 @@ pub(crate) fn write_actions(
         commands.read_exact(&mut digest).map_err(|_| invalid)?;
         let sha256 = digest.strip_suffix(b"\n").ok_or(invalid)?;
         let sha256 = std::str::from_utf8(sha256).map_err(|_| invalid)?;
-        archive.append(pin.into_pack(format!("{index}.pack"), sha256.to_owned()))?;
+        archive.append(
+            &directory,
+            pin.into_pack(format!("{index}.pack"), sha256.to_owned()),
+        )?;
         reply(&mut output, ())?;
     }
     if !commands.fill_buf()?.is_empty() {
         return Err(invalid.into());
     }
-    let (mut receipt, directory) = archive.finish(bounded_manifest)?;
+    let mut receipt = archive.finish(bounded_manifest)?;
     if let Some(mut upload) = upload {
         reply(&mut output, ())?;
         let retained = capture_written_archive(&directory, name, &receipt, &mut upload)?;
@@ -325,25 +331,25 @@ pub(crate) fn write_local(
         .ok_or("Expected a source staging directory")?;
     let name = pending.file_name().ok_or("Expected a source ZIP name")?;
     let directory = private_directory(staging)?;
-    let mut archive = SourceZip::create(directory, name, limit)?;
+    let mut archive = SourceZip::create(&directory, name, limit)?;
     for (index, (pin, origin)) in pins.into_iter().zip(origins.into_values()).enumerate() {
         let name = format!("{index}.pack");
         let origin = Path::new(OsStr::from_bytes(&origin));
-        let sha256 = export_git_pack(
-            SourceOrigin::Local(origin),
-            &staging.join(&name),
-            &pin.revision,
-        )
-        .map_err(|error| {
+        let export_error = |error| {
             format!(
                 "Cannot export the pinned local commit for {}: {error}",
                 pin.url
             )
+        };
+        let sha256 = with_git_pack_repository(staging, &directory, |stage| {
+            let path = fetch_git_pack(stage, SourceOrigin::Local(origin), &pin.revision)
+                .map_err(export_error)?;
+            let pack = check_git_pack(stage, &path).map_err(export_error)?;
+            archive.write_pack(&name, &pack)
         })?;
-        archive.append(pin.into_pack(name.clone(), sha256))?;
-        unlinkat(&archive.directory, name.as_str(), AtFlags::empty())?;
+        archive.manifest.push(pin.into_pack(name, sha256));
     }
-    let (mut receipt, directory) = archive.finish(true)?;
+    let mut receipt = archive.finish(true)?;
     let staged = capture_written_archive(&directory, name, &receipt, io::sink())?;
     require_directory_identity(staging, &directory)?;
     receipt["stagedIdentity"] = staged_identity(&staged)?;
@@ -533,11 +539,11 @@ fn single_pack(repository: &File) -> Result<std::path::PathBuf> {
     pack.ok_or_else(|| INVALID_PACK.into())
 }
 
-pub(crate) fn export_git_pack(
+fn fetch_git_pack(
+    stage: &File,
     origin: SourceOrigin<'_>,
-    destination: &Path,
     revision: &str,
-) -> Result<String> {
+) -> Result<std::path::PathBuf> {
     if !lower_hex(revision, &[40]) {
         return Err("Source pack requires a full SHA-1 commit".into());
     }
@@ -557,6 +563,59 @@ pub(crate) fn export_git_pack(
             (url, Some(gh))
         }
     };
+    source_git_pack::init(pack_query(stage))?;
+    fetch_source(stage, url, &format!("{revision}:{BRANCH_REF}"), gh)?;
+    if offline_query(
+        stage,
+        &["rev-list", "--max-count=2", "HEAD"],
+        None,
+        "Source Git revision verification",
+    )? != format!("{revision}\n").as_bytes()
+    {
+        return Err("Source Git revision changed".into());
+    }
+    single_pack(stage)
+}
+
+fn check_git_pack<'a>(stage: &'a File, path: &'a Path) -> Result<SourceMember<'a>> {
+    let pack =
+        SourceMember::open_with_owner(stage, path, Some(rustix::process::geteuid().as_raw()))
+            .map_err(|_| "Source Git fetch did not produce a single ordinary pack")?;
+    source_git_pack::check_objects(pack_query(stage))?;
+    pack.recheck("Source pack changed during Git verification")?;
+    Ok(pack)
+}
+
+fn with_git_pack_repository<T>(
+    parent: &Path,
+    directory: &File,
+    operation: impl FnOnce(&File) -> Result<T>,
+) -> Result<T> {
+    let staged_name = format!(".git-pack-{}", std::process::id());
+    mkdirat(directory, staged_name.as_str(), Mode::RWXU)?;
+    let stage = openat(
+        directory,
+        staged_name.as_str(),
+        DIRECTORY_FLAGS,
+        Mode::empty(),
+    )?
+    .into();
+    let result = operation(&stage);
+    let staged = parent.join(staged_name);
+    let cleanup = (|| {
+        require_directory_identity(parent, directory)?;
+        require_directory_identity(&staged, &stage)?;
+        fs::remove_dir_all(&staged)?;
+        Ok(())
+    })();
+    result.and_then(|value| cleanup.map(|()| value))
+}
+
+pub(crate) fn export_git_pack(
+    origin: SourceOrigin<'_>,
+    destination: &Path,
+    revision: &str,
+) -> Result<String> {
     let parent = destination
         .parent()
         .ok_or("Expected a source staging directory")?;
@@ -564,52 +623,20 @@ pub(crate) fn export_git_pack(
         .file_name()
         .ok_or("Expected a source pack name")?;
     let directory = private_directory(parent)?;
-    let staged_name = format!(".git-pack-{}", std::process::id());
-    mkdirat(&directory, staged_name.as_str(), Mode::RWXU)?;
-    let stage = openat(
-        &directory,
-        staged_name.as_str(),
-        DIRECTORY_FLAGS,
-        Mode::empty(),
-    )?
-    .into();
-    let result = (|| {
+    with_git_pack_repository(parent, &directory, |stage| {
         // Also reject names that alias the scratch directory on case-insensitive filesystems.
         match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => return Err("Source pack destination already exists".into()),
             Err(Errno::NOENT) => {}
             Err(error) => return Err(error.into()),
         }
-        source_git_pack::init(pack_query(&stage))?;
-        fetch_source(&stage, url, &format!("{revision}:{BRANCH_REF}"), gh)?;
-        if offline_query(
-            &stage,
-            &["rev-list", "--max-count=2", "HEAD"],
-            None,
-            "Source Git revision verification",
-        )? != format!("{revision}\n").as_bytes()
-        {
-            return Err("Source Git revision changed".into());
-        }
-        let path = single_pack(&stage)?;
-        let pack =
-            SourceMember::open_with_owner(&stage, &path, Some(rustix::process::geteuid().as_raw()))
-                .map_err(|_| "Source Git fetch did not produce a single ordinary pack")?;
+        let path = fetch_git_pack(stage, origin, revision)?;
+        let pack = check_git_pack(stage, &path)?;
         let (_, digest) = pack.read_file("Source pack changed while hashing", |_, _| Ok(()))?;
-        source_git_pack::check_objects(pack_query(&stage))?;
-        pack.recheck("Source pack changed during Git verification")?;
         require_directory_identity(parent, &directory)?;
         linkat(&pack.parent, pack.leaf, &directory, name, AtFlags::empty())?;
         Ok(digest)
-    })();
-    let staged = parent.join(staged_name);
-    let cleanup = (|| {
-        require_directory_identity(parent, &directory)?;
-        require_directory_identity(&staged, &stage)?;
-        fs::remove_dir_all(&staged)?;
-        Ok(())
-    })();
-    result.and_then(|digest| cleanup.map(|()| digest))
+    })
 }
 
 pub(crate) fn restore_git_pack(
