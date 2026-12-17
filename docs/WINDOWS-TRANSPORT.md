@@ -75,10 +75,10 @@ succeeds.
 For a ZIP supplied by path, the host companion copies and validates the same
 private file in one call. The caller's upload deadline includes this preflight.
 Installing Git dependencies requires a verified source archive from the host
-companion. The guest checks the exact manifest bytes against its recorded
-checksum before reading the Git options and restoring the pinned packs. The
+companion. The native guest helper checks the exact manifest bytes against the
+recorded checksum before restoring the pinned packs. Before the VM boots, the
 hosted Windows ZIP writer enforces the same 16 KiB manifest limit as offline
-verification before the VM boots.
+verification.
 
 For a caller-owned local ZIP, `prepare_owned_source_archive` uses the same open
 private file for validation, SHA-256 and upload. It can read up to 64 exact
@@ -106,22 +106,22 @@ receipt records the transferred hash and completion state.
 Actions private Git sources use a distinct nested `sourceTransfer` name and lease.
 ZIP extraction uses the helper admitted under the outer job lease and the
 workspace authorized under the transfer lease. An exclusive source setup moves
-the leased upload to the runner's `sources` directory. The same native helper
-checks each pack's size and digest and verifies the restored mirror's shallow
-boundary and exact commit `HEAD`. The
-guest publishes Git configuration with a completion marker after all mirrors
-pass. When acknowledging a completed setup, the same helper verifies the
-retained pack and mirror without rewriting either. A repeated frame waits for
-an incomplete setup. Source setup allows three transport failures within a
-120-second deadline. Partial ownership or setup fails closed and the existing
-VM cleanup discards the transfer directories.
+the leased upload to the runner's `sources` directory. One native helper call
+checks each pack's size and digest and verifies every restored mirror's shallow
+boundary and exact commit `HEAD`. The helper returns the ordered canonical Git
+URLs after all mirrors pass. The guest uses those URLs to publish Git
+configuration and a completion marker. When acknowledging a completed setup,
+one helper call verifies all retained packs and mirrors without rewriting them.
+A repeated frame waits for an incomplete setup. Source setup allows three
+transport failures within a 120-second deadline. Partial ownership or setup
+fails closed and the existing VM cleanup discards the transfer directories.
 
 ## Native helper
 
 VM Runner captures the pinned ARM64 executable on the host and installs those
 exact bytes in a private `.windows-helper` directory under the job's work root. The
 `windowsHelper` receipt records the job lease and executable SHA-256. It records
-protocol 4 only after the uploaded executable answers the native probe.
+protocol 5 only after the uploaded executable answers the native probe.
 A lost upload response permits inspection of the same files and lease. A partial
 or foreign installation requires baseline restoration.
 

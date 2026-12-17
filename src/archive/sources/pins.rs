@@ -2,6 +2,7 @@
 
 use super::{Pin, Result, github_repository};
 use crate::receipt::lower_hex;
+use crate::source_manifest::valid_url;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use std::{borrow::Cow, collections::HashSet, fmt, str};
@@ -72,41 +73,6 @@ pub(super) fn read(bytes: &[u8], enrolled: Option<&HashSet<String>>) -> Result<V
             })
         })
         .collect()
-}
-
-pub(super) fn valid_url(url: &str) -> bool {
-    let Some((authority, path)) = url
-        .strip_prefix("https://")
-        .and_then(|value| value.split_once('/'))
-    else {
-        return false;
-    };
-    let (host, port) = authority
-        .split_once(':')
-        .map_or((authority, None), |(host, port)| (host, Some(port)));
-    let host_character = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    host.len() <= 253
-        && host.split('.').all(|label| {
-            let bytes = label.as_bytes();
-            bytes.len() <= 63
-                && bytes.first().is_some_and(host_character)
-                && bytes.last().is_some_and(host_character)
-                && bytes
-                    .iter()
-                    .all(|byte| *byte == b'-' || host_character(byte))
-        })
-        && port.is_none_or(|port| {
-            !port.starts_with('0')
-                && port.bytes().all(|byte| byte.is_ascii_digit())
-                && port.parse::<u16>().is_ok_and(|port| port != 443)
-        })
-        && path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && !part.eq_ignore_ascii_case(".git")
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte))
-        })
 }
 
 fn decode(bytes: &[u8]) -> Result<Cow<'_, str>> {

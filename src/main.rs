@@ -4,6 +4,7 @@ mod archive_writer;
 mod digest;
 mod receipt;
 mod source_git_pack;
+mod source_manifest;
 
 use receipt::Location;
 use serde_json::Value;

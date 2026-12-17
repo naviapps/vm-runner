@@ -640,7 +640,7 @@ class ParallelsTests(unittest.TestCase):
         directory = str(PureWindowsPath(self.profile["work_root"]) / self.vm.name)
         return directory, lease
 
-    def source_archive(self, *, size=2 * 1024 * 1024 + 100, install_helper=True):
+    def source_archive(self, *, size=2 * 1024 * 1024 + 100, install_helper=True, extra_pack=False):
         self.runner_archive()
         self.vm.verify = Mock()
         self.vm.is_running = Mock(return_value=True)
@@ -651,28 +651,31 @@ class ParallelsTests(unittest.TestCase):
         git_path.touch()
         self.runner_directory, lease = self.bind_windows_job()
         self.guest_path(self.runner_directory).mkdir(parents=True)
-        data = os.urandom(size)
-        self.source_revision = "a" * 40
-        manifest = json.dumps(
-            [
-                {
-                    "repository": "example/private",
-                    "pack": "0.pack",
-                    "revision": self.source_revision,
-                    "url": "https://github.com/example/private.git",
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                }
-            ]
-        ).encode("utf-8")
+        packs = [("example/private", "a" * 40, os.urandom(size))]
+        if extra_pack:
+            packs.append(("example/another", "b" * 40, b"another test pack"))
+        entries = [
+            {
+                "repository": repository,
+                "pack": f"{index}.pack",
+                "revision": revision,
+                "url": f"https://github.com/{repository}.git",
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+            for index, (repository, revision, data) in enumerate(packs)
+        ]
+        manifest = json.dumps(entries).encode("utf-8")
         self.manifest_digest = hashlib.sha256(manifest).hexdigest()
         archive = Path(self.temporary.name) / "sources.zip"
         with zipfile.ZipFile(archive, "w") as packed:
             packed.writestr("manifest.json", manifest)
-            packed.writestr("0.pack", data)
+            for entry, (_, _, data) in zip(entries, packs, strict=True):
+                packed.writestr(entry["pack"], data)
         self.source_calls, self.restored_mirrors, self.verified_mirrors = [], [], []
+        self.pack_operations = []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
-        self.helper_protocol = b"4\r\n"
+        self.helper_protocol = b"5\r\n"
         helper_path = Path(self.temporary.name) / SOURCE_PACK_HELPER
         self.vm.host.update(windows_source_helper_fixture(helper_path))
         self.helper = prepare_windows_source_helper(self.vm.host)
@@ -680,27 +683,35 @@ class ParallelsTests(unittest.TestCase):
         helper_path.write_bytes(b"different host executable after preflight")
 
         def run(command, **options):
-            self.assertEqual(Path(command[0]), self.guest_helper)
-            self.assertEqual(Path(command[2]), git_path)
-            mirror = Path(command[3])
-            revision = command[4]
-            self.assertEqual(command[5], hashlib.sha256(data).hexdigest())
-            self.assertEqual(int(command[6]), len(data))
-            self.assertGreater(int(command[7]), 0)
-            stream = options["stdin"]
-            self.assertEqual(stream.tell(), 0)
-            self.assertEqual(
-                hashlib.file_digest(stream, "sha256").digest(), hashlib.sha256(data).digest()
-            )
-            self.assertEqual(revision, self.source_revision)
-            if command[1] == "--prepare-source-git-pack-windows-v1":
-                mirror.mkdir()
-                self.restored_mirrors.append(mirror)
+            helper, operation, git, sources, digest, timeout = command
+            self.assertEqual(Path(helper), self.guest_helper)
+            self.assertEqual(Path(git), git_path)
+            root = self.guest_path(self.runner_directory) / "sources"
+            self.assertEqual(Path(sources), root)
+            self.assertEqual(digest, self.manifest_digest)
+            self.assertEqual((root / "manifest.json").read_bytes(), manifest)
+            self.assertGreater(int(timeout), 0)
+            self.assertEqual(options["stdin"], subprocess.DEVNULL)
+            self.pack_operations.append(operation)
+            mirrors = []
+            for entry, (_, _, data) in zip(entries, packs, strict=True):
+                pack = root / entry["pack"]
+                with pack.open("rb") as stream:
+                    self.assertEqual(
+                        hashlib.file_digest(stream, "sha256").hexdigest(), entry["sha256"]
+                    )
+                self.assertEqual(pack.stat().st_size, len(data))
+                mirrors.append(pack.with_suffix(".git"))
+            if operation == "--prepare-source-git-packs-windows-v1":
+                for mirror in mirrors:
+                    mirror.mkdir()
+                self.restored_mirrors.extend(mirrors)
             else:
-                self.assertEqual(command[1], "--verify-source-git-pack-windows-v1")
-                self.assertTrue(mirror.is_dir())
-                self.verified_mirrors.append(mirror)
-            return Mock(returncode=0, stdout=b"")
+                self.assertEqual(operation, "--verify-source-git-packs-windows-v1")
+                self.assertTrue(all(mirror.is_dir() for mirror in mirrors))
+                self.verified_mirrors.extend(mirrors)
+            urls = [entry["url"] for entry in entries]
+            return Mock(returncode=0, stdout=json.dumps(urls, separators=(",", ":")).encode())
 
         def transport(script, **options):
             if "input" not in options:  # Private ACL setup, no command payload.
@@ -752,7 +763,7 @@ class ParallelsTests(unittest.TestCase):
                     windows_local_guest.extract(value)
                 return Mock(stdout=b"")
             self.assertEqual(action, "sources")
-            self.assertEqual(self.receipt["windowsHelper"]["protocol"], 4)
+            self.assertEqual(self.receipt["windowsHelper"]["protocol"], 5)
             self.assertIn("Get-FileHash -InputStream $f", script)
             self.assertIn(lease, script)
             if self.drop_setup_before:
@@ -805,7 +816,7 @@ class ParallelsTests(unittest.TestCase):
 
     def test_sources_use_existing_chunk_upload_and_recover_lost_chunk_and_setup_ack(self):
         chunk_bytes = windows_local_guest.SOURCE_CHUNK_BYTES
-        archive, digest = self.source_archive(size=2 * chunk_bytes + 100)
+        archive, digest = self.source_archive(size=2 * chunk_bytes + 100, extra_pack=True)
         self.drop_chunk, self.drop_setup = True, True
         with patch("vm_runner.local_windows.time.sleep"):
             self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
@@ -818,10 +829,14 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(transfer["setupTransportRetries"], 1)
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 4)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 5)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
-        self.assertEqual(len(self.restored_mirrors), 1)
+        self.assertEqual(len(self.restored_mirrors), 2)
         self.assertEqual(self.verified_mirrors, self.restored_mirrors)
+        self.assertEqual(
+            self.pack_operations,
+            ["--prepare-source-git-packs-windows-v1", "--verify-source-git-packs-windows-v1"],
+        )
         actions = [call[0] for call in self.source_calls]
         self.assertEqual(actions.count("initialize"), 1)
         self.assertEqual(actions.count("extract"), 1)
@@ -842,10 +857,17 @@ class ParallelsTests(unittest.TestCase):
         )
         destination = self.guest_path(self.runner_directory)
         self.assertTrue((destination / "sources/manifest.json").is_file())
-        self.assertTrue((destination / "sources/0.git").is_dir())
-        self.assertIn(
-            "insteadOf = https://github.com/example/private.git",
-            (destination / "gitconfig").read_text(),
+        self.assertTrue(all(mirror.is_dir() for mirror in self.restored_mirrors))
+        self.assertEqual(
+            [
+                line.strip()
+                for line in (destination / "gitconfig").read_text().splitlines()
+                if "insteadOf" in line
+            ],
+            [
+                "insteadOf = https://github.com/example/private.git",
+                "insteadOf = https://github.com/example/another.git",
+            ],
         )
         self.assertNotIn("guestRunner", self.receipt)
         self.assertFalse(any(action == "execute" for action in actions))
@@ -889,13 +911,13 @@ class ParallelsTests(unittest.TestCase):
         transfer = self.receipt["sourceTransfer"]
         self.assertTrue(self.receipt["windowsHelperAcknowledgmentRecovered"])
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 4)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 5)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
 
     def test_old_source_helper_protocol_does_not_start_source_setup(self):
         self.source_archive(install_helper=False)
-        self.helper_protocol = b"3\r\n"
-        with self.assertRaisesRegex(ValueError, "must support protocol 4"):
+        self.helper_protocol = b"4\r\n"
+        with self.assertRaisesRegex(ValueError, "must support protocol 5"):
             self.vm.install_windows_helper(self.runner_directory, self.helper)
         self.assertNotIn("sourceTransfer", self.receipt)
         self.assertNotIn("protocol", self.receipt["windowsHelper"])
@@ -1804,7 +1826,7 @@ class ParallelsTests(unittest.TestCase):
         self.profile["work_root"] = r"C:\CI worker's jobs"
         directory, lease = self.bind_windows_job()
         digest = self.vm.host["windows_source_helper_sha256"] = "a" * 64
-        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 4}
+        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 5}
         return directory, helper
 
     def test_artifact_only_recovery_retries_the_same_verified_native_collection(self):
@@ -1868,6 +1890,7 @@ class ParallelsTests(unittest.TestCase):
             {"protocol": 1},
             {"protocol": 2},
             {"protocol": 3},
+            {"protocol": 4},
             {"protocol": None},
         ):
             with (

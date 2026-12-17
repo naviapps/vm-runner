@@ -17,7 +17,6 @@ if __package__:
         command_environment,
         plain_metadata,
         read_json,
-        read_record,
         require_leases,
         source_owned,
     )
@@ -334,55 +333,42 @@ def prepare_sources(spec):
         workspace.rename(source)
     transferred(source)
 
-    manifest_bytes = read_record(source / "manifest.json")
-    if hashlib.sha256(manifest_bytes).hexdigest() != manifest_digest:
-        raise ValueError("Source manifest checksum changed")
-    manifest = json.loads(manifest_bytes.decode("utf-8"))
-    configuration = _GIT_CONFIGURATION
     environment = command_environment(
         {"ACTIONS_RUNNER_INPUT_JITCONFIG": None, "GITHUB_TOKEN": None, "GH_TOKEN": None}, ()
     )
     if complete is None:
-        operation = "--prepare-source-git-pack-windows-v1"
+        operation = "--prepare-source-git-packs-windows-v1"
         failure = "Source pack preparation failed"
     else:
-        operation = "--verify-source-git-pack-windows-v1"
+        operation = "--verify-source-git-packs-windows-v1"
         failure = "Source pack verification failed"
 
-    for index, item in enumerate(manifest):
-        payload = source / f"{index}.pack"
-        before = plain_metadata(payload)
-        mirror = payload.with_suffix(".git")
-        revision = item["revision"]
-        with payload.open("rb") as stream:
-            metadata = os.fstat(stream.fileno())
-            if not os.path.samestat(before, metadata):
-                raise ValueError("Source pack changed while opening")
-            remaining = deadline - time.monotonic()
-            # Leave the helper time to terminate Git and discard any staging area.
-            helper_timeout_ms = int((remaining - 0.5) * 1000)
-            if helper_timeout_ms < 1:
-                raise TimeoutError("Source mirror setup exceeded its deadline")
-            result = subprocess.run(
-                [
-                    str(helper),
-                    operation,
-                    str(git),
-                    str(mirror),
-                    revision,
-                    item["sha256"],
-                    str(metadata.st_size),
-                    str(helper_timeout_ms),
-                ],
-                env=environment,
-                stdin=stream,
-                capture_output=True,
-                timeout=remaining,
-                check=False,
-            )
-            if result.returncode:
-                raise RuntimeError(failure)
-        configuration += '[url "' + mirror.as_uri() + '"]\n insteadOf = ' + item["url"] + "\n"
+    remaining = deadline - time.monotonic()
+    # Leave the helper time to terminate Git and discard any staging area.
+    helper_timeout_ms = int((remaining - 0.5) * 1000)
+    if helper_timeout_ms < 1:
+        raise TimeoutError("Source mirror setup exceeded its deadline")
+    result = subprocess.run(
+        [str(helper), operation, str(git), str(source), manifest_digest, str(helper_timeout_ms)],
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=remaining,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(failure)
+    try:
+        urls = json.loads(result.stdout)
+    except ValueError:
+        raise ValueError("Invalid source pack helper response") from None
+    if not isinstance(urls, list) or not urls or any(not isinstance(url, str) for url in urls):
+        raise ValueError("Invalid source pack helper response")
+
+    configuration = _GIT_CONFIGURATION
+    for index, url in enumerate(urls):
+        mirror = source / f"{index}.git"
+        configuration += '[url "' + mirror.as_uri() + '"]\n insteadOf = ' + url + "\n"
     content = configuration.encode("utf-8")
     marker = dict(
         upload,

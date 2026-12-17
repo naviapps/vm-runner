@@ -28,7 +28,7 @@ pub(crate) fn configure_offline_git(command: &mut Command, null: &str) {
         .args(["-c", "core.fsmonitor=false", "-c", "protocol.allow=never"]);
 }
 
-fn lower_hex(value: &str, length: usize) -> bool {
+pub(crate) fn lower_hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value
             .bytes()

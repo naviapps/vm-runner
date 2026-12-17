@@ -595,7 +595,7 @@ Copy the reviewed executable to the controller. Set
 `host.windows_source_helper_sha256` to its lowercase SHA-256. VM Runner validates
 the native ARM64 executable and digest before a Windows job with artifacts or
 offline sources acquires the worker. A source-only local job validates the
-helper before starting its upload. The guest requires protocol 4 before using
+helper before starting its upload. The guest requires protocol 5 before using
 the helper. With the example profile, create empty work and workspace
 directories and verify native Python.
 

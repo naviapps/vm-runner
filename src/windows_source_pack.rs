@@ -13,6 +13,8 @@ mod digest;
 #[cfg(windows)]
 mod source_git_pack;
 #[cfg(windows)]
+mod source_manifest;
+#[cfg(windows)]
 mod windows_artifacts;
 #[cfg(windows)]
 mod windows_source_zip;
@@ -33,14 +35,17 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(windows)]
 mod windows {
-    use super::{Check, source_git_pack, windows_artifacts, windows_source_zip};
+    use super::{Check, source_git_pack, source_manifest, windows_artifacts, windows_source_zip};
+    use crate::archive_writer::MAXIMUM_BYTES;
+    use crate::digest::hex_digest;
+    use sha2::{Digest, Sha256};
     use std::env;
     use std::ffi::OsStr;
     use std::fs::{self, File};
     use std::io::{self, Read, Seek, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
@@ -64,7 +69,7 @@ mod windows {
     pub(super) fn run() -> Check<()> {
         let arguments: Vec<_> = env::args_os().skip(1).collect();
         if arguments == [OsStr::new("--source-pack-protocol")] {
-            println!("4");
+            println!("5");
             return Ok(());
         }
         if let [command, archive, workspace, digest, size, reserved @ ..] = arguments.as_slice()
@@ -99,44 +104,83 @@ mod windows {
             writeln!(io::stdout().lock(), "{}", serde_json::to_string(&result)?)?;
             return Ok(());
         }
-        let [command, git, mirror, revision, digest, size, timeout] = arguments.as_slice() else {
-            return Err("Expected --{prepare,verify}-source-git-pack-windows-v1 GIT MIRROR REVISION SHA256 SIZE TIMEOUT_MS".into());
+        let [command, git, source, digest, timeout] = arguments.as_slice() else {
+            return Err("Expected --{prepare,verify}-source-git-packs-windows-v1 GIT SOURCES MANIFEST_SHA256 TIMEOUT_MS".into());
         };
         let prepare = match command.to_str() {
-            Some("--prepare-source-git-pack-windows-v1") => true,
-            Some("--verify-source-git-pack-windows-v1") => false,
+            Some("--prepare-source-git-packs-windows-v1") => true,
+            Some("--verify-source-git-packs-windows-v1") => false,
             _ => return Err("Unknown source pack command".into()),
         };
-        let git = Path::new(git);
-        let mirror = Path::new(mirror);
-        let parent = mirror.parent().ok_or("Expected a source mirror parent")?;
-        if !git.is_absolute()
-            || !mirror.is_absolute()
-            || !plain_metadata(git)?.is_file()
-            || !plain_metadata(parent)?.is_dir()
-        {
-            return Err("Expected an absolute Git executable and source mirror directory".into());
-        }
-        let revision = revision.to_str().ok_or("Expected a Git revision")?;
-        let digest = digest.to_str().ok_or("Expected a source pack checksum")?;
-        let size = size
+        let digest = digest
             .to_str()
-            .ok_or("Expected a source pack size")?
-            .parse()?;
+            .ok_or("Expected a source manifest checksum")?;
         let timeout: u64 = timeout.to_str().ok_or("Expected a timeout")?.parse()?;
         if !(1..=SETUP_LIMIT_MS).contains(&timeout) {
             return Err("Invalid source pack timeout".into());
         }
         let deadline = Instant::now() + Duration::from_millis(timeout);
-        let input = File::from(io::stdin().as_handle().try_clone_to_owned()?);
-        let input = verify_pack(input, size, revision, digest)?;
-        remaining(deadline)?;
         protect_git_processes()?;
+        let urls = process_manifest(Path::new(git), Path::new(source), digest, deadline, prepare)?;
+        serde_json::to_writer(io::stdout().lock(), &urls)?;
+        Ok(())
+    }
 
-        if !prepare {
-            return verify_mirror(git, mirror, revision, deadline);
+    fn process_manifest(
+        git: &Path,
+        source: &Path,
+        digest: &str,
+        deadline: Instant,
+        prepare: bool,
+    ) -> Check<Vec<String>> {
+        if !git.is_absolute() || !plain_metadata(git)?.is_file() {
+            return Err("Expected an absolute Git executable".into());
         }
-        install_mirror(input, git, mirror, revision, digest, size, deadline)
+        let pinned = windows_artifacts::verbatim(source)?;
+        let _directories = windows_artifacts::pin_directories(&pinned, &pinned)?;
+        let (manifest, _) = windows_artifacts::open_plain(&pinned.join(source_manifest::MANIFEST))?;
+        require_ordinary_file(&manifest)?;
+        let mut bytes = Vec::new();
+        (&manifest)
+            .take(source_manifest::MAXIMUM_MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > source_manifest::MAXIMUM_MANIFEST_BYTES {
+            return Err("Source manifest exceeds size limit".into());
+        }
+        if hex_digest(&Sha256::digest(&bytes)) != digest {
+            return Err("Source manifest checksum changed".into());
+        }
+        let packs = source_manifest::parse(&bytes)?;
+        let mut total = bytes.len() as u64;
+        let mut urls = Vec::with_capacity(packs.len());
+        for item in packs {
+            remaining(deadline)?;
+            let (input, _) = windows_artifacts::open_plain(&pinned.join(&item.pack))?;
+            let size = input.metadata()?.len();
+            total = total
+                .checked_add(size)
+                .filter(|total| *total <= MAXIMUM_BYTES)
+                .ok_or("Expanded source archive exceeds size limit")?;
+            let input = verify_pack(input, size, &item.revision, &item.sha256)?;
+            let mirror = source.join(Path::new(&item.pack).with_extension("git"));
+            remaining(deadline)?;
+            if prepare {
+                install_mirror(
+                    input,
+                    git,
+                    &mirror,
+                    &item.revision,
+                    &item.sha256,
+                    size,
+                    deadline,
+                )?;
+            } else {
+                verify_mirror(git, &mirror, &item.revision, deadline)?;
+            }
+            urls.push(item.url);
+        }
+        remaining(deadline)?;
+        Ok(urls)
     }
 
     fn verify_pack(mut input: File, size: u64, revision: &str, digest: &str) -> Check<File> {
@@ -362,96 +406,127 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::digest::hex_digest;
-        use sha2::{Digest, Sha256};
+
+        const FIXTURE_IDENTITY: [&str; 4] = [
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ];
+
+        fn fixture_pack(
+            git: &Path,
+            root: &Path,
+            index: usize,
+            deadline: Instant,
+        ) -> (source_manifest::Pack, Vec<u8>) {
+            let origin = root.join(format!("origin-{index}"));
+            fs::create_dir(&origin).unwrap();
+            let git_in_origin =
+                |args: &[&str], input| git_query(git, &origin, deadline, args, input).unwrap();
+            git_in_origin(&["init", "--template=", "--object-format=sha1"], None);
+            fs::write(
+                origin.join("source.txt"),
+                format!("source fixture {index}\n"),
+            )
+            .unwrap();
+            git_in_origin(&["add", "source.txt"], None);
+            let mut commit = FIXTURE_IDENTITY.to_vec();
+            commit.extend(["commit", "-m", "fixture"]);
+            git_in_origin(&commit, None);
+            let revision = String::from_utf8(git_in_origin(&["rev-parse", "HEAD"], None))
+                .unwrap()
+                .trim_end()
+                .to_owned();
+            let objects = origin.join("objects.txt");
+            fs::write(&objects, format!("{revision}\n")).unwrap();
+            let pack = git_in_origin(
+                &["pack-objects", "--stdout", "--revs"],
+                Some(File::open(objects).unwrap()),
+            );
+            let repository = format!("example/fixture-{index}");
+            let item = source_manifest::Pack {
+                url: format!("https://github.com/{repository}.git"),
+                repository,
+                pack: format!("{index}.pack"),
+                sha256: hex_digest(&Sha256::digest(&pack)),
+                revision,
+            };
+            (item, pack)
+        }
 
         #[test]
-        fn verifies_retained_pack_and_mirror() {
+        fn verifies_retained_pack_batch_and_mirrors() {
             let path = env::var_os("PATH").expect("Git executable on PATH");
             let git = env::split_paths(&path)
                 .map(|directory| directory.join("git.exe"))
                 .find(|path| path.is_absolute() && path.is_file())
                 .expect("Git executable on PATH");
             let root = tempfile::tempdir().unwrap();
-            let origin = root.path().join("origin");
-            fs::create_dir(&origin).unwrap();
             let deadline = Instant::now() + Duration::from_millis(SETUP_LIMIT_MS);
-            let git_in_origin =
-                |args: &[&str], input| git_query(&git, &origin, deadline, args, input).unwrap();
-            git_in_origin(&["init", "--template=", "--object-format=sha1"], None);
-            fs::write(origin.join("source.txt"), b"source fixture\n").unwrap();
-            git_in_origin(&["add", "source.txt"], None);
-            let identity = [
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-            ];
-            let mut commit = identity.to_vec();
-            commit.extend(["commit", "-m", "fixture"]);
-            git_in_origin(&commit, None);
-            let revision = git_in_origin(&["rev-parse", "HEAD"], None);
-            let revision = std::str::from_utf8(&revision).unwrap().trim_end();
-            let objects = root.path().join("objects.txt");
-            fs::write(&objects, format!("{revision}\n")).unwrap();
-            let mut pack = git_in_origin(
-                &["pack-objects", "--stdout", "--revs"],
-                Some(File::open(objects).unwrap()),
-            );
-            let payload = root.path().join("source.pack");
-            fs::write(&payload, &pack).unwrap();
-            let digest = hex_digest(&Sha256::digest(&pack));
-            let size = pack.len() as u64;
-            let verify_input =
-                || verify_pack(File::open(&payload).unwrap(), size, revision, &digest);
-            let mirror = root.path().join("source.git");
-            install_mirror(
-                verify_input().unwrap(),
-                &git,
-                &mirror,
-                revision,
-                &digest,
-                size,
-                deadline,
-            )
-            .unwrap();
+            let (first, first_pack) = fixture_pack(&git, root.path(), 0, deadline);
+            let (second, second_pack) = fixture_pack(&git, root.path(), 1, deadline);
+            assert_ne!(first.revision, second.revision);
+            let manifest = [first, second];
+            let urls: Vec<_> = manifest.iter().map(|entry| entry.url.as_str()).collect();
+            let encoded = serde_json::to_vec(&manifest).unwrap();
+            let digest = hex_digest(&Sha256::digest(&encoded));
+            let source = root.path().join("sources");
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join(source_manifest::MANIFEST), &encoded).unwrap();
+            fs::write(source.join("0.pack"), &first_pack).unwrap();
+            let mut damaged = second_pack.clone();
+            damaged[0] ^= 1;
+            fs::write(source.join("1.pack"), &damaged).unwrap();
+            let run =
+                |sha256: &str, prepare| process_manifest(&git, &source, sha256, deadline, prepare);
 
+            assert_eq!(
+                run(&"0".repeat(64), true).unwrap_err().to_string(),
+                "Source manifest checksum changed"
+            );
+            assert!(!source.join("0.git").exists());
+            assert_eq!(
+                run(&digest, true).unwrap_err().to_string(),
+                "Source pack checksum changed"
+            );
+            assert!(source.join("0.git").is_dir());
+            assert!(!source.join("1.git").exists());
+
+            fs::remove_dir_all(source.join("0.git")).unwrap();
+            fs::write(source.join("1.pack"), &second_pack).unwrap();
+            assert_eq!(run(&digest, true).unwrap(), urls);
+            let mirror = source.join("1.git");
             let head = fs::read(mirror.join("HEAD")).unwrap();
             let shallow = fs::read(mirror.join("shallow")).unwrap();
-            verify_input().unwrap();
-            verify_mirror(&git, &mirror, revision, deadline).unwrap();
+            assert_eq!(run(&digest, false).unwrap(), urls);
             assert_eq!(fs::read(mirror.join("HEAD")).unwrap(), head);
             assert_eq!(fs::read(mirror.join("shallow")).unwrap(), shallow);
 
             let boundary_link = root.path().join("boundary-link");
             fs::hard_link(mirror.join("shallow"), &boundary_link).unwrap();
-            assert!(verify_mirror(&git, &mirror, revision, deadline).is_err());
+            assert!(run(&digest, false).is_err());
             fs::remove_file(boundary_link).unwrap();
 
-            pack[0] ^= 1;
-            fs::write(&payload, &pack).unwrap();
+            fs::write(source.join("1.pack"), damaged).unwrap();
             assert_eq!(
-                verify_input().unwrap_err().to_string(),
+                run(&digest, false).unwrap_err().to_string(),
                 "Source pack checksum changed"
             );
-
+            fs::write(source.join("1.pack"), second_pack).unwrap();
             fs::write(mirror.join("shallow"), b"another boundary\n").unwrap();
             assert_eq!(
-                verify_mirror(&git, &mirror, revision, deadline)
-                    .unwrap_err()
-                    .to_string(),
+                run(&digest, false).unwrap_err().to_string(),
                 "Source mirror shallow boundary differs"
             );
             fs::write(mirror.join("shallow"), shallow).unwrap();
 
-            let mut commit = identity.to_vec();
+            let mut commit = FIXTURE_IDENTITY.to_vec();
             commit.extend(["commit-tree", "-m", "changed head", "HEAD^{tree}"]);
             let changed = git_query(&git, &mirror, deadline, &commit, None).unwrap();
             fs::write(mirror.join("HEAD"), changed).unwrap();
             assert_eq!(
-                verify_mirror(&git, &mirror, revision, deadline)
-                    .unwrap_err()
-                    .to_string(),
+                run(&digest, false).unwrap_err().to_string(),
                 "Source mirror revision differs"
             );
         }

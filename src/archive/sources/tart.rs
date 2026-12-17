@@ -1,14 +1,12 @@
 //! Install a hosted source ZIP in a private Tart job directory.
 
 use super::{
-    DIRECTORY_FLAGS, DigestReader, MANIFEST, Result, file_origin, github_repository,
-    install_archive_pack, invalid, new_private_file, pins, private_directory, read_manifest,
-    require_directory_identity,
+    DIRECTORY_FLAGS, DigestReader, MANIFEST, Result, file_origin, install_archive_pack, invalid,
+    new_private_file, private_directory, read_manifest, require_directory_identity,
 };
 use crate::receipt::lower_hex;
 use rustix::fs::{AtFlags, Mode, RenameFlags, mkdirat, openat, renameat_with, statat, unlinkat};
 use rustix::io::Errno;
-use std::collections::HashSet;
 use std::fs::{File, Permissions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -74,14 +72,6 @@ pub(crate) fn install(directory: &Path, bytes: u64, sha256: &str, input: impl Re
     // Offline ZIPs can be deflated. Their expanded size was checked on the host,
     // and the hosted writer bounds stored members by the exact ZIP length.
     let (manifest, encoded) = read_manifest(&mut archive, u64::MAX, MAXIMUM_MANIFEST_BYTES)?;
-    let mut seen = HashSet::new();
-    for item in &manifest {
-        let repository = github_repository(&item.url).unwrap_or(&item.url);
-        if !pins::valid_url(&item.url) || repository != item.repository || !seen.insert(&item.url) {
-            return Err("Expected distinct canonical URLs in source manifest".into());
-        }
-    }
-
     mkdirat(&stage, SOURCES, Mode::RWXU)?;
     let sources = temporary.path().join(SOURCES);
     let owned_sources = private_directory(&sources)?;

@@ -13,12 +13,13 @@ use super::{
 };
 use crate::receipt::lower_hex;
 use crate::source_git_pack::{self, BRANCH_REF};
+use crate::source_manifest::{MANIFEST, MAXIMUM_MANIFEST_BYTES, Pack, github_repository};
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, linkat, mkdirat,
     openat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,23 +31,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use zip::{CompressionMethod, ZipArchive};
 
-const MANIFEST: &str = "manifest.json";
-// The Windows guest reads the manifest as a bounded record.
-const MAXIMUM_MANIFEST_BYTES: u64 = 16 * 1024;
 pub(super) const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
 const ZIP_LIMIT: &str = "Source archive exceeds size limit";
 const WRITTEN_ARCHIVE_CHANGED: &str = "Source archive changed after writing";
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Pack {
-    repository: String,
-    revision: String,
-    url: String,
-    pack: String,
-    sha256: String,
-}
 
 #[derive(Serialize)]
 struct Pin {
@@ -64,19 +52,6 @@ impl Pin {
             pack,
             sha256,
         }
-    }
-}
-
-impl Pack {
-    fn check(&self, index: usize) -> Result<()> {
-        if self.pack != format!("{index}.pack")
-            || self.repository.is_empty()
-            || !lower_hex(&self.revision, &[40])
-            || !lower_hex(&self.sha256, &[64])
-        {
-            return Err("Source manifest identity changed".into());
-        }
-        Ok(())
     }
 }
 
@@ -394,14 +369,9 @@ fn read_manifest(
         }
         bytes
     };
-    let manifest: Vec<Pack> =
-        serde_json::from_slice(&bytes).map_err(|_| "Source manifest identity changed")?;
-    if manifest.is_empty() {
-        return Err("Source manifest must be a nonempty list".into());
-    }
+    let manifest = crate::source_manifest::parse(&bytes)?;
     // The ZIP scan rejected duplicates, and each manifest record names a distinct pack.
-    for (index, item) in manifest.iter().enumerate() {
-        item.check(index)?;
+    for item in &manifest {
         if archive.index_for_name_raw(item.pack.as_bytes()).is_none() {
             return Err("Source archive members differ from its manifest".into());
         }
@@ -443,16 +413,10 @@ fn match_pins(manifest: &[Pack], pins: Vec<Pin>) -> Result<()> {
     // The pin reader already rejected duplicate URLs.
     let mut expected: HashMap<_, _> = pins
         .into_iter()
-        .map(|pin| (pin.url, (pin.repository, pin.revision)))
+        .map(|pin| (pin.url, pin.revision))
         .collect();
     for item in manifest {
-        if expected
-            .remove(&item.url)
-            .as_ref()
-            .is_none_or(|(repository, revision)| {
-                repository != &item.repository || revision != &item.revision
-            })
-        {
+        if expected.remove(&item.url).as_deref() != Some(item.revision.as_str()) {
             return Err("Source manifest differs from captured pins".into());
         }
     }
@@ -502,23 +466,6 @@ fn file_origin(path: &Path) -> Result<String> {
         }
     }
     Ok(url)
-}
-
-fn github_repository(url: &str) -> Option<&str> {
-    let name = url
-        .strip_prefix("https://github.com/")?
-        .strip_suffix(".git")?;
-    let (owner, repository) = name.split_once('/')?;
-    let repository_character = |byte: u8| byte.is_ascii_alphanumeric() || b"_-".contains(&byte);
-    (!owner.is_empty()
-        && owner.bytes().all(repository_character)
-        && !repository.is_empty()
-        && repository != "."
-        && !repository.contains("..")
-        && repository
-            .bytes()
-            .all(|byte| repository_character(byte) || byte == b'.'))
-    .then_some(name)
 }
 
 fn single_pack(repository: &File) -> Result<std::path::PathBuf> {
