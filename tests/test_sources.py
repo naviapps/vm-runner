@@ -277,7 +277,7 @@ class SourcesTests(unittest.TestCase):
                     hashlib.sha256(packed.read("0.pack")).hexdigest(), sources[0]["sha256"]
                 )
 
-    def test_windows_capture_rejects_tampering_before_publishing_sources(self):
+    def test_source_writer_and_host_binding_reject_same_size_tampering(self):
         second = "test/second"
         content = json.dumps(
             {SOURCE_URL: "a" * 40, f"https://github.com/{second}.git": "b" * 40}
@@ -296,7 +296,13 @@ class SourcesTests(unittest.TestCase):
         def write_archive(pending, *args, **options):
             receipt = _write_archive(pending, *args, **options)
             if target == "after write":
-                change_archive(pending)
+                change_archive(pending if windows else options["archive"])
+            elif target == "replacement":
+                archive = options["archive"]
+                substitute = pending.parent / "substitute.zip"
+                substitute.write_bytes(archive.read_bytes())
+                substitute.chmod(0o600)
+                substitute.replace(archive)
             return receipt
 
         def change_archive(changed):
@@ -308,9 +314,15 @@ class SourcesTests(unittest.TestCase):
                 stream.write(modified)
             os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
 
-        for target, error in (("during write", ValueError), ("after write", RuntimeError)):
+        for windows, target, error, message in (
+            (True, "during write", ValueError, "Source archive changed after writing"),
+            (True, "after write", RuntimeError, "Source archive changed after writing"),
+            (False, "during write", ValueError, "Source archive changed after writing"),
+            (False, "after write", ValueError, "verified snapshot changed"),
+            (False, "replacement", ValueError, "verified snapshot changed"),
+        ):
             with (
-                self.subTest(target=target),
+                self.subTest(windows=windows, target=target),
                 tempfile.TemporaryDirectory() as temporary,
                 patch("vm_runner.sources.SOURCE_PACK_WORKERS", 1),
                 patch("vm_runner.sources.pack_source", side_effect=export),
@@ -320,13 +332,14 @@ class SourcesTests(unittest.TestCase):
                 previous = directory / "sources.zip"
                 previous.write_bytes(b"previous complete archive")
                 with (
-                    self.assertRaisesRegex(error, "Source archive changed after writing"),
+                    self.assertRaisesRegex(error, message),
                     prepared(
-                        config, "test/consumer", "c" * 40, github, directory, windows_upload=True
+                        config, "test/consumer", "c" * 40, github, directory, windows_upload=windows
                     ),
                 ):
                     self.fail("Tampered archive was accepted")
-                self.assertEqual(previous.read_bytes(), b"previous complete archive")
+                if windows:
+                    self.assertEqual(previous.read_bytes(), b"previous complete archive")
                 self.assertEqual(list(directory.iterdir()), [previous])
 
     def test_optional_capture_makes_no_remote_request(self):

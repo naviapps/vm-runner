@@ -158,10 +158,16 @@ def _source_zip(companion, *arguments):
                 process.stdin.close()
 
 
-def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, upload):
+def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, archive, upload):
     """Stream verified packs in pin order and return the Rust writer's receipt."""
     if upload is None:
-        arguments = ("--write-source-packs-v2", pending, str((1 << 64) - 1), str(len(pin_bytes)))
+        arguments = (
+            "--write-tart-source-packs-v1",
+            pending,
+            str((1 << 64) - 1),
+            str(len(pin_bytes)),
+            archive,
+        )
     else:
         arguments = (
             "--write-windows-source-packs-v2",
@@ -180,11 +186,9 @@ def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, upload
                 request(digest.encode("ascii") + b"\n")
                 path.unlink()
         commands.close()
-        if upload is not None:
-            # Keep ZIP finalization bounded while waiting separately for verified readback.
-            receive()
-            return receive(timeout=None)
-        return receive()
+        # Keep ZIP finalization bounded while waiting separately for verified readback.
+        receive()
+        return receive(timeout=None)
 
 
 def _download_packs(staging, sources, github, allowed, *, gh, companion):
@@ -247,7 +251,7 @@ def _written_windows_upload(pending, stream, receipt):
 def prepared(
     config, repository, head, github, directory, *, windows_upload=False, protocol_cache=None
 ):
-    """Keep a frozen Windows upload independent of its retained archive path."""
+    """Return the retained archive and keep the Rust-verified upload open."""
     from .local import _archive_tool
 
     identity = config["repositories"][repository]
@@ -272,7 +276,6 @@ def prepared(
     gh = config.get("host", {}).get("gh", "gh")
     companion = _archive_tool(protocol_cache=protocol_cache)
     with ExitStack() as resources:
-        snapshot = None
         with tempfile.TemporaryDirectory(prefix="source-packs-", dir=directory) as temporary:
             staging = Path(temporary)
             pending = staging / archive.name
@@ -290,11 +293,16 @@ def prepared(
                 allowed,
                 gh=gh,
                 companion=companion,
+                archive=archive,
                 upload=upload,
             )
             if upload is not None:
                 snapshot = _written_windows_upload(pending, stream, receipt)
-            pending.replace(archive)
+                pending.replace(archive)
+            else:
+                snapshot = resources.enter_context(
+                    _open_verified_source_archive(archive, receipt, receipt.pop("retainedIdentity"))
+                )
         yield archive, receipt, snapshot
 
 
@@ -326,8 +334,8 @@ def validate_pinned_archive(
 
 
 @dataclass(frozen=True)
-class VerifiedOfflineArchive:
-    """The private file whose contents were verified by the offline ZIP helper."""
+class VerifiedSourceArchive:
+    """An open private file whose contents were verified by the Rust companion."""
 
     path: Path
     stream: BinaryIO
@@ -335,14 +343,27 @@ class VerifiedOfflineArchive:
     identity: tuple[int, ...]
 
     def verify(self):
-        changed = "Offline source archive: verified snapshot changed"
+        changed = "Source archive: verified snapshot changed"
         try:
-            descriptor = _identity(os.fstat(self.stream.fileno()))
+            info = os.fstat(self.stream.fileno())
             named = _identity(self.path.lstat())
         except OSError as error:
             raise ValueError(changed) from error
-        if descriptor != self.identity or named != self.identity:
+        if not _private_file(info) or _identity(info) != self.identity or named != self.identity:
             raise ValueError(changed)
+
+
+@contextmanager
+def _open_verified_source_archive(path, receipt, identity):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ValueError("Source archive: verified snapshot changed") from error
+    with os.fdopen(descriptor, "rb", buffering=0) as stream:
+        verified = VerifiedSourceArchive(path, stream, receipt, tuple(identity))
+        verified.verify()
+        yield verified
 
 
 @contextmanager
@@ -428,12 +449,5 @@ def _verified_pinned_archive(archive, staged, pin_bytes, maximum_bytes, companio
         or identity[2:4] != [stat.S_IFREG | stat.S_IRUSR, size]
     ):
         raise ValueError(invalid)
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    try:
-        descriptor = os.open(staged, flags)
-    except OSError as error:
-        raise ValueError("Offline source archive: verified snapshot changed") from error
-    with os.fdopen(descriptor, "rb", buffering=0) as stream:
-        verified = VerifiedOfflineArchive(staged, stream, receipt, tuple(identity))
-        verified.verify()
+    with _open_verified_source_archive(staged, receipt, identity) as verified:
         yield verified

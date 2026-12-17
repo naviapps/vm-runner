@@ -7,15 +7,16 @@ import stat
 import struct
 import subprocess
 import tempfile
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 from .artifacts import MAXIMUM_BYTES, staged_output
 from .guest_environment import guest_environment, posix_profile_environment, posix_profile_path
+from .sources import VerifiedSourceArchive
 from .vm import DEFAULT_COMMAND_TIMEOUT, TartVM
-from .workspace_source import _identity, copy_with_digest
+from .workspace_source import copy_with_digest
 
 INSTALL_RUNNER = """
 set -eu
@@ -137,22 +138,16 @@ def _require_mac_arm64_source_helper(stream, size, os_major):
 
 @dataclass(frozen=True)
 class _TartSourceInstall:
-    path: Path
-    stream: BinaryIO
-    identity: tuple
+    source: VerifiedSourceArchive
     size: int
     sha256: str
     helper: BinaryIO
     helper_sha256: str
 
-    def verify(self):
-        if _identity(os.fstat(self.stream.fileno())) != self.identity:
-            raise ValueError("Hosted Tart source archive changed after preflight")
-
 
 @contextmanager
 def prepare_tart_source_install(
-    archive, receipt, *, os_major, captured=None, companion=None, protocol_cache=None
+    archive, receipt, *, os_major, captured, companion=None, protocol_cache=None
 ):
     """Bind the ZIP and freeze the exact reviewed companion before the VM starts."""
     from .local import _archive_tool
@@ -161,7 +156,9 @@ def prepare_tart_source_install(
     size, digest = receipt.get("bytes"), receipt.get("sha256")
     invalid = "Hosted Tart source archive differs from its writer receipt"
     if (
-        type(size) is not int
+        captured.path != path
+        or captured.receipt != receipt
+        or type(size) is not int
         or not 0 < size < 2**64
         or not isinstance(digest, str)
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -169,27 +166,9 @@ def prepare_tart_source_install(
         raise ValueError(invalid)
     if companion is None:
         companion = _archive_tool(protocol_cache=protocol_cache)
-    if captured is None:
-        source = _open_source_file(path)
-    else:
-        if captured.path != path or captured.receipt != receipt:
-            raise ValueError(invalid)
-        captured.verify()
-        source = nullcontext(captured.stream)
+    captured.verify()
     # Tart inherits each descriptor's actual offset, including after a retry.
-    with source as stream, tempfile.TemporaryFile(buffering=0) as helper:
-        if captured is None:
-            before = os.fstat(stream.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_size != size:
-                raise ValueError(invalid)
-            if copy_with_digest(stream, None, maximum_bytes=size, overflow_message=invalid) != (
-                size,
-                digest,
-            ):
-                raise ValueError(invalid)
-            identity = _identity(before)
-        else:
-            identity = captured.identity
+    with tempfile.TemporaryFile(buffering=0) as helper:
         with _open_source_file(companion.path) as executable:
             executable_info = os.fstat(executable.fileno())
             if not stat.S_ISREG(executable_info.st_mode):
@@ -201,9 +180,8 @@ def prepare_tart_source_install(
             raise ValueError("VM Runner archive executable changed during Tart source preflight")
         helper.seek(0)
         _require_mac_arm64_source_helper(helper, helper_size, os_major)
-        prepared = _TartSourceInstall(path, stream, identity, size, digest, helper, helper_digest)
-        prepared.verify()
-        yield prepared
+        captured.verify()
+        yield _TartSourceInstall(captured, size, digest, helper, helper_digest)
 
 
 class Tart(TartVM):
@@ -320,8 +298,8 @@ class Tart(TartVM):
         return process
 
     def install_sources(self, directory, archive, digest, log, *, verified_archive):
-        source = verified_archive
-        if (Path(archive), digest) != (source.path, source.sha256):
+        source = verified_archive.source
+        if (Path(archive), digest) != (source.path, verified_archive.sha256):
             raise ValueError("Hosted Tart source archive does not match preflight")
         source.verify()
         deadline = self.runtime.monotonic() + DEFAULT_COMMAND_TIMEOUT * (
@@ -346,9 +324,15 @@ class Tart(TartVM):
                 stderr=log,
             )
 
-        execute(TRANSFER_SOURCE_HELPER, source.helper)
+        execute(TRANSFER_SOURCE_HELPER, verified_archive.helper)
         source.verify()
-        execute(INSTALL_SOURCES, source.stream, source.helper_sha256, str(source.size), digest)
+        execute(
+            INSTALL_SOURCES,
+            source.stream,
+            verified_archive.helper_sha256,
+            str(verified_archive.size),
+            digest,
+        )
         source.verify()
 
     def collect_artifacts(self, directory, destination, *, protocol_cache=None):

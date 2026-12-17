@@ -9,11 +9,12 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests._receipt_fixture import receipt_binary
-from vm_runner.sources import capture_pinned_archive
+from vm_runner.sources import _open_verified_source_archive, capture_pinned_archive
 from vm_runner.tart import (
     INSTALL_SOURCES,
     TRANSFER_SOURCE_HELPER,
@@ -21,7 +22,7 @@ from vm_runner.tart import (
     _require_mac_arm64_source_helper,
     prepare_tart_source_install,
 )
-from vm_runner.workspace_source import copy_with_digest
+from vm_runner.workspace_source import _identity, copy_with_digest
 
 
 @unittest.skipUnless(
@@ -74,12 +75,12 @@ class TartSourceTests(unittest.TestCase):
             }
             for index in range(2)
         ]
-        cls.archive = root / "archive.zip"
-        with zipfile.ZipFile(cls.archive, "w") as archive:
+        fixture = root / "archive.zip"
+        with zipfile.ZipFile(fixture, "w") as archive:
             archive.writestr("manifest.json", json.dumps(cls.source_fixture, separators=(",", ":")))
             for source in cls.source_fixture:
                 archive.writestr(source["pack"], cls.shallow_pack)
-        cls.archive_digest = hashlib.sha256(cls.archive.read_bytes()).hexdigest()
+        cls.archive_bytes = fixture.read_bytes()
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -87,7 +88,10 @@ class TartSourceTests(unittest.TestCase):
         self.guest.mkdir(mode=0o700)
         self.env = self.git_environment(root)
         self.sources = [source.copy() for source in self.source_fixture]
-        self.digest = self.archive_digest
+        self.archive = root / "archive.zip"
+        self.archive.write_bytes(self.archive_bytes)
+        self.archive.chmod(0o600)
+        self.digest = hashlib.sha256(self.archive_bytes).hexdigest()
         self.log = self.enterContext((root / "guest.log").open("w+b"))
         self.vm = Tart(
             {"tart_home": str(root)},
@@ -125,12 +129,18 @@ class TartSourceTests(unittest.TestCase):
             ("/usr/bin/git", *args), env=env, text=True, timeout=10
         ).strip()
 
+    @contextmanager
     def prepared(self):
-        return prepare_tart_source_install(
-            self.archive,
-            {"manifest": self.sources, "bytes": self.archive.stat().st_size, "sha256": self.digest},
-            os_major=26,
-        )
+        metadata = self.archive.stat()
+        receipt = {"manifest": self.sources, "bytes": metadata.st_size, "sha256": self.digest}
+        # These fixtures may contain invalid packs to exercise the guest verification gate.
+        with (
+            _open_verified_source_archive(self.archive, receipt, _identity(metadata)) as source,
+            prepare_tart_source_install(
+                self.archive, receipt, os_major=26, captured=source
+            ) as prepared,
+        ):
+            yield prepared
 
     def install(self):
         with self.prepared() as prepared:
@@ -146,6 +156,7 @@ class TartSourceTests(unittest.TestCase):
                 self.sources[0]["pack"], self.shallow_pack if first_pack is None else first_pack
             )
             archive.writestr(self.sources[1]["pack"], self.shallow_pack)
+        self.archive.chmod(0o600)
         self.digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
 
     def assert_no_source_install(self):
@@ -181,13 +192,6 @@ class TartSourceTests(unittest.TestCase):
             self.git(self.env, "-C", mirror, "symbolic-ref", "HEAD"), "refs/heads/ci-source"
         )
 
-    def test_archive_hash_failure_precedes_guest_transfer(self):
-        self.digest = "0" * 64
-        with self.assertRaisesRegex(ValueError, "differs from its writer receipt"):
-            self.install()
-        self.vm.execute.assert_not_called()
-        self.assert_no_source_install()
-
     def test_direct_install_reuses_the_verified_source_descriptor(self):
         pin_bytes = json.dumps({item["url"]: item["revision"] for item in self.sources}).encode()
         with capture_pinned_archive(
@@ -199,7 +203,7 @@ class TartSourceTests(unittest.TestCase):
                     captured.path, captured.receipt, os_major=26, captured=captured
                 ) as prepared,
             ):
-                self.assertIs(prepared.stream, captured.stream)
+                self.assertIs(prepared.source, captured)
                 hash_stream.assert_called_once()
                 self.assertIs(prepared.helper, hash_stream.call_args.args[1])
                 self.vm.install_sources(
@@ -212,8 +216,11 @@ class TartSourceTests(unittest.TestCase):
     def test_archive_changed_after_preflight_precedes_guest_transfer(self):
         self.rewrite()
         with self.prepared() as prepared:
-            self.archive.write_bytes(b"replaced after preflight")
-            with self.assertRaisesRegex(ValueError, "changed after preflight"):
+            before = self.archive.stat()
+            with self.archive.open("r+b") as stream:
+                stream.write(b"changed after preflight")
+            os.utime(self.archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, "verified snapshot changed"):
                 self.vm.install_sources(
                     str(self.guest), self.archive, self.digest, self.log, verified_archive=prepared
                 )

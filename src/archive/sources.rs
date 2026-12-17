@@ -16,7 +16,7 @@ use crate::source_git_pack::{self, BRANCH_REF};
 use crate::source_manifest::{MANIFEST, MAXIMUM_MANIFEST_BYTES, Pack, github_repository};
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, linkat, mkdirat,
-    openat, renameat_with, statat, unlinkat,
+    openat, renameat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::Serialize;
@@ -212,12 +212,18 @@ fn detach_upload(directory: &File, name: &OsStr) -> Result<File> {
     Ok(upload)
 }
 
+pub(crate) enum ActionsArchive<'a> {
+    Staged,
+    Tart(&'a Path),
+    Windows(&'a OsStr),
+}
+
 pub(crate) fn write_actions(
     pending: &Path,
     limit: u64,
     pin_size: usize,
     bounded_manifest: bool,
-    upload_name: Option<&OsStr>,
+    destination: ActionsArchive<'_>,
     mut commands: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
@@ -247,9 +253,10 @@ pub(crate) fn write_actions(
         .ok_or("Expected a source staging directory")?;
     let name = pending.file_name().ok_or("Expected a source ZIP name")?;
     let directory = private_directory(parent)?;
-    let upload = upload_name
-        .map(|name| detach_upload(&directory, name))
-        .transpose()?;
+    let upload = match destination {
+        ActionsArchive::Windows(name) => Some(detach_upload(&directory, name)?),
+        _ => None,
+    };
     let mut archive = SourceZip::create(&directory, name, limit)?;
     reply(&mut output, &pins)?;
     let invalid = "Source manifest identity changed";
@@ -278,6 +285,18 @@ pub(crate) fn write_actions(
         require_directory_identity(parent, &directory)?;
         receipt["retainedIdentity"] = staged_identity(&retained)?;
         receipt["uploadIdentity"] = staged_identity(&uploaded)?;
+    }
+    if let ActionsArchive::Tart(path) = destination {
+        reply(&mut output, ())?;
+        let published_parent = path.parent().ok_or(WRITTEN_ARCHIVE_CHANGED)?;
+        let published_name = path.file_name().ok_or(WRITTEN_ARCHIVE_CHANGED)?;
+        let published = private_directory(published_parent)?;
+        require_directory_identity(parent, &directory)?;
+        renameat(&directory, name, &published, published_name)?;
+        // Bind the final identity after rename, which can change ctime.
+        let retained = capture_written_archive(&published, published_name, &receipt, io::sink())?;
+        require_directory_identity(published_parent, &published)?;
+        receipt["retainedIdentity"] = staged_identity(&retained)?;
     }
     reply(&mut output, receipt)
 }

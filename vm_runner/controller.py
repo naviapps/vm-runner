@@ -468,6 +468,7 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
                             source_archive,
                             source_receipt,
                             os_major=config["profiles"][profile]["os_major"],
+                            captured=snapshot,
                             **archive_options,
                         )
                     )

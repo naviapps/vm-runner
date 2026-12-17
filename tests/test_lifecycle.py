@@ -1788,20 +1788,22 @@ macAddress = "00:00:00:00:00:01"
         archive.write_bytes(b"source archive fixture")
         github.request.return_value = {"status": "queued"}
         vm.install_sources.side_effect = RuntimeError("source setup remains incomplete")
-        captured = {
+        source_receipt = {
             "manifest": [],
             "bytes": archive.stat().st_size,
             "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         }
         snapshot = Mock(helper_sha256="f" * 64)
+        source = Mock()
 
-        def bind(path, receipt, *, os_major, protocol_cache):
+        def bind(path, receipt, *, os_major, captured, protocol_cache):
             vm.create.assert_not_called()
-            self.assertEqual((path, receipt, os_major), (archive, captured, 26))
+            self.assertEqual((path, receipt, os_major), (archive, source_receipt, 26))
+            self.assertIs(captured, source)
             return nullcontext(snapshot)
 
         vm.create.side_effect = lambda: archive.write_bytes(b"retained archive replaced")
-        prepared_source = nullcontext((archive, captured, None))
+        prepared_source = nullcontext((archive, source_receipt, source))
         with (
             patch("vm_runner.controller.prepare_sources", return_value=prepared_source),
             patch("vm_runner.controller.prepare_tart_source_install", side_effect=bind),
@@ -1812,7 +1814,7 @@ macAddress = "00:00:00:00:00:01"
         github.remove.assert_not_called()
         vm.launch_runner.assert_not_called()
         vm.install_sources.assert_called_once()
-        self.assertEqual(vm.install_sources.call_args.args[2], captured["sha256"])
+        self.assertEqual(vm.install_sources.call_args.args[2], source_receipt["sha256"])
         self.assertIs(vm.install_sources.call_args.kwargs["verified_archive"], snapshot)
         self.assertEqual(events, ["vm-stop-restore", "cancel"])
         receipt = json.loads(

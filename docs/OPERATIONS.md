@@ -418,8 +418,9 @@ validates its pins against the enrolled repository set before the controller
 verifies the repository identities through GitHub and exports up to four Git
 packs concurrently using host `gh` authentication. Each pack contains the pinned
 commit and its tree. The companion writes the packs in document order and records
-the ZIP's checksum.
-The controller publishes the archive after every export succeeds. A failed
+the ZIP's checksum. On Tart, the companion publishes the completed ZIP and
+checks its bytes and identity at the retained path. The controller opens that
+same file for transfer and checks its identity again before sending it. A failed
 export stops the pending Git processes and removes their staging directory.
 
 The guest checks archive and source hashes and restores each pinned commit to a
