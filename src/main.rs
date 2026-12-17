@@ -221,7 +221,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("30");
+            println!("31");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -606,11 +606,24 @@ fn run() -> Check<()> {
             output.flush()?;
             return Ok(());
         }
-        Some(command @ ("--write-source-packs-v2" | "--write-windows-source-packs-v1")) => {
-            let bounded_manifest = command == "--write-windows-source-packs-v1";
+        Some(
+            command @ ("--write-source-packs-v2"
+            | "--write-windows-source-packs-v1"
+            | "--write-windows-source-packs-v2"),
+        ) => {
+            let bounded_manifest = command != "--write-source-packs-v2";
+            let duplicate_upload = command == "--write-windows-source-packs-v2";
             let args: Vec<_> = arguments.skip(1).collect();
-            let [path, limit, pin_size] = args.as_slice() else {
-                return Err("Source ZIP writer requires ARCHIVE MAXIMUM_BYTES PIN_BYTES".into());
+            let (path, limit, pin_size, upload) = if duplicate_upload {
+                let [path, limit, pin_size, upload] = args.as_slice() else {
+                    return Err("Windows source ZIP writer requires ARCHIVE MAXIMUM_BYTES PIN_BYTES UPLOAD_NAME".into());
+                };
+                (path, limit, pin_size, Some(upload.as_os_str()))
+            } else {
+                let [path, limit, pin_size] = args.as_slice() else {
+                    return Err("Source ZIP writer requires ARCHIVE MAXIMUM_BYTES PIN_BYTES".into());
+                };
+                (path, limit, pin_size, None)
             };
             let limit = limit
                 .to_str()
@@ -625,6 +638,7 @@ fn run() -> Check<()> {
                 limit,
                 pin_size,
                 bounded_manifest,
+                upload,
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),
             );

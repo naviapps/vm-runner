@@ -278,34 +278,56 @@ class SourcesTests(unittest.TestCase):
                 )
 
     def test_windows_capture_rejects_tampering_before_publishing_sources(self):
-        content = json.dumps({SOURCE_URL: "a" * 40}).encode()
+        second = "test/second"
+        content = json.dumps(
+            {SOURCE_URL: "a" * 40, f"https://github.com/{second}.git": "b" * 40}
+        ).encode()
         github = Mock()
         github.request.return_value = repository_file(content)
-        config = source_config({"test/source": {"id": 2}})
+        config = source_config({"test/source": {"id": 2}, second: {"id": 3}})
 
         def export(source, path, **options):
-            data = b"fixture pack"
+            if target == "during write" and source["repository"] == second:
+                change_archive(path.parent / "sources.zip")
+            data = b"fixture pack" * 8192
             path.write_bytes(data)
             return hashlib.sha256(data).hexdigest()
 
-        def change_archive(pending, *args, **options):
+        def write_archive(pending, *args, **options):
             receipt = _write_archive(pending, *args, **options)
-            content = pending.read_bytes()
-            pending.write_bytes(content.replace(b"fixture pack", b"changed pack", 1))
+            if target == "after write":
+                change_archive(pending)
             return receipt
 
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            patch("vm_runner.sources.pack_source", side_effect=export),
-            patch("vm_runner.sources._write_archive", side_effect=change_archive),
-        ):
-            directory = Path(temporary)
+        def change_archive(changed):
+            before = changed.stat()
+            data = changed.read_bytes()
+            modified = data.replace(b"fixture pack", b"changed pack", 1)
+            self.assertNotEqual(data, modified)
+            with changed.open("r+b") as stream:
+                stream.write(modified)
+            os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        for target, error in (("during write", ValueError), ("after write", RuntimeError)):
             with (
-                self.assertRaisesRegex(RuntimeError, "Source archive changed after writing"),
-                prepared(config, "test/consumer", "c" * 40, github, directory, windows_upload=True),
+                self.subTest(target=target),
+                tempfile.TemporaryDirectory() as temporary,
+                patch("vm_runner.sources.SOURCE_PACK_WORKERS", 1),
+                patch("vm_runner.sources.pack_source", side_effect=export),
+                patch("vm_runner.sources._write_archive", side_effect=write_archive),
             ):
-                self.fail("Tampered archive was accepted")
-            self.assertEqual(list(directory.iterdir()), [])
+                directory = Path(temporary)
+                previous = directory / "sources.zip"
+                previous.write_bytes(b"previous complete archive")
+                with (
+                    self.assertRaisesRegex(error, "Source archive changed after writing"),
+                    prepared(
+                        config, "test/consumer", "c" * 40, github, directory, windows_upload=True
+                    ),
+                ):
+                    self.fail("Tampered archive was accepted")
+                self.assertEqual(previous.read_bytes(), b"previous complete archive")
+                self.assertEqual(list(directory.iterdir()), [previous])
 
     def test_optional_capture_makes_no_remote_request(self):
         config = {"repositories": {"test/consumer": {}}}
@@ -374,6 +396,9 @@ class SourcesTests(unittest.TestCase):
                 patch.dict("os.environ", {"GH_TOKEN": "host-management-sentinel"}),
                 patch("vm_runner.sources.pack_source", side_effect=export),
                 patch("subprocess.run", wraps=subprocess.run) as run,
+                patch.object(
+                    source_inputs.select, "select", wraps=source_inputs.select.select
+                ) as wait,
                 prepared(config, "test/consumer", "c" * 40, github, root, windows_upload=True) as (
                     archive,
                     receipt,
@@ -381,12 +406,20 @@ class SourcesTests(unittest.TestCase):
                 ),
             ):
                 sources = receipt["manifest"]
+                upload_stat = os.fstat(snapshot.stream.fileno())
+                self.assertNotEqual(upload_stat.st_ino, archive.stat().st_ino)
+                self.assertEqual(upload_stat.st_nlink, 0)
+                self.assertFalse(snapshot.stream.writable())
                 self.assertEqual(snapshot.stream.read(), archive.read_bytes())
                 self.assertEqual(snapshot.sha256, receipt["sha256"])
                 self.assertEqual(snapshot.manifest_sha256, receipt["manifestSHA256"])
             self.assertEqual(
                 [call.args[0][1] for call in run.call_args_list],
-                ["--tart-extractor-protocol", "--capture-file-v1"],
+                ["--tart-extractor-protocol"],
+            )
+            self.assertEqual(
+                [call.args[3] for call in wait.call_args_list],
+                [source_inputs.SOURCE_ZIP_TIMEOUT] * 3 + [None],
             )
             github.verify_repository.assert_called_once_with("test/source", {"id": 2})
             self.assertEqual(sources[0]["revision"], revision)

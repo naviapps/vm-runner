@@ -83,46 +83,28 @@ class _VerifiedGitSources(_ValidatedSource):
 
 
 @contextmanager
-def _source_snapshot(payload, *, deadline=None, writer_receipt=None, companion=None):
+def _source_snapshot(payload, *, deadline):
     """Freeze and validate the bytes before acquiring guest workspace ownership."""
     from .local import _archive_tool, _capture_file_to
 
     path = Path(payload).resolve(strict=True)
-    options = []
-    preflight_timeout = None
-    if writer_receipt is None:
-        preflight_timeout = SOURCE_UPLOAD_TIMEOUT
-        options.append("--source-zip")
-        options.extend(sorted(SOURCE_RECORDS))
     with tempfile.TemporaryFile(buffering=0) as snapshot:
         try:
-            if companion is None:
-                companion = _archive_tool(
-                    timeout=_upload_remaining(deadline) if deadline is not None else 5
-                )
+            companion = _archive_tool(timeout=_upload_remaining(deadline))
             receipt = _capture_file_to(
                 path,
                 snapshot,
                 MAXIMUM_BYTES,
                 companion,
                 label="Source archive",
-                timeout=_upload_remaining(deadline) if deadline is not None else preflight_timeout,
-                options=options,
+                timeout=_upload_remaining(deadline),
+                options=["--source-zip", *sorted(SOURCE_RECORDS)],
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("Source archive preflight exceeded its deadline") from None
-        if deadline is not None:
-            _upload_remaining(deadline)
+        _upload_remaining(deadline)
         snapshot.seek(0)
-        size, digest = receipt["bytes"], receipt["sha256"]
-        if writer_receipt is None:
-            yield _ValidatedSource(snapshot, size, digest)
-            return
-        if (size, digest) != (writer_receipt["bytes"], writer_receipt["sha256"]):
-            raise RuntimeError("Source archive changed after writing")
-        yield _VerifiedGitSources(
-            snapshot, size, digest, manifest_sha256=writer_receipt["manifestSHA256"]
-        )
+        yield _ValidatedSource(snapshot, receipt["bytes"], receipt["sha256"])
 
 
 def _source_guard(path, stream):

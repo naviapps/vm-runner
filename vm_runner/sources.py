@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 from .archive_paths import MAXIMUM_BYTES
 from .artifacts import staged_output
-from .state import run_cancellable
+from .state import _private_file, run_cancellable
 from .workspace_source import _identity, _safe_name
 
 SOURCE_PACK_WORKERS = 4
@@ -112,10 +112,10 @@ def _source_zip(companion, *arguments):
         ) as process,
     ):
 
-        def receive():
-            ready, _, _ = select.select([process.stdout], [], [], SOURCE_ZIP_TIMEOUT)
+        def receive(*, timeout=SOURCE_ZIP_TIMEOUT):
+            ready, _, _ = select.select([process.stdout], [], [], timeout)
             if not ready:
-                raise subprocess.TimeoutExpired(process.args, SOURCE_ZIP_TIMEOUT)
+                raise subprocess.TimeoutExpired(process.args, timeout)
             line = process.stdout.readline(MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES + 1)
             if not line:
                 check()
@@ -158,15 +158,19 @@ def _source_zip(companion, *arguments):
                 process.stdin.close()
 
 
-def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, windows_upload):
+def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, upload):
     """Stream verified packs in pin order and return the Rust writer's receipt."""
-    limit = MAXIMUM_BYTES if windows_upload else (1 << 64) - 1
-    command = "--write-windows-source-packs-v1" if windows_upload else "--write-source-packs-v2"
-    with _source_zip(companion, command, pending, str(limit), str(len(pin_bytes))) as (
-        commands,
-        request,
-        receive,
-    ):
+    if upload is None:
+        arguments = ("--write-source-packs-v2", pending, str((1 << 64) - 1), str(len(pin_bytes)))
+    else:
+        arguments = (
+            "--write-windows-source-packs-v2",
+            pending,
+            str(MAXIMUM_BYTES),
+            str(len(pin_bytes)),
+            upload.name,
+        )
+    with _source_zip(companion, *arguments) as (commands, request, receive):
         enrolled = json.dumps(list(allowed), separators=(",", ":")).encode()
         sources = request(enrolled + b"\n" + pin_bytes)
         with closing(
@@ -176,6 +180,10 @@ def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, window
                 request(digest.encode("ascii") + b"\n")
                 path.unlink()
         commands.close()
+        if upload is not None:
+            # Keep ZIP finalization bounded while waiting separately for verified readback.
+            receive()
+            return receive(timeout=None)
         return receive()
 
 
@@ -201,6 +209,38 @@ def _download_packs(staging, sources, github, allowed, *, gh, companion):
     finally:
         cancel.set()
         pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _written_windows_upload(pending, stream, receipt):
+    from .local_windows import _VerifiedGitSources
+
+    changed = "Source archive changed after writing"
+    retained = pending.lstat()
+    if not _private_file(retained) or list(_identity(retained)) != receipt.pop(
+        "retainedIdentity", None
+    ):
+        raise RuntimeError(changed)
+    current = os.fstat(stream.fileno())
+    identity = _identity(current)
+    if (
+        current.st_nlink != 0
+        or current.st_mode != stat.S_IFREG | stat.S_IRUSR
+        or current.st_size != receipt["bytes"]
+        or list(identity) != receipt.pop("uploadIdentity", None)
+    ):
+        raise RuntimeError(changed)
+
+    def verify():
+        if _identity(os.fstat(stream.fileno())) != identity:
+            raise ValueError("Verified Windows source archive changed before upload")
+
+    return _VerifiedGitSources(
+        stream,
+        receipt["bytes"],
+        receipt["sha256"],
+        verify,
+        manifest_sha256=receipt["manifestSHA256"],
+    )
 
 
 @contextmanager
@@ -234,6 +274,13 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
         with tempfile.TemporaryDirectory(prefix="source-packs-", dir=directory) as temporary:
             staging = Path(temporary)
             pending = staging / archive.name
+            upload = staging / "upload.zip" if windows_upload else None
+            if upload is not None:
+                flags = os.O_RDONLY | os.O_CREAT | os.O_EXCL
+                stream = resources.enter_context(
+                    os.fdopen(os.open(upload, flags, 0o600), "rb", buffering=0)
+                )
+                os.fchmod(stream.fileno(), 0o600)
             receipt = _write_archive(
                 pending,
                 content,
@@ -241,19 +288,10 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
                 allowed,
                 gh=gh,
                 companion=companion,
-                windows_upload=windows_upload,
+                upload=upload,
             )
-            if windows_upload:
-                from .local_windows import _source_snapshot
-
-                # This ZIP contains only the Rust writer's canonical members.
-                snapshot = resources.enter_context(
-                    _source_snapshot(
-                        pending,
-                        writer_receipt=receipt,
-                        companion=companion,
-                    )
-                )
+            if upload is not None:
+                snapshot = _written_windows_upload(pending, stream, receipt)
             pending.replace(archive)
         yield archive, receipt, snapshot
 

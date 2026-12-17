@@ -36,6 +36,7 @@ const MAXIMUM_MANIFEST_BYTES: u64 = 16 * 1024;
 pub(super) const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
 const ZIP_LIMIT: &str = "Source archive exceeds size limit";
+const WRITTEN_ARCHIVE_CHANGED: &str = "Source archive changed after writing";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -164,7 +165,7 @@ impl SourceZip {
         Ok(())
     }
 
-    fn finish(mut self, bounded_manifest: bool) -> Result<Value> {
+    fn finish(mut self, bounded_manifest: bool) -> Result<(Value, File)> {
         if self.manifest.is_empty() {
             return Err("Source manifest must be a nonempty list".into());
         }
@@ -178,13 +179,59 @@ impl SourceZip {
         self.archive
             .stored_file(MANIFEST, encoded.len() as u64, encoded.as_slice())?;
         let (bytes, sha256) = self.archive.finish()?;
-        Ok(json!({
+        let receipt = json!({
             "bytes": bytes,
             "sha256": sha256,
             "manifest": self.manifest,
             "manifestSHA256": hex_digest(&Sha256::digest(&encoded)),
-        }))
+        });
+        Ok((receipt, self.directory))
     }
+}
+
+fn capture_written_archive(
+    directory: &File,
+    name: &OsStr,
+    receipt: &Value,
+    output: impl Write,
+) -> Result<Stat> {
+    let changed = WRITTEN_ARCHIVE_CHANGED;
+    let expected = receipt["bytes"].as_u64().ok_or(changed)?;
+    let member = SourceMember::open_with_owner(
+        directory,
+        Path::new(name),
+        Some(rustix::process::geteuid().as_raw()),
+    )
+    .map_err(|_| changed)?;
+    let (bytes, digest) = member.capture(output, expected, changed, changed, changed)?;
+    if bytes != expected || receipt["sha256"] != digest {
+        return Err(changed.into());
+    }
+    Ok(member.before)
+}
+
+fn detach_upload(directory: &File, name: &OsStr) -> Result<File> {
+    let invalid = "Expected a new private source upload file";
+    if Path::new(name).file_name() != Some(name) {
+        return Err(invalid.into());
+    }
+    let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let upload: File = openat(directory, name, flags, Mode::empty())?.into();
+    let before = fstat(&upload)?;
+    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile
+        || Mode::from_raw_mode(before.st_mode) != Mode::RUSR | Mode::WUSR
+        || before.st_uid != rustix::process::geteuid().as_raw()
+        || before.st_nlink != 1
+        || before.st_size != 0
+    {
+        return Err(invalid.into());
+    }
+    fchmod(&upload, Mode::RUSR)?;
+    unlinkat(directory, name, AtFlags::empty())?;
+    if fstat(&upload)?.st_nlink != 0 {
+        return Err(invalid.into());
+    }
+    Ok(upload)
 }
 
 pub(crate) fn write_actions(
@@ -192,6 +239,7 @@ pub(crate) fn write_actions(
     limit: u64,
     pin_size: usize,
     bounded_manifest: bool,
+    upload_name: Option<&OsStr>,
     mut commands: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
@@ -220,7 +268,11 @@ pub(crate) fn write_actions(
         .parent()
         .ok_or("Expected a source staging directory")?;
     let name = pending.file_name().ok_or("Expected a source ZIP name")?;
-    let mut archive = SourceZip::create(private_directory(parent)?, name, limit)?;
+    let directory = private_directory(parent)?;
+    let upload = upload_name
+        .map(|name| detach_upload(&directory, name))
+        .transpose()?;
+    let mut archive = SourceZip::create(directory, name, limit)?;
     reply(&mut output, &pins)?;
     let invalid = "Source manifest identity changed";
     for (index, pin) in pins.into_iter().enumerate() {
@@ -234,7 +286,19 @@ pub(crate) fn write_actions(
     if !commands.fill_buf()?.is_empty() {
         return Err(invalid.into());
     }
-    reply(&mut output, archive.finish(bounded_manifest)?)
+    let (mut receipt, directory) = archive.finish(bounded_manifest)?;
+    if let Some(mut upload) = upload {
+        reply(&mut output, ())?;
+        let retained = capture_written_archive(&directory, name, &receipt, &mut upload)?;
+        let uploaded = fstat(&upload)?;
+        if uploaded.st_size != retained.st_size || uploaded.st_nlink != 0 {
+            return Err(WRITTEN_ARCHIVE_CHANGED.into());
+        }
+        require_directory_identity(parent, &directory)?;
+        receipt["retainedIdentity"] = staged_identity(&retained)?;
+        receipt["uploadIdentity"] = staged_identity(&uploaded)?;
+    }
+    reply(&mut output, receipt)
 }
 
 pub(crate) fn write_local(
@@ -261,7 +325,7 @@ pub(crate) fn write_local(
         .ok_or("Expected a source staging directory")?;
     let name = pending.file_name().ok_or("Expected a source ZIP name")?;
     let directory = private_directory(staging)?;
-    let mut archive = SourceZip::create(directory.try_clone()?, name, limit)?;
+    let mut archive = SourceZip::create(directory, name, limit)?;
     for (index, (pin, origin)) in pins.into_iter().zip(origins.into_values()).enumerate() {
         let name = format!("{index}.pack");
         let origin = Path::new(OsStr::from_bytes(&origin));
@@ -279,21 +343,10 @@ pub(crate) fn write_local(
         archive.append(pin.into_pack(name.clone(), sha256))?;
         unlinkat(&archive.directory, name.as_str(), AtFlags::empty())?;
     }
-    let mut receipt = archive.finish(true)?;
-    const CHANGED: &str = "Source archive changed after writing";
-    let expected = receipt["bytes"].as_u64().ok_or(CHANGED)?;
-    let member = SourceMember::open_with_owner(
-        &directory,
-        Path::new(name),
-        Some(rustix::process::geteuid().as_raw()),
-    )
-    .map_err(|_| CHANGED)?;
-    let (bytes, digest) = member.capture(io::sink(), expected, CHANGED, CHANGED, CHANGED)?;
-    if bytes != expected || receipt["sha256"] != digest {
-        return Err(CHANGED.into());
-    }
+    let (mut receipt, directory) = archive.finish(true)?;
+    let staged = capture_written_archive(&directory, name, &receipt, io::sink())?;
     require_directory_identity(staging, &directory)?;
-    receipt["stagedIdentity"] = staged_identity(&member.before)?;
+    receipt["stagedIdentity"] = staged_identity(&staged)?;
     Ok((receipt, pin_bytes))
 }
 
