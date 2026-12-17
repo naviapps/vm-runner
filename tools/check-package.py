@@ -48,7 +48,28 @@ def check_distribution(run, work, runtime_files):
     return next(distributions.glob("*.whl"))
 
 
-def check_installation(run, work, environment, package, interpreter, runtime_files):
+def build_companion(run):
+    messages = run(
+        "cargo",
+        "build",
+        "--locked",
+        "--bin",
+        "vm-runner-receipt",
+        "--message-format=json",
+        cwd=ROOT,
+        capture=True,
+    )
+    [binary] = [
+        message["executable"]
+        for line in messages.splitlines()
+        if (message := json.loads(line)).get("reason") == "compiler-artifact"
+        and message.get("executable")
+        and message["target"]["name"] == "vm-runner-receipt"
+    ]
+    return Path(binary)
+
+
+def check_installation(run, work, environment, package, companion, interpreter, runtime_files):
     work.mkdir()
     installation = work / "environment"
     run(
@@ -56,6 +77,7 @@ def check_installation(run, work, environment, package, interpreter, runtime_fil
     )
     python = installation / "bin/python"
     command = installation / "bin/vm-runner"
+    shutil.copy2(companion, installation / "bin/vm-runner-receipt")
     run("uv", "pip", "install", "--python", python, "--offline", "--no-deps", package, cwd=work)
     first_use = work / "first-use"
     first_use.mkdir()
@@ -76,7 +98,10 @@ def check_installation(run, work, environment, package, interpreter, runtime_fil
 import importlib.metadata, json, sys
 from pathlib import Path
 import vm_runner
+from vm_runner.local import _archive_tool
 
+helper = Path(sys.executable).with_name("vm-runner-receipt").resolve(strict=True)
+assert _archive_tool().path == helper
 root = Path(vm_runner.__file__).parent
 for resource in (
     "windows_guest_files.py",
@@ -153,7 +178,14 @@ def main():
     environment = {
         key: value
         for key, value in os.environ.items()
-        if key not in ("PYTHONPATH", "PYTHONHOME", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")
+        if key
+        not in (
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONPYCACHEPREFIX",
+            "VM_RUNNER_RECEIPT_BIN",
+        )
     }
 
     def run(*command, cwd, capture=False, run_environment=None):
@@ -176,9 +208,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vm-runner-package-") as directory:
         work = Path(directory)
         package = check_distribution(run, work, runtime_files)
+        companion = build_companion(run)
         for index, interpreter in enumerate(interpreters):
             check_installation(
-                run, work / f"check-{index}", environment, package, interpreter, runtime_files
+                run,
+                work / f"check-{index}",
+                environment,
+                package,
+                companion,
+                interpreter,
+                runtime_files,
             )
 
 

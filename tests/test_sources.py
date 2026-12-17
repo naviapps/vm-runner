@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import zipfile
 from contextlib import contextmanager
@@ -18,7 +17,7 @@ from unittest.mock import Mock, patch
 
 from tests._git_fixtures import git_line as fixture_git
 from tests._git_fixtures import restore_pack
-from tests._receipt_fixture import receipt_binary
+from tests._receipt_fixture import hosted_source_zip, receipt_binary
 from vm_runner import sources as source_inputs
 from vm_runner.config import load
 from vm_runner.local import _export_source_git_pack
@@ -31,7 +30,6 @@ from vm_runner.sources import (
     validate_archive,
     validate_pinned_archive,
 )
-from vm_runner.windows_guest_files import MAXIMUM_RECORD_BYTES
 from vm_runner.workspace_source import _identity
 
 
@@ -89,7 +87,8 @@ SOURCE_URL = "https://github.com/test/source.git"
 
 def source_config(allowed):
     return {
-        "repositories": {"test/consumer": {"source_manifest": SOURCE_MANIFEST, "sources": allowed}}
+        "host": {"gh": "/usr/bin/false"},
+        "repositories": {"test/consumer": {"source_manifest": SOURCE_MANIFEST, "sources": allowed}},
     }
 
 
@@ -231,12 +230,10 @@ class SourcesTests(unittest.TestCase):
                 github.request.return_value = repository_file(content)
                 with (
                     self.subTest(content=content),
-                    patch("vm_runner.sources.pack_source") as export,
                     self.assertRaisesRegex(ValueError, f"^{diagnostic}$"),
                 ):
                     prepare(config, "test/consumer", "c" * 40, github, root)
                 github.verify_repository.assert_not_called()
-                export.assert_not_called()
                 self.assertEqual(list(root.iterdir()), [])
 
     def test_manifest_requires_plain_canonical_https_urls(self):
@@ -277,11 +274,10 @@ class SourcesTests(unittest.TestCase):
                 github.request.return_value = repository_file(
                     json.dumps({SOURCE_URL: "a" * 40, invalid: "b" * 40}).encode()
                 )
-                with self.subTest(url=invalid), patch("vm_runner.sources.pack_source") as export:
+                with self.subTest(url=invalid):
                     with self.assertRaisesRegex(ValueError, "must match the enrolled"):
                         prepare(config, "test/consumer", "c" * 40, github, root)
                     github.verify_repository.assert_not_called()
-                    export.assert_not_called()
                     self.assertEqual(list(root.iterdir()), [])
 
     def test_preparation_fetches_only_the_declared_manifest_at_the_job_commit(self):
@@ -289,21 +285,21 @@ class SourcesTests(unittest.TestCase):
         github = Mock()
         github.request.return_value = repository_file(content)
         config = source_config({"test/source": {"id": 2}})
-        config["host"] = {"gh": "/operator's tools/gh"}
         config["repositories"]["test/consumer"]["source_manifest"] = "ci/build inputs/pins.json"
-        with tempfile.TemporaryDirectory() as temporary:
-
-            def export(source, path, *, cancel, gh, companion):
-                self.assertEqual(source["revision"], "a" * 40)
-                self.assertEqual(gh, config["host"]["gh"])
-                data = b"fixture pack"
-                path.write_bytes(data)
-                return hashlib.sha256(data).hexdigest()
-
-            with patch("vm_runner.sources.pack_source", side_effect=export):
-                archive, sources = prepare(
-                    config, "test/consumer", "c" * 40, github, Path(temporary)
-                )
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(source_inputs, "_source_zip", wraps=hosted_source_zip) as writer,
+            patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GH_DEBUG": "1"}),
+        ):
+            root = Path(temporary)
+            gh = root / "operator's gh"
+            gh.touch(mode=0o700)
+            config["host"]["gh"] = str(gh)
+            archive, sources = prepare(config, "test/consumer", "c" * 40, github, root)
+            self.assertEqual(writer.call_args.args[-1], str(gh))
+            self.assertEqual(writer.call_args.kwargs["env"]["GH_TOKEN"], "fixture-token")
+            self.assertNotIn("GH_DEBUG", writer.call_args.kwargs["env"])
+            self.assertEqual(sources[0]["revision"], "a" * 40)
             github.request.assert_called_once_with(
                 "repos/test/consumer/contents/ci/build%20inputs/pins.json?ref=" + "c" * 40
             )
@@ -315,21 +311,11 @@ class SourcesTests(unittest.TestCase):
                     hashlib.sha256(packed.read("0.pack")).hexdigest(), sources[0]["sha256"]
                 )
 
-    def test_source_writer_and_host_binding_reject_same_size_tampering(self):
-        second = "test/second"
-        content = json.dumps(
-            {SOURCE_URL: "a" * 40, f"https://github.com/{second}.git": "b" * 40}
-        ).encode()
+    def test_host_binding_rejects_same_size_tampering_after_writing(self):
+        content = json.dumps({SOURCE_URL: "a" * 40}).encode()
         github = Mock()
         github.request.return_value = repository_file(content)
-        config = source_config({"test/source": {"id": 2}, second: {"id": 3}})
-
-        def export(source, path, **options):
-            if target == "during write" and source["repository"] == second:
-                change_archive(path.parent / "sources.zip")
-            data = b"fixture pack" * 8192
-            path.write_bytes(data)
-            return hashlib.sha256(data).hexdigest()
+        config = source_config({"test/source": {"id": 2}})
 
         def write_archive(pending, *args, **options):
             receipt = _write_archive(pending, *args, **options)
@@ -346,24 +332,20 @@ class SourcesTests(unittest.TestCase):
         def change_archive(changed):
             before = changed.stat()
             data = changed.read_bytes()
-            modified = data.replace(b"fixture pack", b"changed pack", 1)
-            self.assertNotEqual(data, modified)
+            modified = bytes([data[0] ^ 1]) + data[1:]
             with changed.open("r+b") as stream:
                 stream.write(modified)
             os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
 
         for windows, target, error, message in (
-            (True, "during write", ValueError, "Source archive changed after writing"),
             (True, "after write", RuntimeError, "Source archive changed after writing"),
-            (False, "during write", ValueError, "Source archive changed after writing"),
             (False, "after write", ValueError, "verified snapshot changed"),
             (False, "replacement", ValueError, "verified snapshot changed"),
         ):
             with (
                 self.subTest(windows=windows, target=target),
                 tempfile.TemporaryDirectory() as temporary,
-                patch("vm_runner.sources.SOURCE_PACK_WORKERS", 1),
-                patch("vm_runner.sources.pack_source", side_effect=export),
+                patch.object(source_inputs, "_source_zip", hosted_source_zip),
                 patch("vm_runner.sources._write_archive", side_effect=write_archive),
             ):
                 directory = Path(temporary)
@@ -422,7 +404,7 @@ class SourcesTests(unittest.TestCase):
         with patch("vm_runner.config.tomllib.loads", return_value=base):
             self.assertEqual(load(example)["repositories"][name]["sources"], sources)
 
-    def test_root_commit_pack_exports_source_without_authentication_configuration(self):
+    def test_prepared_windows_snapshot_retains_the_verified_pack_and_pin_manifest(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             repository = root / "source"
@@ -438,22 +420,27 @@ class SourcesTests(unittest.TestCase):
             github.request.return_value = repository_file(content)
             config = source_config({"test/source": {"id": 2}})
 
-            def export(source, destination, *, cancel, gh, companion):
-                return _export_source_git_pack(
-                    repository, destination, source["revision"], cancel=cancel, companion=companion
-                )
-
             responses = Mock()
 
             @contextmanager
-            def observe_responses(*args, **kwargs):
-                with _source_zip(*args, **kwargs) as (commands, request, receive):
+            def observe_responses(companion, *args, **kwargs):
+                def export(_repository, pinned_revision):
+                    destination = root / "fixture.pack"
+                    _export_source_git_pack(
+                        repository, destination, pinned_revision, companion=companion
+                    )
+                    return destination.read_bytes()
+
+                with hosted_source_zip(companion, *args, **kwargs, pack=export) as (
+                    commands,
+                    request,
+                    receive,
+                ):
                     responses.side_effect = receive
                     yield commands, request, responses
 
             with (
                 patch.dict("os.environ", {"GH_TOKEN": "host-management-sentinel"}),
-                patch("vm_runner.sources.pack_source", side_effect=export),
                 patch("subprocess.run", wraps=subprocess.run) as run,
                 patch.object(source_inputs, "_source_zip", observe_responses),
                 prepared(config, "test/consumer", "c" * 40, github, root, windows_upload=True) as (
@@ -475,7 +462,8 @@ class SourcesTests(unittest.TestCase):
                 ["--tart-extractor-protocol"],
             )
             self.assertEqual(
-                [call.kwargs for call in responses.call_args_list], [{}, {"timeout": None}]
+                [call.kwargs for call in responses.call_args_list],
+                [{}, {}, {}, {"timeout": None}],
             )
             github.verify_repository.assert_called_once_with("test/source", {"id": 2})
             self.assertEqual(sources[0]["revision"], revision)
@@ -661,7 +649,7 @@ class SourcesTests(unittest.TestCase):
                 )
             self.assertEqual(destination.read_bytes(), content)
 
-    def test_source_fetches_are_bounded_and_preserve_serial_checks_and_pin_order(self):
+    def test_host_approves_each_batch_in_pin_order_after_serial_verification(self):
         pins = {f"test/source-{index}": "a" * 40 for index in (3, 1, 2, 0, 4)}
         allowed = {name: {"id": index + 2} for index, name in enumerate(sorted(pins))}
         config = source_config(allowed)
@@ -672,28 +660,26 @@ class SourcesTests(unittest.TestCase):
         github.request.return_value = repository_file(content)
         verified = []
         caller = threading.current_thread()
-        first_batch = threading.Barrier(4, timeout=5)
 
         def verify(repository, identity):
             self.assertIs(threading.current_thread(), caller)
             self.assertEqual(identity, allowed[repository])
             verified.append(repository)
 
-        def export(source, path, *, cancel, gh, companion):
-            self.assertEqual(gh, "gh")
-            self.assertIn(source["repository"], verified)
-            if path.stem == "4":
-                self.assertFalse(list(path.parent.glob("*.pack")))
-            else:
-                first_batch.wait()
-            data = source["repository"].encode()
-            path.write_bytes(data)
-            return hashlib.sha256(data).hexdigest()
+        def export(repository, _revision):
+            self.assertEqual(verified, list(pins)[: 4 if repository != "test/source-4" else 5])
+            self.assertIn(repository, verified)
+            return repository.encode()
+
+        @contextmanager
+        def writer(*args, **kwargs):
+            with hosted_source_zip(*args, **kwargs, pack=export) as session:
+                yield session
 
         github.verify_repository.side_effect = verify
         with (
             tempfile.TemporaryDirectory() as temporary,
-            patch("vm_runner.sources.pack_source", side_effect=export),
+            patch.object(source_inputs, "_source_zip", writer),
         ):
             archive, sources = prepare(config, "test/consumer", "c" * 40, github, Path(temporary))
             self.assertEqual(verified, list(pins))
@@ -705,78 +691,7 @@ class SourcesTests(unittest.TestCase):
                 for source in sources:
                     self.assertEqual(packed.read(source["pack"]).decode(), source["repository"])
 
-    def test_changed_online_pack_does_not_replace_a_complete_archive(self):
-        config = source_config({"test/source": {"id": 2}})
-        github = Mock()
-        github.request.return_value = repository_file(json.dumps({SOURCE_URL: "a" * 40}).encode())
-
-        def export(source, path, *, cancel, gh, companion):
-            path.write_bytes(b"replaced pack")
-            return hashlib.sha256(b"verified pack").hexdigest()
-
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            patch("vm_runner.sources.pack_source", side_effect=export),
-        ):
-            root = Path(temporary)
-            existing = root / "sources.zip"
-            existing.write_bytes(b"previous complete archive")
-            with self.assertRaisesRegex(ValueError, "Source pack changed after Git verification"):
-                prepare(config, "test/consumer", "c" * 40, github, root)
-            self.assertEqual(existing.read_bytes(), b"previous complete archive")
-            self.assertEqual(list(root.iterdir()), [existing])
-
-    def test_actions_manifest_fits_the_windows_guest_record_limit(self):
-        def export(source, path, **kwargs):
-            content = source["repository"].encode()
-            path.write_bytes(content)
-            return hashlib.sha256(content).hexdigest()
-
-        limit = MAXIMUM_RECORD_BYTES
-        # Each extra character appears in both the repository name and its URL.
-        for count, padding, size in ((71, (70, 70, 69), limit), (72, (49, 48), limit + 1)):
-            names = [f"test/source-{index:02d}" for index in range(count)]
-            for index, length in enumerate(padding):
-                names[index] += "x" * length
-            config = source_config({name: {"id": index} for index, name in enumerate(names, 1)})
-            github = Mock()
-            pins = {f"https://github.com/{name}.git": "a" * 40 for name in names}
-            github.request.return_value = repository_file(json.dumps(pins).encode())
-
-            with (
-                self.subTest(size=size),
-                tempfile.TemporaryDirectory() as temporary,
-                patch("vm_runner.sources.pack_source", side_effect=export),
-            ):
-                root = Path(temporary)
-                job = (config, "test/consumer", "c" * 40, github, root)
-                archive, manifest = prepare(*job)
-                tart_archive = archive.read_bytes()
-                with zipfile.ZipFile(archive) as packed:
-                    payload = packed.read("manifest.json")
-                self.assertEqual(len(payload), size)
-                self.assertEqual(manifest, json.loads(payload))
-                self.assertEqual(names, [entry["repository"] for entry in manifest])
-
-                if size == limit:
-                    with prepared(*job, windows_upload=True) as (_, receipt, snapshot):
-                        self.assertEqual(receipt["manifest"], manifest)
-                        self.assertEqual(snapshot.stream.read(), tart_archive)
-                        self.assertEqual(
-                            snapshot.manifest_sha256, hashlib.sha256(payload).hexdigest()
-                        )
-                else:
-                    with (
-                        self.assertRaisesRegex(
-                            ValueError, "Source archive requires a bounded manifest"
-                        ),
-                        prepared(*job, windows_upload=True),
-                    ):
-                        self.fail("An oversized manifest was accepted for Windows")
-                    self.assertEqual(archive.read_bytes(), tart_archive)
-                    self.assertEqual(list(root.iterdir()), [archive])
-
-    def test_later_pack_failure_cancels_the_export_process_group_and_keeps_existing_archive(self):
+    def test_hosted_writer_failure_kills_its_process_group_and_keeps_existing_archive(self):
         pins = {"test/first": "a" * 40, "test/second": "b" * 40}
         config = source_config({name: {"id": index + 2} for index, name in enumerate(pins)})
         github = Mock()
@@ -784,76 +699,84 @@ class SourcesTests(unittest.TestCase):
             {f"https://github.com/{name}.git": rev for name, rev in pins.items()}
         ).encode()
         github.request.return_value = repository_file(content)
+        program = r"""
+import json, subprocess, sys
+from pathlib import Path
+
+reader = sys.stdin.buffer
+enrolled = json.loads(reader.readline())
+reader.read(int(sys.argv[1]))
+print(json.dumps(enrolled), flush=True)
+assert json.loads(reader.readline()) == enrolled
+subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(15)"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path(sys.argv[2]).touch()
+Path(sys.argv[3]).write_bytes(b"partial archive")
+print("vm-runner-receipt: Host source Git operation failed", file=sys.stderr)
+raise SystemExit(2)
+"""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             previous = root / "sources.zip"
             previous.write_bytes(b"previous complete archive")
             helper_ready = root / "helper-ready"
-            config["host"] = {"gh": "/usr/bin/false"}
-            program = """
-import subprocess, sys, time
-from pathlib import Path
-subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
-Path(sys.argv[2]).write_bytes(b"partial export")
-Path(sys.argv[1]).touch()
-time.sleep(15)
-"""
             actual_popen = subprocess.Popen
             process_groups = []
 
             def run(command, **options):
-                if command[1] == "--tart-extractor-protocol":
+                if command[1] != "--write-hosted-source-zip-v1":
                     return actual_popen(command, **options)
                 self.assertTrue(options["start_new_session"])
-                if command[1] != "--export-source-git-pack-v1":
-                    process = actual_popen(command, **options)
-                elif command[3] == "https://github.com/test/first.git":
-                    process = actual_popen(
-                        [sys.executable, "-c", program, helper_ready, command[4]], **options
-                    )
-                else:
-                    deadline = time.monotonic() + 5
-                    while not helper_ready.exists() and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    self.assertTrue(helper_ready.exists())
-                    self.assertEqual(previous.read_bytes(), b"previous complete archive")
-                    process = actual_popen([sys.executable, "-c", "raise SystemExit(9)"], **options)
+                process = actual_popen(
+                    [sys.executable, "-B", "-c", program, command[5], helper_ready, command[3]],
+                    **options,
+                )
                 process_groups.append(process.pid)
                 return process
 
-            started = time.monotonic()
             with (
-                patch("vm_runner.state.subprocess.Popen", side_effect=run),
+                patch("vm_runner.sources.subprocess.Popen", side_effect=run),
                 patch("vm_runner.state.os.killpg", wraps=os.killpg) as kill_group,
-                self.assertRaisesRegex(
-                    RuntimeError, r"^Host source Git operation failed \(exit 9\)$"
-                ),
+                self.assertRaisesRegex(RuntimeError, r"^Host source Git operation failed$"),
             ):
                 prepare(config, "test/consumer", "c" * 40, github, root)
-            # A child holding both output pipes would delay the return without group cleanup.
-            self.assertLess(time.monotonic() - started, 10)
-            self.assertCountEqual(
-                [call.args[0] for call in kill_group.call_args_list], process_groups
-            )
+            self.assertTrue(helper_ready.exists())
+            self.assertEqual(len(process_groups), 1)
+            kill_group.assert_called_once_with(process_groups[0], signal.SIGKILL)
             self.assertEqual(set(root.iterdir()), {previous, helper_ready})
             self.assertEqual(previous.read_bytes(), b"previous complete archive")
 
     def test_identity_and_source_corruption_stop_before_pack_creation(self):
-        config = source_config({"test/source": {"id": 2}})
-        source = json.dumps({SOURCE_URL: "a" * 40}).encode()
+        config = source_config({"test/source": {"id": 2}, "test/other": {"id": 3}})
+        source = json.dumps(
+            {SOURCE_URL: "a" * 40, "https://github.com/test/other.git": "b" * 40}
+        ).encode()
         github = Mock()
         github.request.return_value = repository_file(source)
-        github.verify_repository.side_effect = RuntimeError("identity changed")
+        github.verify_repository.side_effect = [None, RuntimeError("identity changed")]
+        export = Mock()
+
+        @contextmanager
+        def writer(*args, **kwargs):
+            with hosted_source_zip(*args, **kwargs, pack=export) as session:
+                yield session
+
         with (
             tempfile.TemporaryDirectory() as temporary,
-            patch("vm_runner.sources.pack_source") as pack,
+            patch.object(source_inputs, "_source_zip", wraps=writer) as companion,
         ):
             with self.assertRaisesRegex(RuntimeError, "identity changed"):
                 prepare(config, "test/consumer", "a" * 40, github, Path(temporary))
-            pack.assert_not_called()
+            self.assertEqual(github.verify_repository.call_count, 2)
+            export.assert_not_called()
+            companion.reset_mock()
             github.request.return_value["size"] += 1
             with self.assertRaisesRegex(RuntimeError, "length differs"):
                 prepare(config, "test/consumer", "a" * 40, github, Path(temporary))
+            companion.assert_not_called()
 
 
 if __name__ == "__main__":

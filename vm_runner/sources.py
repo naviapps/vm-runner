@@ -11,8 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -23,9 +22,8 @@ from .artifacts import staged_output
 from .state import _private_file, kill_process_group, run_cancellable
 from .workspace_source import _identity, _safe_name
 
-SOURCE_PACK_WORKERS = 4
 MAXIMUM_PIN_BYTES = 1024 * 1024
-# The response repeats each URL's repository name and includes its pack metadata.
+# The receipt repeats each URL's repository name and includes its pack metadata.
 MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES = 4 * MAXIMUM_PIN_BYTES
 MAXIMUM_OFFLINE_RECEIPT_BYTES = 32 * 1024
 PIN_COUNT_BYTES = 4
@@ -73,6 +71,19 @@ def pack_source(source, destination, *, cancel=None, gh="gh", companion=None):
     repository = source["repository"]
     if not valid_repository(repository) or source["url"] != f"https://github.com/{repository}.git":
         raise ValueError("Authenticated source export requires the enrolled GitHub URL")
+    executable, env = _host_git(gh)
+    return _export_source_git_pack(
+        source["url"],
+        destination,
+        source["revision"],
+        gh=executable,
+        cancel=cancel,
+        env=env,
+        companion=companion,
+    )
+
+
+def _host_git(gh):
     if (
         not isinstance(gh, str)
         or not gh
@@ -87,19 +98,11 @@ def pack_source(source, destination, *, cancel=None, gh="gh", companion=None):
         for key in ("PATH", "HOME", "TMPDIR", "GH_TOKEN", "GH_HOST", "GH_CONFIG_DIR")
         if key in os.environ
     }
-    return _export_source_git_pack(
-        source["url"],
-        destination,
-        source["revision"],
-        gh=os.path.abspath(executable),
-        cancel=cancel,
-        env=env,
-        companion=companion,
-    )
+    return os.path.abspath(executable), env
 
 
 @contextmanager
-def _source_zip(companion, *arguments):
+def _source_zip(companion, *arguments, env=None):
     """Keep one companion process open for the ZIP, with one request in flight."""
     companion.verify()
     with (
@@ -109,6 +112,7 @@ def _source_zip(companion, *arguments):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=errors,
+            env=env,
             start_new_session=True,
         ) as process,
     ):
@@ -152,6 +156,8 @@ def _source_zip(companion, *arguments):
                 )
                 if diagnostic == f"Unrecognized argument {arguments[0]}":
                     raise ValueError("Install the matching host vm-runner-receipt for source ZIPs")
+                if diagnostic == "Host source Git operation failed":
+                    raise RuntimeError(diagnostic)
                 raise ValueError(diagnostic or "Source ZIP failed")
 
         def request(line):
@@ -176,60 +182,36 @@ def _source_zip(companion, *arguments):
 
 
 def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, archive, upload):
-    """Stream verified packs in pin order and return the Rust writer's receipt."""
-    if upload is None:
-        arguments = (
-            "--write-tart-source-packs-v1",
-            pending,
-            str((1 << 64) - 1),
-            str(len(pin_bytes)),
-            archive,
-        )
-    else:
-        arguments = (
-            "--write-windows-source-packs-v2",
-            pending,
-            str(MAXIMUM_BYTES),
-            str(len(pin_bytes)),
-            upload.name,
-        )
-    with _source_zip(companion, *arguments) as (commands, request, receive):
+    """Approve GitHub repositories before the companion fetches each batch."""
+    executable, env = _host_git(gh)
+    mode, limit, target = (
+        ("tart", (1 << 64) - 1, archive)
+        if upload is None
+        else ("windows", MAXIMUM_BYTES, upload.name)
+    )
+    arguments = (
+        "--write-hosted-source-zip-v1",
+        mode,
+        pending,
+        str(limit),
+        str(len(pin_bytes)),
+        target,
+        executable,
+    )
+    with _source_zip(companion, *arguments, env=env) as (commands, request, receive):
         enrolled = json.dumps(list(allowed), separators=(",", ":")).encode()
-        sources = request(enrolled + b"\n" + pin_bytes)
-        with closing(
-            _download_packs(pending.parent, sources, github, allowed, gh=gh, companion=companion)
-        ) as packs:
-            for path, digest in packs:
-                request(digest.encode("ascii") + b"\n")
-                path.unlink()
+        repositories = request(enrolled + b"\n" + pin_bytes)
+        while repositories is not None:
+            for repository in repositories:
+                github.verify_repository(repository, allowed[repository])
+            request(json.dumps(repositories, separators=(",", ":")).encode() + b"\n")
+            for _ in repositories:
+                receive()
+            repositories = receive()
         commands.close()
         # Keep ZIP finalization bounded while waiting separately for verified readback.
         receive()
         return receive(timeout=None)
-
-
-def _download_packs(staging, sources, github, allowed, *, gh, companion):
-    cancel = threading.Event()
-    pool = ThreadPoolExecutor(max_workers=SOURCE_PACK_WORKERS)
-    try:
-        for first in range(0, len(sources), SOURCE_PACK_WORKERS):
-            batch = {}
-            for index, source in enumerate(sources[first : first + SOURCE_PACK_WORKERS], first):
-                repository = source["repository"]
-                github.verify_repository(repository, allowed[repository])
-                path = staging / f"{index}.pack"
-                task = pool.submit(
-                    pack_source, source, path, cancel=cancel, gh=gh, companion=companion
-                )
-                batch[task] = path
-            # Observe all completed tasks before writing the members in pin order.
-            for task in as_completed(batch):
-                task.result()
-            for task, path in batch.items():
-                yield path, task.result()
-    finally:
-        cancel.set()
-        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _require_source_identity(stream, identity, changed, *, path=None):

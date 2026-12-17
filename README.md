@@ -45,7 +45,8 @@ below. Follow [host and worker setup](docs/OPERATIONS.md#host-setup) for provide
 Local workspace capture and packaging, Tart artifact collection, host source ZIP
 creation and intake, and offline receipt verification use the Rust companion
 `vm-runner-receipt`. Build it from the same reviewed VM Runner commit as the Python
-installation. To install it beside the host interpreter, run from that checkout:
+installation. Archive preflight checks the host companion's protocol before use.
+To install it beside the host interpreter, run from that checkout:
 
 ```sh
 mise exec -- cargo install --locked --force --path . --root "$vm_runner_environment"

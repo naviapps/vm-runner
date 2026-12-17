@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import windows_source_helper_fixture
-from tests._receipt_fixture import receipt_binary
+from tests._receipt_fixture import hosted_source_zip, receipt_binary
 from vm_runner.__main__ import launch_agent
 from vm_runner.config import load, match_profile, run_label
 from vm_runner.controller import (
@@ -1827,6 +1827,7 @@ macAddress = "00:00:00:00:00:01"
 
     def test_hosted_tart_sources_and_artifacts_share_one_protocol_probe(self):
         args, vm, _, github, _, _ = self.runner_fixture()
+        self.config["host"]["gh"] = "/usr/bin/false"
         self.config["repositories"][args[1]].update(
             source_manifest="ci/sources.json",
             sources={"example/source": {"id": 7}},
@@ -1839,10 +1840,6 @@ macAddress = "00:00:00:00:00:01"
             {"status": "queued"},
             {"status": "completed", "runner_id": 3, "conclusion": "success", "completed_at": "now"},
         ]
-
-        def export_pack(source, path, **options):
-            path.write_bytes(b"pack")
-            return hashlib.sha256(b"pack").hexdigest()
 
         @contextmanager
         def stream_artifacts(*command, **options):
@@ -1857,7 +1854,7 @@ macAddress = "00:00:00:00:00:01"
         vm.collect_artifacts.side_effect = lambda *a, **kw: Tart.collect_artifacts(vm, *a, **kw)
         with (
             patch("vm_runner.controller.prepare_sources", wraps=prepared),
-            patch("vm_runner.sources.pack_source", side_effect=export_pack),
+            patch("vm_runner.sources._source_zip", hosted_source_zip),
             patch("vm_runner.tart._require_mac_arm64_source_helper"),
             patch("subprocess.run", wraps=subprocess.run) as run,
         ):
@@ -1877,6 +1874,7 @@ macAddress = "00:00:00:00:00:01"
 
     def test_windows_upload_and_receipt_reuse_the_prepared_source_snapshot(self):
         args, vm, _, github, _, _ = self.runner_fixture(guest=True)
+        self.config["host"]["gh"] = "/usr/bin/false"
         repository = args[1]
         self.config["repositories"][repository].update(
             source_manifest="ci/sources.json", sources={"example/source": {"id": 7}}
@@ -1914,16 +1912,11 @@ macAddress = "00:00:00:00:00:01"
             self.assertEqual(uploaded.read(), original)
             self.assertEqual(archive.read_bytes(), b"changed retained archive")
 
-        def export_pack(source, path, **options):
-            data = b"pack"
-            path.write_bytes(data)
-            return hashlib.sha256(data).hexdigest()
-
         vm.create.side_effect = replace_retained_archive
         vm.install_sources.side_effect = install
         with (
             patch("vm_runner.controller.prepare_sources", wraps=prepared),
-            patch("vm_runner.sources.pack_source", side_effect=export_pack),
+            patch("vm_runner.sources._source_zip", hosted_source_zip),
         ):
             directory = run_job(*args)
         vm.install_sources.assert_called_once()

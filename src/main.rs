@@ -225,7 +225,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("33");
+            println!("34");
             return Ok(());
         }
         Some("--collect-tart-v1") => {
@@ -587,18 +587,17 @@ fn run() -> Check<()> {
             output.flush()?;
             return Ok(());
         }
-        Some(command @ ("--write-tart-source-packs-v1" | "--write-windows-source-packs-v2")) => {
+        Some("--write-hosted-source-zip-v1") => {
             use archive::sources::ActionsArchive;
 
-            let windows = command == "--write-windows-source-packs-v2";
             let args: Vec<_> = arguments.skip(1).collect();
-            let [path, limit, pin_size, target] = args.as_slice() else {
-                return Err("Expected ARCHIVE MAXIMUM_BYTES PIN_BYTES and the destination for the source ZIP writer".into());
+            let [mode, path, limit, pin_size, target, gh] = args.as_slice() else {
+                return Err("Expected MODE ARCHIVE MAXIMUM_BYTES PIN_BYTES DESTINATION GH_EXECUTABLE for the hosted source ZIP writer".into());
             };
-            let destination = if windows {
-                ActionsArchive::Windows(target)
-            } else {
-                ActionsArchive::Tart(Path::new(target))
+            let destination = match mode.to_str() {
+                Some("windows") => ActionsArchive::Windows(target),
+                Some("tart") => ActionsArchive::Tart(Path::new(target)),
+                _ => return Err("Expected tart or windows hosted source ZIP".into()),
             };
             let limit = limit
                 .to_str()
@@ -613,6 +612,7 @@ fn run() -> Check<()> {
                 limit,
                 pin_size,
                 destination,
+                gh,
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),
             );
