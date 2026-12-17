@@ -64,25 +64,6 @@ def read_pins(workspace, relative_path, *, companion=None):
     ).stdout
 
 
-def pack_source(source, destination, *, cancel=None, gh="gh", companion=None):
-    """Export an enrolled GitHub revision with the host's existing gh session."""
-    from .local import _export_source_git_pack
-
-    repository = source["repository"]
-    if not valid_repository(repository) or source["url"] != f"https://github.com/{repository}.git":
-        raise ValueError("Authenticated source export requires the enrolled GitHub URL")
-    executable, env = _host_git(gh)
-    return _export_source_git_pack(
-        source["url"],
-        destination,
-        source["revision"],
-        gh=executable,
-        cancel=cancel,
-        env=env,
-        companion=companion,
-    )
-
-
 def _host_git(gh):
     if (
         not isinstance(gh, str)

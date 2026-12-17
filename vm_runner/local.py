@@ -320,38 +320,26 @@ def export_source_git_pack(repository, destination, revision) -> str:
     return _export_source_git_pack(repository, destination, revision)
 
 
-def _export_source_git_pack(
-    origin, destination, revision, *, env=None, gh=None, cancel=None, companion=None
-):
-    if gh is None:
-        origin = Path(origin).resolve(strict=True)
+def _export_source_git_pack(repository, destination, revision, *, cancel=None, companion=None):
+    origin = Path(repository).resolve(strict=True)
     companion = _archive_tool() if companion is None else companion
     # A cancelled process group cannot remove its own scratch directory.
     with staged_output(Path(destination), prefix=".source-git-pack-") as pending:
-        transport = "local" if gh is None else "github"
-        arguments = ["--export-source-git-pack-v1", transport, origin, pending, revision]
-        if gh is not None:
-            arguments.append(gh)
         response = _run_source_git(
             companion,
-            arguments,
-            env=env,
+            ["--export-source-git-pack-v1", "local", origin, pending, revision],
             cancel=cancel,
             timeout=300,
             failure="Cannot export the pinned local commit",
-            hosted=gh is not None,
         )
         if re.fullmatch(rb"[0-9a-f]{64}\n", response) is None:
             raise ValueError("Invalid source Git pack export receipt")
         return response[:-1].decode("ascii")
 
 
-def _run_source_git(
-    companion, arguments, *, timeout, failure, env=None, cancel=None, input=b"", hosted=False
-):
-    if env is None:
-        env = {key: os.environ[key] for key in ("HOME", "TMPDIR") if key in os.environ}
-        env["PATH"] = "/usr/bin:/bin"
+def _run_source_git(companion, arguments, *, timeout, failure, cancel=None, input=b""):
+    env = {key: os.environ[key] for key in ("HOME", "TMPDIR") if key in os.environ}
+    env["PATH"] = "/usr/bin:/bin"
     cancel = threading.Event() if cancel is None else cancel
     cancelled = "Source pack export cancelled"
     companion.verify()
@@ -368,9 +356,6 @@ def _run_source_git(
     if cancel.is_set():
         raise InterruptedError(cancelled)
     if result.returncode:
-        if hosted:
-            # Neither remote errors nor credential-helper output belongs in receipts.
-            raise RuntimeError(f"Host source Git operation failed (exit {result.returncode})")
         diagnostic = (
             result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
         )

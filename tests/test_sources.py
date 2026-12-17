@@ -25,7 +25,6 @@ from vm_runner.sources import (
     _source_zip,
     _write_archive,
     capture_pinned_archive,
-    pack_source,
     prepared,
     validate_archive,
     validate_pinned_archive,
@@ -92,70 +91,7 @@ def source_config(allowed):
     }
 
 
-class SourcePackAdapterTests(unittest.TestCase):
-    source = {"repository": "test/source", "revision": "a" * 40, "url": SOURCE_URL}
-
-    def test_host_pack_passes_only_the_enrolled_origin_and_credential_environment(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            gh = root / "operator's gh"
-            gh.touch(mode=0o700)
-            destination = root / "source.pack"
-            companion = Mock(path=root / "vm-runner-receipt")
-            cancel = threading.Event()
-            credentials = {
-                "PATH": "/usr/bin:/bin",
-                "HOME": str(root),
-                "TMPDIR": str(root),
-                "GH_TOKEN": "management-fixture",
-                "GH_HOST": "github.com",
-                "GH_CONFIG_DIR": str(root / "gh config"),
-            }
-
-            def export(command, event, **options):
-                helper, operation, mode, origin, pending, revision, executable = command
-                self.assertEqual(helper, companion.path)
-                self.assertEqual(operation, "--export-source-git-pack-v1")
-                self.assertEqual((mode, origin, revision), ("github", SOURCE_URL, "a" * 40))
-                self.assertEqual(executable, str(gh))
-                self.assertEqual(options["env"], credentials)
-                self.assertIs(event, cancel)
-                pending.write_bytes(b"verified fixture")
-                return subprocess.CompletedProcess(command, 0, b"a" * 64 + b"\n", b"")
-
-            with (
-                patch.dict(
-                    os.environ, credentials | {"GIT_CONFIG_COUNT": "3", "GH_DEBUG": "1"}, clear=True
-                ),
-                patch("vm_runner.local._archive_tool", return_value=companion),
-                patch("vm_runner.local.run_cancellable", side_effect=export),
-            ):
-                self.assertEqual(
-                    pack_source(self.source, destination, cancel=cancel, gh=str(gh)), "a" * 64
-                )
-            self.assertEqual(destination.read_bytes(), b"verified fixture")
-            self.assertEqual(companion.verify.call_count, 2)
-
-    def test_host_pack_rejects_unenrolled_origins_and_invalid_executables(self):
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            patch("vm_runner.local._archive_tool") as companion,
-        ):
-            root = Path(temporary)
-            destination = root / "source.pack"
-            with self.assertRaisesRegex(ValueError, "enrolled GitHub URL"):
-                pack_source(
-                    self.source | {"url": "https://git.example.org/test/source.git"}, destination
-                )
-            for invalid in ("", "--version", "./gh", "gh\n", str(root / "missing gh")):
-                with (
-                    self.subTest(executable=invalid),
-                    self.assertRaisesRegex(ValueError, "executable GitHub CLI"),
-                ):
-                    pack_source(self.source, destination, gh=invalid)
-            companion.assert_not_called()
-            self.assertEqual(list(root.iterdir()), [])
-
+class LocalSourcePackAdapterTests(unittest.TestCase):
     def test_cancelled_successful_export_does_not_publish_a_pack(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -172,10 +108,10 @@ class SourcePackAdapterTests(unittest.TestCase):
                 patch("vm_runner.local.run_cancellable", side_effect=export),
                 self.assertRaisesRegex(InterruptedError, "Source pack export cancelled"),
             ):
-                pack_source(self.source, destination, cancel=cancel, gh="/usr/bin/false")
+                _export_source_git_pack(root, destination, "a" * 40, cancel=cancel)
             self.assertEqual(list(root.iterdir()), [])
 
-    def test_invalid_receipt_or_remote_diagnostic_does_not_publish_a_pack(self):
+    def test_invalid_receipt_or_failed_export_does_not_publish_a_pack(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             destination = root / "source.pack"
@@ -183,17 +119,20 @@ class SourcePackAdapterTests(unittest.TestCase):
 
                 def export(command, *args, **options):
                     Path(command[4]).write_bytes(b"unverified fixture")
-                    return subprocess.CompletedProcess(command, exit_code, receipt, b"secret-token")
+                    return subprocess.CompletedProcess(
+                        command, exit_code, receipt, b"vm-runner-receipt: Local Git failure"
+                    )
 
-                expected = RuntimeError if exit_code else ValueError
+                diagnostic = (
+                    "Local Git failure" if exit_code else "Invalid source Git pack export receipt"
+                )
                 with (
                     self.subTest(exit_code=exit_code, receipt=receipt),
                     patch("vm_runner.local._archive_tool"),
                     patch("vm_runner.local.run_cancellable", side_effect=export),
-                    self.assertRaises(expected) as failure,
+                    self.assertRaisesRegex(ValueError, f"^{diagnostic}$"),
                 ):
-                    pack_source(self.source, destination, gh="/usr/bin/false")
-                self.assertNotIn("secret-token", str(failure.exception))
+                    _export_source_git_pack(root, destination, "a" * 40)
                 self.assertEqual(list(root.iterdir()), [])
 
 
@@ -286,19 +225,35 @@ class SourcesTests(unittest.TestCase):
         github.request.return_value = repository_file(content)
         config = source_config({"test/source": {"id": 2}})
         config["repositories"]["test/consumer"]["source_manifest"] = "ci/build inputs/pins.json"
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            patch.object(source_inputs, "_source_zip", wraps=hosted_source_zip) as writer,
-            patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GH_DEBUG": "1"}),
-        ):
+        with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             gh = root / "operator's gh"
             gh.touch(mode=0o700)
             config["host"]["gh"] = str(gh)
-            archive, sources = prepare(config, "test/consumer", "c" * 40, github, root)
+            credentials = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(root),
+                "TMPDIR": str(root),
+                "GH_TOKEN": "fixture-token",
+                "GH_HOST": "github.com",
+                "GH_CONFIG_DIR": str(root / "gh config"),
+            }
+            with (
+                patch.object(source_inputs, "_source_zip", wraps=hosted_source_zip) as writer,
+                patch.dict(
+                    os.environ,
+                    credentials
+                    | {
+                        "VM_RUNNER_RECEIPT_BIN": os.environ["VM_RUNNER_RECEIPT_BIN"],
+                        "GIT_CONFIG_COUNT": "3",
+                        "GH_DEBUG": "1",
+                    },
+                    clear=True,
+                ),
+            ):
+                archive, sources = prepare(config, "test/consumer", "c" * 40, github, root)
             self.assertEqual(writer.call_args.args[-1], str(gh))
-            self.assertEqual(writer.call_args.kwargs["env"]["GH_TOKEN"], "fixture-token")
-            self.assertNotIn("GH_DEBUG", writer.call_args.kwargs["env"])
+            self.assertEqual(writer.call_args.kwargs["env"], credentials)
             self.assertEqual(sources[0]["revision"], "a" * 40)
             github.request.assert_called_once_with(
                 "repos/test/consumer/contents/ci/build%20inputs/pins.json?ref=" + "c" * 40
@@ -310,6 +265,26 @@ class SourcesTests(unittest.TestCase):
                 self.assertEqual(
                     hashlib.sha256(packed.read("0.pack")).hexdigest(), sources[0]["sha256"]
                 )
+
+    def test_preparation_rejects_invalid_github_cli_before_starting_the_writer(self):
+        config = source_config({"test/source": {"id": 2}})
+        github = Mock()
+        github.request.return_value = repository_file(json.dumps({SOURCE_URL: "a" * 40}).encode())
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(source_inputs, "_source_zip") as writer,
+        ):
+            root = Path(temporary)
+            for invalid in ("", "--version", "./gh", "gh\n", str(root / "missing gh")):
+                config["host"]["gh"] = invalid
+                with (
+                    self.subTest(executable=invalid),
+                    self.assertRaisesRegex(ValueError, "executable GitHub CLI"),
+                ):
+                    prepare(config, "test/consumer", "c" * 40, github, root)
+            github.verify_repository.assert_not_called()
+            writer.assert_not_called()
+            self.assertEqual(list(root.iterdir()), [])
 
     def test_host_binding_rejects_same_size_tampering_after_writing(self):
         content = json.dumps({SOURCE_URL: "a" * 40}).encode()
