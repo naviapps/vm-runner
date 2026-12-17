@@ -390,10 +390,15 @@ class VMTests(unittest.TestCase):
         )
         source["identity"] = self.vm.identity()
         self.running = True
-        with self.assertRaisesRegex(RuntimeError, "remain stopped"):
-            vm.verify_clone()
+        self.events.clear()
+        with self.assertRaisesRegex(RuntimeError, "existing VM"):
+            vm.create()
+        self.assertEqual([event[0] for event in self.events], ["list"])
+        self.assertNotIn("cloneAttempted", receipt)
         self.running = False
+        self.events.clear()
         vm.create()
+        self.assertEqual([event[0] for event in self.events].count("list"), 1)
         vm.cleanup()
         self.assertTrue(self.vm.directory.exists())
         self.assertEqual(receipt["cloneSource"], source)
@@ -458,18 +463,23 @@ class VMTests(unittest.TestCase):
         self.assertFalse(self.events)
 
     def test_external_prepared_base_accepts_only_the_configured_device_renumbering(self):
-        self.external_tart()
+        _, diskutil = self.external_tart()
         profile = self.prepared_profile()
         source = profile["prepared_base"]
         source["identity"]["device"] += 1
         prepared = TartVM(
             self.host, profile, {"name": "prepared"}, self.save, io.BytesIO(), runtime=self.runtime
         )
-        prepared.create()
-        self.assertEqual(prepared.receipt["vmIdentity"]["device"], self.root.stat().st_dev)
         source["identity"]["inode"] += 1
         with self.assertRaisesRegex(RuntimeError, "Prepared VM identity changed"):
-            prepared.verify_clone()
+            prepared.create()
+        self.assertNotIn("cloneAttempted", prepared.receipt)
+        source["identity"]["inode"] -= 1
+        diskutil.reset_mock()
+        prepared.create()
+        # Validate the volume for the base identity, inventory, and clone.
+        self.assertEqual(diskutil.call_count, 3)
+        self.assertEqual(prepared.receipt["vmIdentity"]["device"], self.root.stat().st_dev)
         prepared.receipt["vmIdentity"]["device"] += 1
         with self.assertRaisesRegex(RuntimeError, "VM identity changed"):
             prepared.cleanup()

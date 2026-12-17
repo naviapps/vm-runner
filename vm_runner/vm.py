@@ -404,7 +404,7 @@ class TartVM:
             ).stdout
         )
 
-    def verify_clone(self):
+    def _verify_prepared_base(self):
         name = vm_name(self.prepared_base["name"])
         device = require_tart_volume(self.host)
         actual = fingerprint(self.directory.parent / name)
@@ -414,8 +414,6 @@ class TartVM:
             expected = expected | {"device": device}
         if actual != expected or (device is not None and actual["device"] != device):
             raise RuntimeError("Prepared VM identity changed")
-        if any(vm["Name"] == name and vm["Running"] for vm in self.inventory()):
-            raise RuntimeError("Prepared VM must remain stopped")
         return name
 
     def create(self):
@@ -423,11 +421,12 @@ class TartVM:
         if self.directory.exists() or self.directory.is_symlink():
             raise RuntimeError("Clone destination already exists")
         image = validate_tart_source(self.profile)
+        if self.prepared_base is not None:
+            image = self._verify_prepared_base()
         existing = self.inventory()
         if any(vm["Running"] for vm in existing):
             raise RuntimeError("An existing VM is running in this storage; leave it to its owner")
         if self.prepared_base is not None:
-            image = self.verify_clone()
             self.receipt["cloneSource"] = self.prepared_base
         self.receipt["tartVersion"] = self.run(
             "--version", capture_output=True, text=True
