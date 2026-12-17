@@ -10,7 +10,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from itertools import islice
 from pathlib import Path
 
@@ -306,6 +306,12 @@ def process_identity(pid, *, require_observation=False, timeout=None):
     return identity if result.returncode == 0 else None
 
 
+def kill_process_group(process):
+    # A descendant can retain the pipes after the session leader exits.
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
 def run_cancellable(
     command,
     cancel,
@@ -333,13 +339,6 @@ def run_cancellable(
     )
     started = time.monotonic()
 
-    def kill_group():
-        # A helper can hold the output pipes even after the main process exits.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
     try:
         while not cancel.is_set():
             remaining = started + timeout - time.monotonic()
@@ -354,11 +353,11 @@ def run_cancellable(
                     extend_timeout = None
                 continue
             if kill_group_on_failure and process.returncode:
-                kill_group()
+                kill_process_group(process)
             return subprocess.CompletedProcess(command, process.returncode, output, stderr)
         raise InterruptedError(cancel_message)
     except BaseException:
-        kill_group()
+        kill_process_group(process)
         process.communicate()
         raise
 

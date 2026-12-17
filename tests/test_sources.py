@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -21,6 +23,7 @@ from vm_runner import sources as source_inputs
 from vm_runner.config import load
 from vm_runner.local import _export_source_git_pack
 from vm_runner.sources import (
+    _source_zip,
     _write_archive,
     capture_pinned_archive,
     pack_source,
@@ -30,6 +33,41 @@ from vm_runner.sources import (
 )
 from vm_runner.windows_guest_files import MAXIMUM_RECORD_BYTES
 from vm_runner.workspace_source import _identity
+
+
+class SourceArchiveProcessTests(unittest.TestCase):
+    def test_source_writer_reads_buffered_responses_without_waiting_for_more_bytes(self):
+        program = r"""
+import sys
+print('null\n{"bytes":1}', flush=True)
+sys.stdin.read()
+"""
+        companion = Mock(path=sys.executable)
+        with _source_zip(companion, "-B", "-c", program) as (commands, _, receive):
+            self.assertIsNone(receive(timeout=2))
+            self.assertEqual(receive(timeout=2), {"bytes": 1})
+            commands.close()
+
+    def test_partial_source_writer_response_times_out_after_its_leader_exits(self):
+        program = r"""
+import os, subprocess, sys
+from pathlib import Path
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+Path(sys.argv[1]).write_text(str(os.getpid()))
+sys.stdout.write('null\n{"bytes":')
+"""
+        companion = Mock(path=sys.executable)
+        with tempfile.TemporaryDirectory() as temporary:
+            pid = Path(temporary) / "writer.pid"
+            with (
+                patch("vm_runner.state.os.killpg", wraps=os.killpg) as kill,
+                self.assertRaises(subprocess.TimeoutExpired) as error,
+                _source_zip(companion, "-B", "-c", program, pid) as (_, _, receive),
+            ):
+                self.assertIsNone(receive(timeout=3))
+                receive(timeout=1)
+            self.assertEqual(error.exception.timeout, 1)
+            kill.assert_called_once_with(int(pid.read_text()), signal.SIGKILL)
 
 
 def prepare(config, repository, head, github, directory):
@@ -405,13 +443,19 @@ class SourcesTests(unittest.TestCase):
                     repository, destination, source["revision"], cancel=cancel, companion=companion
                 )
 
+            responses = Mock()
+
+            @contextmanager
+            def observe_responses(*args, **kwargs):
+                with _source_zip(*args, **kwargs) as (commands, request, receive):
+                    responses.side_effect = receive
+                    yield commands, request, responses
+
             with (
                 patch.dict("os.environ", {"GH_TOKEN": "host-management-sentinel"}),
                 patch("vm_runner.sources.pack_source", side_effect=export),
                 patch("subprocess.run", wraps=subprocess.run) as run,
-                patch.object(
-                    source_inputs.select, "select", wraps=source_inputs.select.select
-                ) as wait,
+                patch.object(source_inputs, "_source_zip", observe_responses),
                 prepared(config, "test/consumer", "c" * 40, github, root, windows_upload=True) as (
                     archive,
                     receipt,
@@ -431,8 +475,7 @@ class SourcesTests(unittest.TestCase):
                 ["--tart-extractor-protocol"],
             )
             self.assertEqual(
-                [call.args[3] for call in wait.call_args_list],
-                [source_inputs.SOURCE_ZIP_TIMEOUT] * 3 + [None],
+                [call.kwargs for call in responses.call_args_list], [{}, {"timeout": None}]
             )
             github.verify_repository.assert_called_once_with("test/source", {"id": 2})
             self.assertEqual(sources[0]["revision"], revision)
@@ -756,12 +799,15 @@ Path(sys.argv[1]).touch()
 time.sleep(15)
 """
             actual_popen = subprocess.Popen
-            workers = []
+            process_groups = []
 
             def run(command, **options):
-                if command[1] != "--export-source-git-pack-v1":
+                if command[1] == "--tart-extractor-protocol":
                     return actual_popen(command, **options)
-                if command[3] == "https://github.com/test/first.git":
+                self.assertTrue(options["start_new_session"])
+                if command[1] != "--export-source-git-pack-v1":
+                    process = actual_popen(command, **options)
+                elif command[3] == "https://github.com/test/first.git":
                     process = actual_popen(
                         [sys.executable, "-c", program, helper_ready, command[4]], **options
                     )
@@ -772,7 +818,7 @@ time.sleep(15)
                     self.assertTrue(helper_ready.exists())
                     self.assertEqual(previous.read_bytes(), b"previous complete archive")
                     process = actual_popen([sys.executable, "-c", "raise SystemExit(9)"], **options)
-                workers.append(process.pid)
+                process_groups.append(process.pid)
                 return process
 
             started = time.monotonic()
@@ -786,7 +832,9 @@ time.sleep(15)
                 prepare(config, "test/consumer", "c" * 40, github, root)
             # A child holding both output pipes would delay the return without group cleanup.
             self.assertLess(time.monotonic() - started, 10)
-            self.assertCountEqual([call.args[0] for call in kill_group.call_args_list], workers)
+            self.assertCountEqual(
+                [call.args[0] for call in kill_group.call_args_list], process_groups
+            )
             self.assertEqual(set(root.iterdir()), {previous, helper_ready})
             self.assertEqual(previous.read_bytes(), b"previous complete archive")
 

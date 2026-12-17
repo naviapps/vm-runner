@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 from .archive_paths import MAXIMUM_BYTES
 from .artifacts import staged_output
-from .state import _private_file, run_cancellable
+from .state import _private_file, kill_process_group, run_cancellable
 from .workspace_source import _identity, _safe_name
 
 SOURCE_PACK_WORKERS = 4
@@ -109,20 +109,37 @@ def _source_zip(companion, *arguments):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=errors,
+            start_new_session=True,
         ) as process,
     ):
+        pending = b""
 
         def receive(*, timeout=SOURCE_ZIP_TIMEOUT):
-            ready, _, _ = select.select([process.stdout], [], [], timeout)
-            if not ready:
-                raise subprocess.TimeoutExpired(process.args, timeout)
-            line = process.stdout.readline(MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES + 1)
-            if not line:
-                check()
-                raise ValueError("Missing dependency source ZIP response")
-            if len(line) > MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES or not line.endswith(b"\n"):
-                raise ValueError("Invalid dependency source ZIP response")
-            return json.loads(line)
+            nonlocal pending
+            deadline = None if timeout is None else time.monotonic() + timeout
+            line = bytearray()
+            invalid = "Invalid dependency source ZIP response"
+            while True:
+                prefix, newline, pending = pending.partition(b"\n")
+                line.extend(prefix)
+                if len(line) >= MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES:
+                    raise ValueError(invalid)
+                if newline:
+                    return json.loads(line)
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                if not select.select([process.stdout], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                # One read cannot wait for the rest of an incomplete frame.
+                pending = process.stdout.read1(
+                    min(64 * 1024, MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES - len(line))
+                )
+                if not pending:
+                    if line:
+                        raise ValueError(invalid)
+                    check()
+                    raise ValueError("Missing dependency source ZIP response")
 
         def check():
             if process.wait(timeout=SOURCE_ZIP_TIMEOUT):
@@ -150,10 +167,10 @@ def _source_zip(companion, *arguments):
             yield process.stdin, request, receive
             check()
             companion.verify()
+        except BaseException:
+            kill_process_group(process)
+            raise
         finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
             with suppress(BrokenPipeError):
                 process.stdin.close()
 
