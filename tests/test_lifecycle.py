@@ -1865,7 +1865,7 @@ macAddress = "00:00:00:00:00:01"
 
         self.assertEqual(
             [call.args[0][1] for call in run.call_args_list],
-            ["--tart-extractor-protocol", "--archive-tart-artifacts-v1"],
+            ["--tart-extractor-protocol", "--capture-file-v1", "--archive-tart-artifacts-v1"],
         )
         receipt = json.loads((directory / "receipt.json").read_text())
         self.assertEqual(receipt["outcome"], "success")

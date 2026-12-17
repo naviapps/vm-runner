@@ -1,9 +1,7 @@
 """GitHub Actions runner installation on the shared owned Tart lifecycle."""
 
-import os
 import re
 import shlex
-import stat
 import struct
 import subprocess
 import tempfile
@@ -16,7 +14,6 @@ from .artifacts import MAXIMUM_BYTES, staged_output
 from .guest_environment import guest_environment, posix_profile_environment, posix_profile_path
 from .sources import VerifiedSourceArchive
 from .vm import DEFAULT_COMMAND_TIMEOUT, TartVM
-from .workspace_source import copy_with_digest
 
 INSTALL_RUNNER = """
 set -eu
@@ -92,10 +89,6 @@ fi
 """
 
 
-def _open_source_file(path):
-    return os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0)
-
-
 def _require_mac_arm64_source_helper(stream, size, os_major):
     invalid = "Expected an ARM64 macOS vm-runner-receipt executable for Tart sources"
     mach_header = struct.Struct("<8I")
@@ -150,7 +143,7 @@ def prepare_tart_source_install(
     archive, receipt, *, os_major, captured, companion=None, protocol_cache=None
 ):
     """Bind the ZIP and freeze the exact reviewed companion before the VM starts."""
-    from .local import _archive_tool
+    from .local import _archive_tool, _capture_file_to
 
     path = Path(archive)
     size, digest = receipt.get("bytes"), receipt.get("sha256")
@@ -169,19 +162,19 @@ def prepare_tart_source_install(
     captured.verify()
     # Tart inherits each descriptor's actual offset, including after a retry.
     with tempfile.TemporaryFile(buffering=0) as helper:
-        with _open_source_file(companion.path) as executable:
-            executable_info = os.fstat(executable.fileno())
-            if not stat.S_ISREG(executable_info.st_mode):
-                raise ValueError("Expected an ordinary Tart source executable")
-            helper_size, helper_digest = copy_with_digest(
-                executable, helper, maximum_bytes=executable_info.st_size
-            )
-        if helper_digest != companion.sha256:
+        snapshot = _capture_file_to(
+            companion.path,
+            helper,
+            companion.path.lstat().st_size,
+            companion,
+            label="Tart source executable",
+        )
+        if snapshot["sha256"] != companion.sha256:
             raise ValueError("VM Runner archive executable changed during Tart source preflight")
         helper.seek(0)
-        _require_mac_arm64_source_helper(helper, helper_size, os_major)
+        _require_mac_arm64_source_helper(helper, snapshot["bytes"], os_major)
         captured.verify()
-        yield _TartSourceInstall(captured, size, digest, helper, helper_digest)
+        yield _TartSourceInstall(captured, size, digest, helper, snapshot["sha256"])
 
 
 class Tart(TartVM):

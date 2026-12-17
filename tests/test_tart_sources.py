@@ -22,7 +22,7 @@ from vm_runner.tart import (
     _require_mac_arm64_source_helper,
     prepare_tart_source_install,
 )
-from vm_runner.workspace_source import _identity, copy_with_digest
+from vm_runner.workspace_source import _identity
 
 
 @unittest.skipUnless(
@@ -194,22 +194,25 @@ class TartSourceTests(unittest.TestCase):
 
     def test_direct_install_reuses_the_verified_source_descriptor(self):
         pin_bytes = json.dumps({item["url"]: item["revision"] for item in self.sources}).encode()
-        with capture_pinned_archive(
-            self.archive, self.guest.parent, pin_bytes=pin_bytes
-        ) as captured:
-            with (
-                patch("vm_runner.tart.copy_with_digest", wraps=copy_with_digest) as hash_stream,
-                prepare_tart_source_install(
-                    captured.path, captured.receipt, os_major=26, captured=captured
-                ) as prepared,
-            ):
-                self.assertIs(prepared.source, captured)
-                hash_stream.assert_called_once()
-                self.assertIs(prepared.helper, hash_stream.call_args.args[1])
-                self.vm.install_sources(
-                    str(self.guest), captured.path, self.digest, self.log, verified_archive=prepared
-                )
-            self.assertFalse(captured.stream.closed)
+        with receipt_binary().open("rb") as executable:
+            helper_digest = hashlib.file_digest(executable, "sha256").hexdigest()
+        with (
+            capture_pinned_archive(
+                self.archive, self.guest.parent, pin_bytes=pin_bytes
+            ) as captured,
+            prepare_tart_source_install(
+                captured.path, captured.receipt, os_major=26, captured=captured
+            ) as prepared,
+        ):
+            self.assertIs(prepared.source, captured)
+            prepared.helper.seek(0)
+            self.assertEqual(
+                hashlib.file_digest(prepared.helper, "sha256").hexdigest(), helper_digest
+            )
+            self.assertEqual(prepared.helper_sha256, helper_digest)
+            self.vm.install_sources(
+                str(self.guest), captured.path, self.digest, self.log, verified_archive=prepared
+            )
         self.assertTrue(captured.stream.closed)
         self.assertTrue((self.guest / "sources/manifest.json").is_file())
 
