@@ -95,8 +95,11 @@ private checkouts and VMs. Keep host configuration and VM data outside the check
 outside the checkout. `mise run check-minimum-python` checks Python 3.11, and
 [CI](.github/workflows/check.yml) runs `mise run check-supported-python` on both
 interpreters with the same wheel. Use `mise run lint` for source checks and
-`mise run format` to format owned files. For a base build or controller deployment,
-use `git switch --detach FULL_COMMIT_SHA` with the reviewed revision.
+`mise run format` to format owned files. In a captured Tart workspace, set
+`VM_RUNNER_RECEIPT_BIN` to the absolute path of the guest-compatible helper built
+from the same reviewed revision so it can check the captured file list.
+For a base build or controller deployment, use `git switch --detach FULL_COMMIT_SHA`
+with the reviewed revision.
 
 ### Build distributions
 

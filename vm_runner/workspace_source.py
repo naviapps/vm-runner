@@ -1,14 +1,10 @@
-"""Shared POSIX source paths, selection metadata and transfer checks."""
+"""Shared POSIX source paths and transfer checks."""
 
 import hashlib
-import json
-import os
 import re
-import stat
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 
 SOURCE_FILES_NAME = ".vm-runner-source-files.json"
-MAXIMUM_SOURCE_FILES_BYTES = 16 * 1024 * 1024
 TRANSFER_BYTES = 1024 * 1024
 
 
@@ -101,57 +97,3 @@ def _identity(info):
         info.st_mtime_ns,
         info.st_ctime_ns,
     )
-
-
-def _load_unique_json(data, *, duplicate_message):
-    def unique_fields(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError(duplicate_message)
-        return fields
-
-    return json.loads(data, object_pairs_hook=unique_fields)
-
-
-def read_source_selection(root, root_fd, digest):
-    """Read the exact selection named by the environment at the workspace root."""
-    selection = Path(os.environ.get("VM_RUNNER_SOURCE_FILES", ""))
-    if (
-        not selection.is_absolute()
-        or selection.name != SOURCE_FILES_NAME
-        or selection.parent.resolve(strict=True) != root
-    ):
-        raise ValueError("Source selection must be at the guest workspace root")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(SOURCE_FILES_NAME, flags, dir_fd=root_fd), "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-            raise ValueError("Source selection must be an ordinary file")
-        data = stream.read(MAXIMUM_SOURCE_FILES_BYTES + 1)
-        after = os.fstat(stream.fileno())
-    current = os.stat(SOURCE_FILES_NAME, dir_fd=root_fd, follow_symlinks=False)
-    if (
-        len(data) > MAXIMUM_SOURCE_FILES_BYTES
-        or len(data) != before.st_size
-        or _identity(before) != _identity(after)
-        or _identity(after) != _identity(current)
-        or hashlib.sha256(data).hexdigest() != digest
-    ):
-        raise ValueError("Source selection SHA-256 or file identity differs")
-    selection = _load_unique_json(
-        data.decode("utf-8"), duplicate_message="Duplicate key in source selection"
-    )
-    if (
-        not isinstance(selection, dict)
-        or selection.keys() != {"version", "files"}
-        or type(selection["version"]) is not int
-        or selection["version"] != 1
-        or not isinstance(selection["files"], list)
-        or len(selection["files"]) > 100000
-        or not all(isinstance(name, str) for name in selection["files"])
-    ):
-        raise ValueError("Invalid source selection manifest")
-    names = selection["files"]
-    if names != sorted(set(names)):
-        raise ValueError("Source selection names must be sorted and unique")
-    return names

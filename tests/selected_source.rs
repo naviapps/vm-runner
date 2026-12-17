@@ -170,6 +170,7 @@ fn checks_selection_bytes_and_schema() {
     let fixture = Fixture::new();
     let mut previous = fixture.check();
     for (data, error) in [
+        (r#"[1, []]"#, "Invalid source selection manifest"),
         (r#"{"version":1,"files":["z","a"]}"#, "sorted and unique"),
         (r#"{"version":1,"files":["a","a"]}"#, "sorted and unique"),
         (r#"{"version":2,"version":1,"files":[]}"#, "duplicate field"),

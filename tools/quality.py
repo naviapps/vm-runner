@@ -1,6 +1,7 @@
 """Check owned sources with the public tools pinned in mise.toml."""
 
 import argparse
+import json
 import os
 import platform
 import re
@@ -9,8 +10,6 @@ import stat
 import subprocess
 import tomllib
 from pathlib import Path, PurePosixPath
-
-from vm_runner.workspace_source import read_source_selection
 
 ROOT = Path(__file__).resolve().parents[1]
 ENVIRONMENT = os.environ | {"MISE_AUTO_INSTALL": "0"}
@@ -29,14 +28,24 @@ def source_files():
         )
         names = set(filter(None, names))
     else:
+        from vm_runner.local import _archive_tool
+
         selection_hash = os.environ.get("VM_RUNNER_SOURCE_FILES_SHA256")
         if not selection_hash:
             raise RuntimeError("Run from a Git checkout or a captured VM Runner workspace")
-        root_fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            names = read_source_selection(ROOT, root_fd, selection_hash)
-        finally:
-            os.close(root_fd)
+            selected = _archive_tool().run(
+                ["--list-selected-source-v1", ROOT, selection_hash],
+                env=ENVIRONMENT,
+                failure="Cannot read captured source selection",
+            )
+        except ValueError as error:
+            if str(error) != "Unrecognized argument --list-selected-source-v1":
+                raise
+            raise ValueError(
+                "Set VM_RUNNER_RECEIPT_BIN to the matching guest helper for captured source checks"
+            ) from error
+        names = json.loads(selected.stdout)
     result = []
     for name in sorted(names):
         path = PurePosixPath(name)

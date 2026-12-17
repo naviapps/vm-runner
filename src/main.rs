@@ -17,6 +17,7 @@ pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
+       vm-runner-receipt --list-selected-source-v1 ROOT SELECTION_SHA256
        vm-runner-receipt --verify-selected-source-v1 ROOT COMMIT CONTENT_SHA256 SELECTION_SHA256 MAXIMUM_BYTES [GENERATED_DIRECTORY ...]
        vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES
        vm-runner-receipt --install-tart-sources-v1 DIRECTORY EXACT_BYTES SHA256 < SOURCES_ZIP
@@ -173,6 +174,18 @@ fn workspace_limit(limit: &OsStr) -> Check<u64> {
 fn run() -> Check<()> {
     let mut arguments = std::env::args_os().skip(1).peekable();
     match arguments.peek().and_then(|argument| argument.to_str()) {
+        Some("--list-selected-source-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [source, selection] = args.as_slice() else {
+                return Err("--list-selected-source-v1 requires ROOT SELECTION_SHA256".into());
+            };
+            let selection = selection
+                .to_str()
+                .ok_or("Invalid source selection SHA-256")?;
+            let names = archive::workspace::guest::list(Path::new(source), selection)?;
+            writeln!(io::stdout().lock(), "{}", serde_json::to_string(&names)?)?;
+            return Ok(());
+        }
         Some("--verify-selected-source-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [source, commit, content, selection, limit, generated @ ..] = args.as_slice()

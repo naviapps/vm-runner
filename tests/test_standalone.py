@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests._receipt_fixture import receipt_binary
 from vm_runner.workspace_source import SOURCE_FILES_NAME
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,14 +36,12 @@ class QualityInputTests(unittest.TestCase):
         tools = root / "tools"
         tools.mkdir()
         shutil.copyfile(ROOT / "tools/quality.py", tools / "quality.py")
-        package = root / "vm_runner"
-        package.mkdir()
-        for name in ("__init__.py", "workspace_source.py"):
-            shutil.copyfile(ROOT / "vm_runner" / name, package / name)
+        (root / "vm_runner").symlink_to(ROOT / "vm_runner", target_is_directory=True)
         digest = (
             "0" * 64 if manifest.is_fifo() else hashlib.sha256(manifest.read_bytes()).hexdigest()
         )
         environment = os.environ | {
+            "VM_RUNNER_RECEIPT_BIN": str(receipt_binary()),
             "VM_RUNNER_SOURCE_FILES": str(manifest),
             "VM_RUNNER_SOURCE_FILES_SHA256": digest,
         }

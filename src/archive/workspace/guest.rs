@@ -30,7 +30,11 @@ fn read_selection(root: &File, expected: &str) -> Result<Vec<String>> {
     if actual != expected {
         return Err(changed.into());
     }
-    let selection: Selection = serde_json::from_slice(&data)?;
+    if data.trim_ascii_start().first() != Some(&b'{') {
+        return Err("Invalid source selection manifest".into());
+    }
+    let selection: Selection = serde_json::from_slice(&data)
+        .map_err(|error| format!("Invalid source selection manifest: {error}"))?;
     if selection.version != 1 || selection.files.len() > MAXIMUM_ZIP_ENTRIES {
         return Err("Invalid source selection manifest".into());
     }
@@ -38,6 +42,30 @@ fn read_selection(root: &File, expected: &str) -> Result<Vec<String>> {
         return Err("Source selection names must be sorted and unique".into());
     }
     Ok(selection.files)
+}
+
+fn selection_root(source: &Path) -> Result<File> {
+    let filename = source
+        .file_name()
+        .filter(|_| source.is_absolute())
+        .ok_or("Select an absolute guest workspace root")?;
+    // Tart names workspaces below /tmp, which is a symlink on macOS. Keep the
+    // workspace's final component and all member opens anchored and no-follow.
+    let source =
+        fs::canonicalize(source.parent().expect("absolute source has a parent"))?.join(filename);
+    let selection = env::var_os("VM_RUNNER_SOURCE_FILES").unwrap_or_default();
+    let selection = Path::new(&selection);
+    if !selection.is_absolute()
+        || selection.file_name() != Some(OsStr::new(SELECTION_NAME))
+        || fs::canonicalize(selection.parent().expect("absolute selection has a parent"))? != source
+    {
+        return Err("Source selection must be at the guest workspace root".into());
+    }
+    open_root(&source)
+}
+
+pub(crate) fn list(source: &Path, selection_sha256: &str) -> Result<Vec<String>> {
+    read_selection(&selection_root(source)?, selection_sha256)
 }
 
 fn check_tree<'a>(
@@ -135,23 +163,7 @@ pub(crate) fn verify(
         }
     }
 
-    let filename = source
-        .file_name()
-        .filter(|_| source.is_absolute())
-        .ok_or("Select an absolute guest workspace root")?;
-    // Tart names workspaces below /tmp, which is a symlink on macOS. Keep the
-    // workspace's final component and all member opens anchored and no-follow.
-    let source =
-        fs::canonicalize(source.parent().expect("absolute source has a parent"))?.join(filename);
-    let selection = env::var_os("VM_RUNNER_SOURCE_FILES").unwrap_or_default();
-    let selection = Path::new(&selection);
-    if !selection.is_absolute()
-        || selection.file_name() != Some(OsStr::new(SELECTION_NAME))
-        || fs::canonicalize(selection.parent().expect("absolute selection has a parent"))? != source
-    {
-        return Err("Source selection must be at the guest workspace root".into());
-    }
-    let root = open_root(&source)?;
+    let root = selection_root(source)?;
     let format = if commit.len() == 40 {
         GitFormat::Sha1
     } else {
