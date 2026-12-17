@@ -5,6 +5,8 @@ mod digest;
 mod receipt;
 mod source_git_pack;
 mod source_manifest;
+#[cfg(test)]
+mod windows_source_upload;
 
 use receipt::Location;
 use serde_json::Value;

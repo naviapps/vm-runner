@@ -3,12 +3,12 @@
 use crate::Check;
 use crate::archive_policy::{invalid_source_zip, visit_source_zip};
 use crate::archive_writer::MAXIMUM_BYTES;
-use crate::digest::DigestReader;
 use crate::windows::require_ordinary_file;
 use crate::windows_artifacts::{open_plain, open_with_share, pin_directories, verbatim};
+use crate::windows_source_upload::verify_archive;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 use zip::ZipArchive;
@@ -25,17 +25,14 @@ pub(super) fn extract(
     let source_parent = source.parent().ok_or("Expected a source ZIP directory")?;
     let _source_directories = pin_directories(source_parent, source_parent)?;
     let _workspace_directories = pin_directories(&destination, &destination)?;
-    let (mut input, _) = open_plain(&source)?;
+    let (input, _) = open_plain(&source)?;
     require_ordinary_file(&input)?;
-    if size == 0 || size > MAXIMUM_BYTES || input.metadata()?.len() != size {
-        return Err("Source archive byte count changed".into());
-    }
     // The same handle denies writes and deletion while verifying and reading the archive.
-    if DigestReader::new(BufReader::new(&input), size).finish()? != expected_digest {
-        return Err("Source archive checksum changed".into());
-    }
-    input.rewind()?;
+    let input = verify_archive(input, size, expected_digest)?;
+    extract_members(input, &destination, reserved)
+}
 
+pub(super) fn extract_members(input: File, destination: &Path, reserved: &[String]) -> Check<()> {
     let mut archive = ZipArchive::new(BufReader::new(input)).map_err(invalid_source_zip)?;
     let mut members = Vec::new();
     visit_source_zip(
@@ -43,7 +40,7 @@ pub(super) fn extract(
         MAXIMUM_BYTES,
         reserved,
         |index, name, directory, _| {
-            let mut target = destination.clone();
+            let mut target = destination.to_path_buf();
             target.extend(name.split('/'));
             match fs::symlink_metadata(target) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -57,7 +54,7 @@ pub(super) fn extract(
 
     let mut created = HashSet::new();
     for (index, name, directory) in members {
-        let mut path = destination.clone();
+        let mut path = destination.to_path_buf();
         let mut parents = Vec::new();
         let mut parts = name.split('/').peekable();
         while let Some(part) = parts.next() {

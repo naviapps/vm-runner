@@ -37,27 +37,22 @@ from .sources import _require_source_identity, _upload_remaining
 from .state import _private_file, state_directory
 from .vm import DEFAULT_JOB_TIMEOUT
 from .windows_guest_files import SOURCE_RECORDS
-from .windows_local_guest import (
-    EXTRACT_INCOMPLETE,
-    EXTRACT_NOT_STARTED,
-    SOURCE_CHUNK_BYTES,
-)
 from .workspace_source import _identity
 
 REQUIRED_GUEST_PATHS = ("python", "work_root", "workspace_root")
 OPTIONAL_GUEST_PATHS = ("git", "runner_cache", "tools_root")
 GUEST_SOURCE = Path(__file__).with_name("windows_local_guest.py")
-ARCHIVE_PATHS = Path(__file__).with_name("archive_paths.py")
 SOURCE_UPLOAD_TIMEOUT = 300
+SOURCE_CHUNK_BYTES = 8 * 1024 * 1024
+EXTRACT_NOT_STARTED = 75
+EXTRACT_INCOMPLETE = 76
 MAXIMUM_SELECTED_ZIP_BYTES = 4 * 1024 * 1024
 MAXIMUM_SELECTED_ZIP_NAMES = 64
 MAXIMUM_SELECTED_ZIP_NAME_BYTES = 16 * 1024
 
 
 def local_guest_source():
-    return b"\n".join(
-        path.read_bytes() for path in (ARCHIVE_PATHS, WINDOWS_GUEST_FILES, GUEST_SOURCE)
-    )
+    return b"\n".join(path.read_bytes() for path in (WINDOWS_GUEST_FILES, GUEST_SOURCE))
 
 
 @dataclass(frozen=True)
@@ -385,9 +380,6 @@ class WindowsSession:
         self.save()
 
     def _extract(self, value, *, deadline, helper_args):
-        job, _, _ = helper_args
-        value = value | {"helper": str(job / WINDOWS_HELPER_DIRECTORY / SOURCE_PACK_HELPER)}
-
         def request(action):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -397,7 +389,7 @@ class WindowsSession:
                 value,
                 timeout=remaining,
                 deadline=deadline,
-                helper_args=helper_args if action == "extract" else None,
+                helper_args=helper_args,
             )
 
         receipt = self.receipt["sourceArchive"]
@@ -460,7 +452,8 @@ class WindowsSession:
             remaining()
             self.vm.install_windows_helper(self.work, helper, deadline=deadline)
             helper_args = self.vm._windows_helper_args(self.work)
-        archive_path = str(PureWindowsPath(self.work) / "payload.zip")
+        job, _, _ = helper_args
+        executable = str(job / WINDOWS_HELPER_DIRECTORY / SOURCE_PACK_HELPER)
         snapshot.seek(0)
         offset = 0
         while offset < size:
@@ -470,6 +463,7 @@ class WindowsSession:
             source.verify()
             value = {
                 "work": self.work,
+                "helper": executable,
                 "lease": self.lease,
                 "offset": offset,
                 "data": base64.b64encode(chunk).decode(),
@@ -477,7 +471,13 @@ class WindowsSession:
             }
             for attempt in range(3):
                 try:
-                    self._python("chunk", value, timeout=min(60, remaining()), deadline=deadline)
+                    self._python(
+                        "chunk",
+                        value,
+                        timeout=min(60, remaining()),
+                        deadline=deadline,
+                        helper_args=helper_args,
+                    )
                     break
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                     if (
@@ -497,12 +497,12 @@ class WindowsSession:
         source.verify()
         self._extract(
             {
-                "archive": archive_path,
+                "work": self.work,
                 "workspace": self.guest,
+                "helper": executable,
                 "lease": self.lease,
                 "bytes": size,
                 "sha256": digest,
-                "chunks": True,
             },
             deadline=deadline,
             helper_args=helper_args,

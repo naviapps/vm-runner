@@ -17,6 +17,8 @@ mod source_manifest;
 #[cfg(windows)]
 mod windows_artifacts;
 #[cfg(windows)]
+mod windows_source_upload;
+#[cfg(windows)]
 mod windows_source_zip;
 
 #[cfg(windows)]
@@ -25,7 +27,7 @@ type Check<T> = Result<T, Box<dyn std::error::Error>>;
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     match windows::run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => std::process::ExitCode::from(code),
         Err(error) => {
             eprintln!("{error}");
             std::process::ExitCode::FAILURE
@@ -35,7 +37,10 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(windows)]
 mod windows {
-    use super::{Check, source_git_pack, source_manifest, windows_artifacts, windows_source_zip};
+    use super::{
+        Check, source_git_pack, source_manifest, windows_artifacts, windows_source_upload,
+        windows_source_zip,
+    };
     use crate::archive_writer::MAXIMUM_BYTES;
     use crate::digest::hex_digest;
     use sha2::{Digest, Sha256};
@@ -66,11 +71,48 @@ mod windows {
     const GIT_OUTPUT_LIMIT: u64 = 64 * 1024;
     const SETUP_LIMIT_MS: u64 = 90_000;
 
-    pub(super) fn run() -> Check<()> {
+    pub(super) fn run() -> Check<u8> {
         let arguments: Vec<_> = env::args_os().skip(1).collect();
         if arguments == [OsStr::new("--source-pack-protocol")] {
-            println!("5");
-            return Ok(());
+            println!("6");
+            return Ok(0);
+        }
+        if let [command, action, work, lease, digest, number, remaining @ ..] = arguments.as_slice()
+            && command == "--windows-source-upload-v1"
+        {
+            let work = Path::new(work);
+            let lease = lease.to_str().ok_or("Expected a source lease")?;
+            let digest = digest.to_str().ok_or("Expected a source checksum")?;
+            let number = number
+                .to_str()
+                .ok_or("Expected a source byte count or offset")?
+                .parse()?;
+            return match (action.to_str(), remaining) {
+                (Some("chunk"), []) => windows_source_upload::store_chunk(
+                    work,
+                    lease,
+                    number,
+                    digest,
+                    io::stdin().lock(),
+                ),
+                (Some(action @ ("extract" | "extracted")), [workspace]) => {
+                    let upload = windows_source_upload::Upload::open(
+                        work,
+                        Path::new(workspace),
+                        lease,
+                        number,
+                        digest,
+                    )?;
+                    if action == "extracted" {
+                        return upload.state();
+                    }
+                    let reserved = windows_source_upload::RESERVED_ROOTS.map(str::to_owned);
+                    upload.extract(|archive, workspace| {
+                        windows_source_zip::extract_members(archive, workspace, &reserved)
+                    })
+                }
+                _ => Err("Unknown source upload action".into()),
+            };
         }
         if let [command, archive, workspace, digest, size, reserved @ ..] = arguments.as_slice()
             && command == "--extract-source-zip-windows-v1"
@@ -85,13 +127,14 @@ mod windows {
                         .ok_or("Invalid reserved ZIP root")
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            return windows_source_zip::extract(
+            windows_source_zip::extract(
                 Path::new(archive),
                 Path::new(workspace),
                 digest,
                 size,
                 &reserved,
-            );
+            )?;
+            return Ok(0);
         }
         if let [command, root, output, limit] = arguments.as_slice()
             && command == "--archive-artifacts-windows-v1"
@@ -102,7 +145,7 @@ mod windows {
                 .parse()?;
             let result = windows_artifacts::archive(Path::new(root), Path::new(output), limit)?;
             writeln!(io::stdout().lock(), "{}", serde_json::to_string(&result)?)?;
-            return Ok(());
+            return Ok(0);
         }
         let [command, git, source, digest, timeout] = arguments.as_slice() else {
             return Err("Expected --{prepare,verify}-source-git-packs-windows-v1 GIT SOURCES MANIFEST_SHA256 TIMEOUT_MS".into());
@@ -123,7 +166,7 @@ mod windows {
         protect_git_processes()?;
         let urls = process_manifest(Path::new(git), Path::new(source), digest, deadline, prepare)?;
         serde_json::to_writer(io::stdout().lock(), &urls)?;
-        Ok(())
+        Ok(0)
     }
 
     fn process_manifest(
@@ -391,7 +434,7 @@ mod windows {
         Ok(output)
     }
 
-    fn publish(from: &Path, to: &Path) -> io::Result<()> {
+    pub(super) fn publish(from: &Path, to: &Path) -> io::Result<()> {
         let wide =
             |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
         let (from, to) = (wide(from), wide(to));

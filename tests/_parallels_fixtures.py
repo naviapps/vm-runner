@@ -1,6 +1,7 @@
 """Example responses from the Parallels host and Windows guest."""
 
 import hashlib
+import json
 import struct
 import subprocess
 import zipfile
@@ -23,17 +24,17 @@ def windows_source_helper_fixture(path, *, machine=0xAA64, flags=0x0002):
     }
 
 
-def extract_source_fixture(command, *, check):
+def complete_source_upload_fixture(spec):
     """Stand in for native materialization of the ZIPs made by these tests."""
-    helper, action, archive, workspace, digest, size, *reserved = command
-    assert Path(helper).is_absolute() and check
-    assert action == "--extract-source-zip-windows-v1"
-    assert reserved == [".source-upload.json", ".source-upload.json.pending", "lease.json"]
-    data = Path(archive).read_bytes()
-    if len(data) != int(size) or hashlib.sha256(data).hexdigest() != digest:
-        raise subprocess.CalledProcessError(1, command)
+    archive = Path(spec["work"]) / "payload.zip"
+    workspace = Path(spec["workspace"])
+    data = archive.read_bytes()
+    if len(data) != spec["bytes"] or hashlib.sha256(data).hexdigest() != spec["sha256"]:
+        raise subprocess.CalledProcessError(1, ["native source upload"])
     with zipfile.ZipFile(archive) as source:
         source.extractall(workspace)
+    identity = {key: spec[key] for key in ("lease", "bytes", "sha256")}
+    (workspace / ".source-upload.json").write_text(json.dumps(identity))
 
 
 def sealed_policy():

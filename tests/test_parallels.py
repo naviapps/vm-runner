@@ -13,14 +13,19 @@ from pathlib import Path, PureWindowsPath
 from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import (
-    extract_source_fixture,
+    complete_source_upload_fixture,
     guest_inspection,
     sealed_policy,
     windows_source_helper_fixture,
 )
 from tests._receipt_fixture import receipt_binary
 from vm_runner import windows_input_desktop, windows_local_guest, windows_runner_guest
-from vm_runner.local_windows import _source_guard, _ValidatedSource, _VerifiedGitSources
+from vm_runner.local_windows import (
+    SOURCE_CHUNK_BYTES,
+    _source_guard,
+    _ValidatedSource,
+    _VerifiedGitSources,
+)
 from vm_runner.parallels import (
     SOURCE_PACK_HELPER,
     STOP_OBSERVATION_SECONDS,
@@ -675,7 +680,7 @@ class ParallelsTests(unittest.TestCase):
         self.pack_operations = []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
-        self.helper_protocol = b"5\r\n"
+        self.helper_protocol = b"6\r\n"
         helper_path = Path(self.temporary.name) / SOURCE_PACK_HELPER
         self.vm.host.update(windows_source_helper_fixture(helper_path))
         self.helper = prepare_windows_source_helper(self.vm.host)
@@ -747,7 +752,15 @@ class ParallelsTests(unittest.TestCase):
                 windows_local_guest.source_owned(value)
                 return Mock(stdout=b"")
             if action == "chunk":
-                windows_local_guest.store_chunk(value)
+                self.assertNotEqual(value["lease"], lease)
+                self.assertEqual(Path(value["helper"]), self.guest_helper)
+                self.assertIn("Get-FileHash -InputStream $f", script)
+                self.assertIn(lease, script)
+                data = base64.b64decode(value["data"], validate=True)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), value["sha256"])
+                with (Path(value["work"]) / "payload.zip").open("r+b") as output:
+                    output.seek(value["offset"])
+                    output.write(data)
                 if self.drop_chunk:
                     self.drop_chunk = False
                     raise subprocess.CalledProcessError(255, ["lost-chunk-ack"])
@@ -757,13 +770,10 @@ class ParallelsTests(unittest.TestCase):
                 self.assertEqual(Path(value["helper"]), self.guest_helper)
                 self.assertIn("Get-FileHash -InputStream $f", script)
                 self.assertIn(lease, script)
-                with patch.object(
-                    windows_local_guest.subprocess, "run", side_effect=extract_source_fixture
-                ):
-                    windows_local_guest.extract(value)
+                complete_source_upload_fixture(value)
                 return Mock(stdout=b"")
             self.assertEqual(action, "sources")
-            self.assertEqual(self.receipt["windowsHelper"]["protocol"], 5)
+            self.assertEqual(self.receipt["windowsHelper"]["protocol"], 6)
             self.assertIn("Get-FileHash -InputStream $f", script)
             self.assertIn(lease, script)
             if self.drop_setup_before:
@@ -815,7 +825,7 @@ class ParallelsTests(unittest.TestCase):
                 prepare_windows_source_helper(windows_source_helper_fixture(executable, **options))
 
     def test_sources_use_existing_chunk_upload_and_recover_lost_chunk_and_setup_ack(self):
-        chunk_bytes = windows_local_guest.SOURCE_CHUNK_BYTES
+        chunk_bytes = SOURCE_CHUNK_BYTES
         archive, digest = self.source_archive(size=2 * chunk_bytes + 100, extra_pack=True)
         self.drop_chunk, self.drop_setup = True, True
         with patch("vm_runner.local_windows.time.sleep"):
@@ -829,7 +839,7 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(transfer["setupTransportRetries"], 1)
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 5)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 6)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
         self.assertEqual(len(self.restored_mirrors), 2)
         self.assertEqual(self.verified_mirrors, self.restored_mirrors)
@@ -911,13 +921,13 @@ class ParallelsTests(unittest.TestCase):
         transfer = self.receipt["sourceTransfer"]
         self.assertTrue(self.receipt["windowsHelperAcknowledgmentRecovered"])
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 5)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 6)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
 
     def test_old_source_helper_protocol_does_not_start_source_setup(self):
         self.source_archive(install_helper=False)
         self.helper_protocol = b"4\r\n"
-        with self.assertRaisesRegex(ValueError, "must support protocol 5"):
+        with self.assertRaisesRegex(ValueError, "must support protocol 6"):
             self.vm.install_windows_helper(self.runner_directory, self.helper)
         self.assertNotIn("sourceTransfer", self.receipt)
         self.assertNotIn("protocol", self.receipt["windowsHelper"])
@@ -1826,7 +1836,7 @@ class ParallelsTests(unittest.TestCase):
         self.profile["work_root"] = r"C:\CI worker's jobs"
         directory, lease = self.bind_windows_job()
         digest = self.vm.host["windows_source_helper_sha256"] = "a" * 64
-        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 5}
+        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 6}
         return directory, helper
 
     def test_artifact_only_recovery_retries_the_same_verified_native_collection(self):

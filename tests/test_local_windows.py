@@ -16,7 +16,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import (
-    extract_source_fixture,
     guest_inspection,
     sealed_policy,
     windows_source_helper_fixture,
@@ -29,7 +28,6 @@ from vm_runner import (
 from vm_runner import (
     windows_local_guest as guest,
 )
-from vm_runner.archive_paths import MAXIMUM_BYTES
 from vm_runner.artifacts import TRANSFER_BYTES, store_chunks, synced_artifact_output
 from vm_runner.config import load
 from vm_runner.local_windows import WindowsSession
@@ -154,7 +152,7 @@ class WindowsSessionTests(unittest.TestCase):
 
     def test_upload_from_symlink_uses_bounded_stdin_chunks_and_records_transport_identity(self):
         with zipfile.ZipFile(self.payload, "w", zipfile.ZIP_STORED) as archive:
-            archive.writestr("large-source.bin", b"x" * (guest.SOURCE_CHUNK_BYTES + 17))
+            archive.writestr("large-source.bin", b"x" * (local_windows.SOURCE_CHUNK_BYTES + 17))
         link = self.root / "source-link.zip"
         link.symlink_to(self.payload.name)
 
@@ -172,11 +170,14 @@ class WindowsSessionTests(unittest.TestCase):
             ["initialize", "source-owned", "chunk", "chunk", "extract"],
         )
         frames = [spec for spec in specifications if spec["action"] == "chunk"]
-        self.assertEqual([spec["offset"] for spec in frames], [0, guest.SOURCE_CHUNK_BYTES])
+        self.assertEqual([spec["offset"] for spec in frames], [0, local_windows.SOURCE_CHUNK_BYTES])
         chunks = [base64.b64decode(spec["data"], validate=True) for spec in frames]
         self.assertEqual(
             [len(chunk) for chunk in chunks],
-            [guest.SOURCE_CHUNK_BYTES, self.payload.stat().st_size - guest.SOURCE_CHUNK_BYTES],
+            [
+                local_windows.SOURCE_CHUNK_BYTES,
+                self.payload.stat().st_size - local_windows.SOURCE_CHUNK_BYTES,
+            ],
         )
         self.assertEqual(
             [spec["sha256"] for spec in frames],
@@ -324,10 +325,7 @@ class WindowsSessionTests(unittest.TestCase):
         self.payload.chmod(0o600)
 
         def operation(script, **options):
-            if (
-                script.startswith("$OutputEncoding=")
-                and json.loads(options["input"])["action"] == "chunk"
-            ):
+            if "$OutputEncoding=" in script and json.loads(options["input"])["action"] == "chunk":
                 with self.payload.open("r+b") as stream:
                     stream.write(b"Changed")
             return subprocess.CompletedProcess([], 0)
@@ -340,7 +338,7 @@ class WindowsSessionTests(unittest.TestCase):
         specifications = [
             json.loads(call.kwargs["input"])
             for call in self.vm.powershell.call_args_list
-            if call.args[0].startswith("$OutputEncoding=")
+            if "$OutputEncoding=" in call.args[0]
         ]
         self.assertNotIn("extract", [spec["action"] for spec in specifications])
 
@@ -410,7 +408,7 @@ class WindowsSessionTests(unittest.TestCase):
 
             def operation(script, **options):
                 if (
-                    script.startswith("$OutputEncoding=")
+                    "$OutputEncoding=" in script
                     and json.loads(options["input"])["action"] == "chunk"
                 ):
                     chunks.append(options["input"])
@@ -436,7 +434,7 @@ class WindowsSessionTests(unittest.TestCase):
 
             def operation(script, **options):
                 if (
-                    script.startswith("$OutputEncoding=")
+                    "$OutputEncoding=" in script
                     and json.loads(options["input"])["action"] == "chunk"
                 ):
                     raise failure
@@ -449,7 +447,7 @@ class WindowsSessionTests(unittest.TestCase):
             calls = self.vm.powershell.call_args_list
             self.assertEqual(
                 sum(
-                    call.args[0].startswith("$OutputEncoding=")
+                    "$OutputEncoding=" in call.args[0]
                     and json.loads(call.kwargs["input"])["action"] == "chunk"
                     for call in calls
                 ),
@@ -573,7 +571,7 @@ class WindowsSessionTests(unittest.TestCase):
         actions = []
 
         def operation(script, **options):
-            if script.startswith("$OutputEncoding="):
+            if "$OutputEncoding=" in script:
                 action = json.loads(options["input"])["action"]
                 actions.append(action)
                 if action == "chunk":
@@ -592,73 +590,37 @@ class WindowsSessionTests(unittest.TestCase):
         self.assertNotIn("extract", actions)
         self.assertFalse(self.receipt["sourceArchive"]["complete"])
 
-    def test_extraction_transport_loss_observes_the_real_guest_checkpoint(self):
+    def test_extraction_transport_loss_uses_native_checkpoint_status(self):
         cases = [
-            ("before", ["extract", "extracted", "extract"], "retried", True),
-            ("after", ["extract", "extracted"], "completed", True),
-            ("partial", ["extract", "extracted"], None, False),
-            ("changed_archive", ["extract", "extracted"], None, False),
-            ("changed_lease", ["extract", "extracted"], None, False),
-            ("twice", ["extract", "extracted", "extract", "extracted"], "retried", False),
+            (75, [255, 0], ["extract", "extracted", "extract"], "retried", True),
+            (0, [255], ["extract", "extracted"], "completed", True),
+            (76, [255], ["extract", "extracted"], None, False),
+            (1, [255], ["extract", "extracted"], None, False),
+            (75, [255, 255], ["extract", "extracted", "extract", "extracted"], "retried", False),
         ]
-        for failure, expected, recovery, success in cases:
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as root:
-                work = Path(root).resolve() / "work"
-                workspace = work.parent / "workspace"
-                lease = self.session.lease
-                guest.initialize({"work": str(work), "workspace": str(workspace), "lease": lease})
+        for inspected, replies, expected, recovery, success in cases:
+            with self.subTest(inspected=inspected, replies=replies):
                 self.session.uploaded = True
                 calls, deadlines, frames = [], set(), []
-                extract = Mock(side_effect=guest.extract)
+                replies = iter(replies)
 
                 def operation(script, **options):
                     spec = json.loads(options["input"])
                     action = spec.pop("action")
+                    self.assertIn("Get-FileHash -InputStream $f", script)
                     if action == "chunk":
-                        result = guest.store_chunk(spec | {"work": str(work)})
-                    else:
-                        calls.append(action)
-                        frames.append(spec)
-                        deadlines.add(options["deadline"])
-                        spec |= {
-                            "archive": str(work / "payload.zip"),
-                            "workspace": str(workspace),
-                            "helper": str(work / "vm-runner-source-pack.exe"),
-                        }
-                        if action == "extracted":
-                            try:
-                                result = guest.source_extraction_state(spec)
-                            except ValueError as error:
-                                raise subprocess.CalledProcessError(1, ["checkpoint"]) from error
-                        elif action == "extract":
-                            if failure == "twice" or failure == "before" and len(calls) == 1:
-                                raise subprocess.CalledProcessError(255, ["prlctl"])
-                            if failure == "partial":
-                                (work / ".source-extract.json").write_text("{}")
-                                (work / "payload.zip").write_bytes(b"partial")
-                                (workspace / "partial").write_bytes(b"retained")
-                                raise subprocess.CalledProcessError(255, ["prlctl"])
-                            with patch.object(
-                                guest.subprocess, "run", side_effect=extract_source_fixture
-                            ):
-                                result = extract(spec)
-                            if failure == "changed_archive":
-                                (work / "payload.zip").write_bytes(b"changed")
-                            if failure == "changed_lease":
-                                (workspace / "lease.json").write_text('{"lease":"foreign"}')
-                            if failure != "before":
-                                raise subprocess.CalledProcessError(255, ["prlctl"])
-                        else:
-                            self.fail("Unexpected operation during extraction")
-                    if result:
-                        raise subprocess.CalledProcessError(result, ["guest"])
+                        return subprocess.CompletedProcess([], 0)
+                    calls.append(action)
+                    frames.append(spec)
+                    deadlines.add(options["deadline"])
+                    status = inspected if action == "extracted" else next(replies)
+                    if status:
+                        raise subprocess.CalledProcessError(status, ["guest"])
                     return subprocess.CompletedProcess([], 0)
 
                 self.vm.powershell.side_effect = operation
                 if success:
                     self.session.upload_archive(self.payload)
-                    self.assertEqual((workspace / "src/日本語.rs").read_bytes(), b"owned source")
-                    extract.assert_called_once()
                 else:
                     with self.assertRaisesRegex(RuntimeError, "could not be verified"):
                         self.session.upload_archive(self.payload)
@@ -667,9 +629,6 @@ class WindowsSessionTests(unittest.TestCase):
                 self.assertTrue(all(frame == frames[0] for frame in frames))
                 self.assertEqual(self.receipt["sourceArchive"].get("extractionRecovery"), recovery)
                 self.assertEqual(self.receipt["sourceArchive"]["complete"], success)
-                if failure == "partial":
-                    self.assertEqual((workspace / "partial").read_bytes(), b"retained")
-                    extract.assert_not_called()
 
     def test_native_argv_environment_and_stdin_are_json_data_without_shell_interpolation(self):
         self.session.uploaded = True
@@ -1160,178 +1119,6 @@ class WorkspaceAclTests(unittest.TestCase):
         self.assertFalse(self.session.uploaded)
 
 
-class GuestChunkTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name).resolve()
-        self.work, self.source = self.root / "work", self.root / "source"
-        guest.initialize(
-            {"work": str(self.work), "workspace": str(self.source), "lease": "fixture"}
-        )
-
-    def specification(self, data, offset=0):
-        return {
-            "work": str(self.work),
-            "lease": "fixture",
-            "offset": offset,
-            "data": base64.b64encode(data).decode(),
-            "sha256": hashlib.sha256(data).hexdigest(),
-        }
-
-    def test_duplicate_chunk_confirms_existing_bytes_and_rejects_corruption(self):
-        spec = self.specification(b"source bytes")
-        self.assertEqual(guest.store_chunk(spec), 0)
-        part = self.work / "chunks/0"
-        payload = self.work / "payload.zip"
-        before = part.stat()
-        before_payload = payload.stat()
-        self.assertEqual(guest.store_chunk(spec), 0)
-        self.assertEqual(part.stat().st_ino, before.st_ino)
-        self.assertEqual(part.stat().st_mtime_ns, before.st_mtime_ns)
-        self.assertEqual(payload.stat().st_mtime_ns, before_payload.st_mtime_ns)
-        self.assertEqual(payload.read_bytes(), b"source bytes")
-        self.assertEqual(json.loads(part.read_text()), len(b"source bytes"))
-        payload.write_bytes(b"foreign data")
-        with self.assertRaisesRegex(ValueError, "Previously transferred"):
-            guest.store_chunk(spec)
-        payload.write_bytes(b"source bytes")
-        part.unlink()
-        (self.root / "external").write_bytes(b"source bytes")
-        part.symlink_to(self.root / "external")
-        with self.assertRaisesRegex(ValueError, "Previously transferred"):
-            guest.store_chunk(spec)
-
-    def test_pending_claim_and_bad_identity_never_publish(self):
-        pending = self.work / "chunks/0.pending"
-        pending.write_bytes(b"partial")
-        self.assertEqual(guest.store_chunk(self.specification(b"source bytes")), 75)
-        self.assertEqual(pending.read_bytes(), b"partial")
-        self.assertFalse((self.work / "chunks/0").exists())
-        for change in (
-            {"sha256": "bad"},
-            {"offset": -1},
-            {"offset": True},
-            {"offset": 1},
-            {"offset": MAXIMUM_BYTES},
-            {"data": "!invalid"},
-            {"lease": "foreign"},
-        ):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                guest.store_chunk(self.specification(b"source bytes") | change)
-
-    def test_publication_between_lookup_and_claim_does_not_replace_the_part(self):
-        spec = self.specification(b"source bytes")
-        part, pending = self.work / "chunks/0", self.work / "chunks/0.pending"
-        original = Path.open
-        published = []
-
-        def opening(path, mode="r", *args, **options):
-            if path == pending and mode == "xb":
-                with patch.object(Path, "open", original):
-                    self.assertEqual(guest.store_chunk(spec), 0)
-                published.append(part.stat().st_ino)
-            return original(path, mode, *args, **options)
-
-        with patch.object(Path, "open", opening):
-            self.assertEqual(guest.store_chunk(spec), 0)
-        self.assertEqual(part.stat().st_ino, published[0])
-        self.assertFalse(pending.exists())
-
-    def test_multichunk_assembly_and_extraction_verify_the_whole_archive(self):
-        payload = self.root / "fixture.zip"
-        data = b"x" * (guest.SOURCE_CHUNK_BYTES + 17)
-        with zipfile.ZipFile(payload, "w", zipfile.ZIP_STORED) as archive:
-            archive.writestr("src/日本語.rs", data)
-            archive.writestr(".hidden", b"fixture")
-        raw = payload.read_bytes()
-        for offset in reversed(range(0, len(raw), guest.SOURCE_CHUNK_BYTES)):
-            self.assertEqual(
-                guest.store_chunk(
-                    self.specification(raw[offset : offset + guest.SOURCE_CHUNK_BYTES], offset)
-                ),
-                0,
-            )
-        self.assertEqual((self.work / "payload.zip").read_bytes(), raw)
-        identity = {
-            "lease": "fixture",
-            "bytes": len(raw),
-            "sha256": hashlib.sha256(raw).hexdigest(),
-        }
-        request = identity | {
-            "archive": str(self.work / "payload.zip"),
-            "workspace": str(self.source),
-            "chunks": True,
-            "helper": str(self.work / "vm-runner-source-pack.exe"),
-        }
-        with patch.object(guest.subprocess, "run", side_effect=extract_source_fixture) as native:
-            self.assertIsNone(guest.extract(request))
-            self.assertEqual(guest.extract(request), 0)
-        native.assert_called_once()
-        self.assertEqual((self.source / "src/日本語.rs").read_bytes(), data)
-        self.assertEqual((self.source / ".hidden").read_bytes(), b"fixture")
-        self.assertEqual(json.loads((self.source / ".source-upload.json").read_text()), identity)
-        self.assertEqual(guest.store_chunk(self.specification(raw[: guest.SOURCE_CHUNK_BYTES])), 0)
-        with self.assertRaisesRegex(ValueError, "Source extraction already claimed"):
-            guest.store_chunk(self.specification(b"late", 2 * guest.SOURCE_CHUNK_BYTES))
-
-    def test_pending_writer_blocks_extraction_even_when_expected_ranges_are_complete(self):
-        archive = self.work / "payload.zip"
-        payload = self.root / "fixture.zip"
-        write_zip(payload, [("source.bin", b"source")])
-        raw = payload.read_bytes()
-        spec = {
-            "archive": str(archive),
-            "workspace": str(self.source),
-            "lease": "fixture",
-            "bytes": len(raw),
-            "sha256": hashlib.sha256(raw).hexdigest(),
-            "chunks": True,
-        }
-        self.assertEqual(guest.store_chunk(self.specification(raw)), 0)
-        (self.work / "chunks" / (str(guest.SOURCE_CHUNK_BYTES) + ".pending")).touch()
-        with self.assertRaisesRegex(ValueError, "Source assembly chunk changed"):
-            guest.extract(spec)
-        self.assertEqual(archive.read_bytes(), raw)
-        self.assertEqual(guest.source_extraction_state(spec), guest.EXTRACT_INCOMPLETE)
-        self.assertEqual([path.name for path in self.source.iterdir()], ["lease.json"])
-
-    def test_late_original_extraction_cannot_write_after_the_retry_claims(self):
-        payload = self.root / "fixture.zip"
-        write_zip(payload, [("source.bin", b"source")])
-        raw = payload.read_bytes()
-        self.assertEqual(guest.store_chunk(self.specification(raw)), 0)
-        spec = {
-            "archive": str(self.work / "payload.zip"),
-            "workspace": str(self.source),
-            "lease": "fixture",
-            "bytes": len(raw),
-            "sha256": hashlib.sha256(raw).hexdigest(),
-            "chunks": True,
-            "helper": str(self.work / "vm-runner-source-pack.exe"),
-        }
-        self.assertEqual(guest.source_extraction_state(spec), guest.EXTRACT_NOT_STARTED)
-        claim = self.work / ".source-extract.json"
-        original = Path.open
-        written = []
-
-        def open_with_late_request(path, mode="r", *args, **kwargs):
-            if path == claim and mode == "x" and not written:
-                with patch.object(Path, "open", original):
-                    self.assertIsNone(guest.extract(spec))
-                    written.append((self.source / "source.bin").stat().st_ino)
-            return original(path, mode, *args, **kwargs)
-
-        with (
-            patch.object(Path, "open", open_with_late_request),
-            patch.object(guest.subprocess, "run", side_effect=extract_source_fixture) as native,
-        ):
-            self.assertEqual(guest.extract(spec), guest.EXTRACT_INCOMPLETE)
-        native.assert_called_once()
-        self.assertEqual(guest.source_extraction_state(spec), 0)
-        self.assertEqual((self.source / "source.bin").stat().st_ino, written[0])
-
-
 class WindowsJobTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -1356,7 +1143,7 @@ class WindowsJobTests(unittest.TestCase):
             receipt["windowsHelper"] = {
                 "lease": receipt["lease"],
                 "sha256": helper.sha256,
-                "protocol": 5,
+                "protocol": 6,
             }
 
         self.vm.install_windows_helper.side_effect = install_windows_helper
@@ -1515,7 +1302,7 @@ class WindowsJobTests(unittest.TestCase):
                     base64.b64decode(options["input"], validate=True),
                     Path(self.host["windows_source_helper"]).read_bytes(),
                 )
-                return subprocess.CompletedProcess([], 0, stdout=b"5")
+                return subprocess.CompletedProcess([], 0, stdout=b"6")
             if "--archive-artifacts-windows-v1" in script:
                 self.events.append("transfer")
                 self.assertEqual(options["deadline"], 15)
@@ -1814,31 +1601,6 @@ class GuestTransportTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
-        self.payload = self.root / "fixture.zip"
-        write_zip(self.payload)
-
-    def stage_archive(self, root):
-        lease = {
-            "work": str(root / "work"),
-            "workspace": str(root / "workspace"),
-            "lease": "fixture",
-        }
-        data = self.payload.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        guest.initialize(lease)
-        self.assertEqual(
-            guest.store_chunk(
-                lease | {"offset": 0, "data": base64.b64encode(data).decode(), "sha256": digest}
-            ),
-            0,
-        )
-        return lease | {
-            "archive": str(root / "work/payload.zip"),
-            "bytes": len(data),
-            "sha256": digest,
-            "chunks": True,
-            "helper": str(root / "work/vm-runner-source-pack.exe"),
-        }
 
     def test_standalone_guest_execution_unsets_and_overrides_inherited_environment(self):
         probe = (
@@ -1866,39 +1628,53 @@ class GuestTransportTests(unittest.TestCase):
             json.loads(result.stdout), ["inherited", None, r"C:\Pinned Tools;D:\Existing Tools"]
         )
 
-    def test_wrong_identity_or_protocol_prevents_source_extraction(self):
-        for change, error in (
-            ({"bytes": 1}, "chunk changed"),
-            ({"lease": "foreign"}, "lease changed"),
-            ({"chunks": False}, "requires the leased chunked source upload"),
-        ):
-            with self.subTest(change=change), tempfile.TemporaryDirectory(dir=self.root) as root:
-                spec = self.stage_archive(Path(root))
-                with self.assertRaisesRegex(ValueError, error):
-                    guest.extract(spec | change)
+    def test_guest_source_upload_passes_exact_binary_and_retry_status(self):
+        values = {
+            "work": r"C:\jobs\日本語",
+            "helper": r"C:\jobs\helper lease\vm-runner-source-pack.exe",
+            "lease": "separate-upload-lease",
+            "sha256": "a" * 64,
+        }
+        native = [
+            values["helper"],
+            "--windows-source-upload-v1",
+            "chunk",
+            values["work"],
+            values["lease"],
+            values["sha256"],
+            "0",
+        ]
+        data = b"fixture\0\xff"
+        with patch.object(guest.subprocess, "run", return_value=Mock(returncode=75)) as run:
+            self.assertEqual(
+                guest.source_upload(
+                    values
+                    | {
+                        "action": "chunk",
+                        "offset": 0,
+                        "data": base64.b64encode(data).decode(),
+                    }
+                ),
+                75,
+            )
+        run.assert_called_once_with(native, input=data, check=False)
+        for action, status in (("extract", 0), ("extracted", 76)):
+            workspace = r"C:\workspace\日本語"
+            with (
+                self.subTest(action=action),
+                patch.object(guest.subprocess, "run", return_value=Mock(returncode=status)) as run,
+            ):
                 self.assertEqual(
-                    [path.name for path in Path(spec["workspace"]).iterdir()], ["lease.json"]
+                    guest.source_upload(
+                        values | {"action": action, "bytes": 13, "workspace": workspace}
+                    ),
+                    status,
                 )
-
-    def test_native_source_failure_keeps_the_claim_without_publishing_completion(self):
-        spec = self.stage_archive(self.root) | {"sha256": "a" * 64}
-        with (
-            patch.object(guest.subprocess, "run", side_effect=extract_source_fixture) as native,
-            self.assertRaises(subprocess.CalledProcessError),
-        ):
-            guest.extract(spec)
-        native.assert_called_once()
-        self.assertEqual(guest.source_extraction_state(spec), guest.EXTRACT_INCOMPLETE)
-        self.assertEqual([path.name for path in Path(spec["workspace"]).iterdir()], ["lease.json"])
-
-    def test_existing_workspace_data_prevents_source_extraction(self):
-        spec = self.stage_archive(self.root)
-        workspace = Path(spec["workspace"])
-        (workspace / ".hidden").write_bytes(b"retained")
-        with self.assertRaisesRegex(ValueError, "changed the leased paths"):
-            guest.extract(spec)
-        self.assertEqual((workspace / ".hidden").read_bytes(), b"retained")
-        self.assertFalse((workspace / "src").exists())
+            run.assert_called_once_with(
+                native[:2] + [action, *native[3:6], "13", workspace],
+                input=None,
+                check=False,
+            )
 
     def test_native_child_receives_exact_argv_and_timeout_without_a_shell(self):
         spec = {
@@ -1910,7 +1686,7 @@ class GuestTransportTests(unittest.TestCase):
             "input": base64.b64encode(b"fixture").decode(),
         }
         with (
-            patch.dict(guest.os.environ, {"GH_TOKEN": "never-forward"}),
+            patch.dict(os.environ, {"GH_TOKEN": "never-forward"}),
             patch.object(
                 guest.subprocess, "run", return_value=subprocess.CompletedProcess(spec["argv"], 31)
             ) as run,

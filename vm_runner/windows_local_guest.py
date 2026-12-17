@@ -1,33 +1,20 @@
 """Guest-only local transport operations; no product manifests or acceptance logic."""
 
 import base64
-import hashlib
 import json
-import os
 import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
 
 if __package__:
-    from .archive_paths import MAXIMUM_BYTES
     from .windows_guest_files import (
         LEASE_RECORD,
-        SOURCE_RECORDS,
-        SOURCE_UPLOAD_PENDING,
-        SOURCE_UPLOAD_RECORD,
         command_environment,
         ordinary,
         plain_metadata,
-        read_json,
         require_leases,
         source_owned,
     )
-
-SOURCE_CHUNK_BYTES = 8 * 1024 * 1024
-EXTRACTION_CLAIM = ".source-extract.json"
-EXTRACT_NOT_STARTED = 75
-EXTRACT_INCOMPLETE = 76
 
 
 def initialize(spec):
@@ -88,175 +75,23 @@ def confirm_initialized(spec):
         raise ValueError("Initialization archive is no longer empty")
 
 
-def store_chunk(spec):
-    work = Path(spec["work"])
-    require_leases(spec["lease"], work, message="Source transfer lease changed")
-    offset = spec["offset"]
-    data = base64.b64decode(spec["data"], validate=True)
-    if (
-        type(offset) is not int
-        or not 0 <= offset < MAXIMUM_BYTES
-        or offset % SOURCE_CHUNK_BYTES
-        or not 0 < len(data) <= SOURCE_CHUNK_BYTES
-        or offset + len(data) > MAXIMUM_BYTES
-        or hashlib.sha256(data).hexdigest() != spec["sha256"]
-    ):
-        raise ValueError("Invalid source chunk identity or bounds")
-    directory = work / "chunks"
-    if not ordinary(directory.lstat(), directory=True):
-        raise ValueError("Source chunk directory changed")
-    complete = directory / str(offset)
-    archive = work / "payload.zip"
-    claim = work / EXTRACTION_CLAIM
-
-    def confirmed():
-        if not _present(complete):
-            return False
-        try:
-            if read_json(complete) == len(data):
-                with _open_payload(archive, "rb") as payload:
-                    payload.seek(offset)
-                    if payload.read(len(data)) == data:
-                        return True
-        except ValueError:
-            pass
-        raise ValueError("Previously transferred chunk changed")
-
-    if confirmed():
-        return 0
-    if _present(claim):
-        raise ValueError("Source extraction already claimed")
-    pending = directory / (str(offset) + ".pending")
-    try:
-        stream = pending.open("xb")
-    except FileExistsError:
-        return 75  # Another copy of this identical request may still publish.
-    with stream:
-        # Publication can race the initial lookup and the exclusive claim.
-        already_complete = confirmed()
-        if not already_complete:
-            # Extraction requires all range markers and no pending writers.
-            if _present(claim):
-                raise ValueError("Source extraction already claimed")
-            with _open_payload(archive, "r+b") as payload:
-                payload.seek(offset)
-                if payload.write(data) != len(data):
-                    raise OSError("Incomplete source chunk write")
-                payload.flush()
-                os.fsync(payload.fileno())
-            stream.write(str(len(data)).encode("ascii"))
-            stream.flush()
-            os.fsync(stream.fileno())
-    if already_complete:
-        pending.unlink()
-        return 0
-    # A durable marker certifies that this range has no writer left.
-    pending.replace(complete)
-    return 0
-
-
-def _present(path):
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def _upload_record(spec):
-    return {key: spec[key] for key in ("lease", "bytes", "sha256")}
-
-
-@contextmanager
-def _open_payload(path, mode):
-    before = plain_metadata(path)
-    with path.open(mode) as stream:
-        if not os.path.samestat(before, os.fstat(stream.fileno())):
-            raise ValueError("Source archive changed while opening")
-        yield stream
-
-
-def _verify_archive(source, spec):
-    with _open_payload(source, "rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        if size != spec["bytes"] or not 0 < size <= MAXIMUM_BYTES:
-            raise ValueError("Source archive byte count changed")
-        if hashlib.file_digest(stream, "sha256").hexdigest() != spec["sha256"]:
-            raise ValueError("Source archive checksum changed")
-
-
-def source_extraction_state(spec):
-    """Read only: completed, provably not started, or claimed/partial."""
-    source, destination = Path(spec["archive"]), Path(spec["workspace"])
-    if not spec.get("chunks") or source.name != "payload.zip":
-        raise ValueError("Recovery requires the leased chunked source upload")
-    require_leases(
-        spec["lease"], source.parent, destination, message="Source extraction lease changed"
-    )
-    plain_metadata(source)
-    claim = source.parent / EXTRACTION_CLAIM
-    completed = destination / SOURCE_UPLOAD_RECORD
-    if _present(completed):
-        expected = _upload_record(spec)
-        if read_json(claim) != expected or read_json(completed) != expected:
-            raise ValueError("Source extraction completion identity changed")
-        _verify_archive(source, spec)
-        return 0
-    if _present(claim):
-        plain_metadata(claim)
-        return EXTRACT_INCOMPLETE
-    if {entry.name for entry in destination.iterdir()} != {LEASE_RECORD}:
-        raise ValueError("Source extraction already changed the leased paths")
-    return EXTRACT_NOT_STARTED
-
-
-def extract(spec):
-    source, destination = Path(spec["archive"]), Path(spec["workspace"])
-    if type(spec["bytes"]) is not int or not 0 < spec["bytes"] <= MAXIMUM_BYTES:
-        raise ValueError("Source assembly requires a bounded archive")
-    state = source_extraction_state(spec)
-    if state != EXTRACT_NOT_STARTED:
-        return state
-    # The original request may arrive after an inspection saw pristine paths.
-    try:
-        claim = (source.parent / EXTRACTION_CLAIM).open("x", encoding="utf-8")
-    except FileExistsError:
-        return EXTRACT_INCOMPLETE
-    with claim:
-        json.dump(_upload_record(spec), claim)
-        claim.flush()
-        os.fsync(claim.fileno())
-    directory = source.parent / "chunks"
-    plain_metadata(directory, directory=True)
-    ranges = {
-        str(offset): min(SOURCE_CHUNK_BYTES, spec["bytes"] - offset)
-        for offset in range(0, spec["bytes"], SOURCE_CHUNK_BYTES)
-    }
-    if {path.name for path in directory.iterdir()} - ranges.keys() or any(
-        read_json(directory / name) != size for name, size in ranges.items()
-    ):
-        raise ValueError("Source assembly chunk changed")
-    subprocess.run(
-        [
-            spec["helper"],
-            "--extract-source-zip-windows-v1",
-            str(source),
-            str(destination),
-            spec["sha256"],
-            str(spec["bytes"]),
-            *sorted(SOURCE_RECORDS),
-        ],
-        check=True,
-    )
-    completed = destination / SOURCE_UPLOAD_RECORD
-    pending = destination / SOURCE_UPLOAD_PENDING
-    with pending.open("x", encoding="utf-8") as output:
-        json.dump(_upload_record(spec), output)
-        output.flush()
-        os.fsync(output.fileno())
-    if _present(completed):
-        raise FileExistsError("Source upload record already exists")
-    pending.rename(completed)
+def source_upload(spec):
+    action = spec["action"]
+    arguments = [
+        spec["helper"],
+        "--windows-source-upload-v1",
+        action,
+        spec["work"],
+        spec["lease"],
+        spec["sha256"],
+    ]
+    if action == "chunk":
+        arguments.append(str(spec["offset"]))
+        data = base64.b64decode(spec["data"], validate=True)
+    else:
+        arguments.extend((str(spec["bytes"]), spec["workspace"]))
+        data = None
+    return subprocess.run(arguments, input=data, check=False).returncode
 
 
 def execute(spec):
@@ -280,9 +115,9 @@ def main():
     operation = {
         "initialize": initialize,
         "initialized": confirm_initialized,
-        "chunk": store_chunk,
-        "extract": extract,
-        "extracted": source_extraction_state,
+        "chunk": source_upload,
+        "extract": source_upload,
+        "extracted": source_upload,
         "execute": execute,
     }[action]
     return operation(spec) or 0
