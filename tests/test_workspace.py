@@ -14,7 +14,7 @@ import unittest
 import uuid
 import zipfile
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -23,6 +23,7 @@ from tests._git_fixtures import git as fixture_git
 from tests._parallels_fixtures import windows_source_helper_fixture
 from tests._receipt_fixture import receipt_binary
 from vm_runner import local, workspace, workspace_snapshot
+from vm_runner.parallels import Parallels
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, LeaseBusy
 
 
@@ -111,8 +112,12 @@ class WorkspaceTests(unittest.TestCase):
         )
 
         class Provider:
+            _windows_helper_args = Parallels._windows_helper_args
+            _windows_helper_job = Parallels._windows_helper_job
+
             def __init__(self, host, profile, receipt, save, log, **kwargs):
                 self.profile, self.receipt = profile, receipt
+                self.host, self.name = host, receipt["name"]
                 self.source_bytes = bytearray()
                 test.events.append("construct")
 
@@ -131,7 +136,7 @@ class WorkspaceTests(unittest.TestCase):
             def cleanup(self):
                 test.events.append("cleanup")
 
-            def install_windows_helper(self, directory, helper):
+            def install_windows_helper(self, directory, helper, *, deadline=None):
                 test.events.append("install-helper")
                 test.assertEqual(directory, "C:\\jobs\\" + self.receipt["name"])
                 test.assertEqual(self.receipt["workspaceAttempted"]["work"], directory)
@@ -139,7 +144,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.receipt["windowsHelper"] = {
                     "lease": self.receipt["lease"],
                     "sha256": helper.sha256,
-                    "protocol": 3,
+                    "protocol": 4,
                 }
 
             def install_sources(
@@ -202,7 +207,7 @@ class WorkspaceTests(unittest.TestCase):
                     yield SimpleNamespace(stdout=output), lambda: timeout
 
             def powershell(self, script, **options):
-                if script.startswith("$OutputEncoding="):
+                if "input" in options:
                     spec = json.loads(options["input"])
                     if spec["action"] == "chunk":
                         chunk = base64.b64decode(spec["data"], validate=True)
@@ -210,6 +215,11 @@ class WorkspaceTests(unittest.TestCase):
                         test.assertEqual(spec["sha256"], hashlib.sha256(chunk).hexdigest())
                         self.source_bytes.extend(chunk)
                     elif spec["action"] == "extract":
+                        test.assertEqual(
+                            PureWindowsPath(spec["helper"]).parent.parent,
+                            PureWindowsPath(self.receipt["workspaceAttempted"]["work"]),
+                        )
+                        test.assertIn(self.windows_helper.sha256, script)
                         test.assertEqual(spec["bytes"], len(self.source_bytes))
                         test.assertEqual(
                             spec["sha256"], hashlib.sha256(self.source_bytes).hexdigest()
@@ -1290,7 +1300,7 @@ class WorkspaceTests(unittest.TestCase):
             {
                 "lease": receipt["lease"],
                 "sha256": self.config["host"]["windows_source_helper_sha256"],
-                "protocol": 3,
+                "protocol": 4,
             },
         )
         self.assertEqual((directory / "artifacts.zip").read_bytes(), b"opaque fixture artifacts")

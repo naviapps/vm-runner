@@ -26,7 +26,7 @@ pub(super) struct Archive {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Identity {
+pub(super) struct Identity {
     volume: u32,
     index: u64,
     attributes: u32,
@@ -71,7 +71,7 @@ impl Identity {
         })
     }
 
-    fn is_directory(self) -> bool {
+    pub(super) fn is_directory(self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
     }
 
@@ -127,8 +127,8 @@ impl Identity {
     }
 }
 
-fn verbatim(path: &Path) -> Check<PathBuf> {
-    let invalid = "Artifact paths require absolute local-drive paths";
+pub(super) fn verbatim(path: &Path) -> Check<PathBuf> {
+    let invalid = "Windows jobs require absolute local-drive paths";
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return Err(invalid.into());
@@ -158,11 +158,11 @@ fn verbatim(path: &Path) -> Check<PathBuf> {
     Ok(path)
 }
 
-fn open_plain(path: &Path) -> io::Result<(File, Identity)> {
+pub(super) fn open_plain(path: &Path) -> io::Result<(File, Identity)> {
     open_with_share(path, FILE_SHARE_READ)
 }
 
-fn open_with_share(path: &Path, share: u32) -> io::Result<(File, Identity)> {
+pub(super) fn open_with_share(path: &Path, share: u32) -> io::Result<(File, Identity)> {
     let file = File::options()
         .read(true)
         .share_mode(share)
@@ -176,7 +176,7 @@ fn open_with_share(path: &Path, share: u32) -> io::Result<(File, Identity)> {
     Ok((file, identity))
 }
 
-fn pin_directories(path: &Path, writable_parent: &Path) -> io::Result<Vec<File>> {
+pub(super) fn pin_directories(path: &Path, writable_parent: &Path) -> io::Result<Vec<File>> {
     let ancestors: Vec<_> = path.ancestors().filter(|path| path.is_absolute()).collect();
     ancestors
         .into_iter()

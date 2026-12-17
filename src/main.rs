@@ -1,4 +1,5 @@
 mod archive;
+mod archive_policy;
 mod archive_writer;
 mod digest;
 mod receipt;

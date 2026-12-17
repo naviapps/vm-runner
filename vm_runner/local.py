@@ -695,7 +695,8 @@ def execute_job(
     guest_offline uses Tart's discard-only Ethernet attachment for a fresh boot.
     digest_owner_identity preserves exact owner matching without persisting its argv.
     tart_source_archive mounts one verified read-only source file on a fresh Tart guest.
-    windows_source_helper reuses the captured native helper for Windows sources or artifacts.
+    windows_source_helper installs the captured native helper before the Windows operation.
+    Without it, collection installs the configured helper early and source upload admits it on demand.
     """
     provider = profile.get("provider", "tart")
     if provider not in ("tart", "parallels"):

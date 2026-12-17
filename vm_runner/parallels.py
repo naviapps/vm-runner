@@ -43,7 +43,7 @@ ARTIFACT_RECOVERY_SECONDS = 180
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
 SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
-WINDOWS_HELPER_PROTOCOL = 3
+WINDOWS_HELPER_PROTOCOL = 4
 
 
 class WindowsSourceHelperError(ValueError):
@@ -93,7 +93,7 @@ def prepare_windows_source_helper(host):
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
     ):
         raise WindowsSourceHelperError(
-            "Windows artifacts and offline Git sources require host.windows_source_helper "
+            "Windows source extraction and artifact collection require host.windows_source_helper "
             "and host.windows_source_helper_sha256"
         )
     try:
@@ -672,6 +672,7 @@ class Parallels:
         deadline=None,
         diagnostics=None,
         retry_timeouts=False,
+        require_running=False,
     ):
         # Only inspections or no-replacement artifact publication may use this
         # path. Never retry runner launch, input or another native effect.
@@ -684,7 +685,11 @@ class Parallels:
             attempt_deadline = min(deadline, now + timeout) if retry_timeouts else deadline
             try:
                 return self.powershell(
-                    script, capture_output=True, timeout=timeout, deadline=attempt_deadline
+                    script,
+                    capture_output=True,
+                    timeout=timeout,
+                    deadline=attempt_deadline,
+                    require_running=require_running,
                 )
             except subprocess.TimeoutExpired as error:
                 if not retry_timeouts:
@@ -1084,7 +1089,7 @@ class Parallels:
             )
         return job, lease, digest
 
-    def install_windows_helper(self, directory, helper):
+    def install_windows_helper(self, directory, helper, *, deadline=None):
         _require_windows_helper_pin(self.host, helper)
         job, lease = self._windows_helper_job(directory)
         if "windowsHelper" in self.receipt or "guestRunner" in self.receipt:
@@ -1098,13 +1103,18 @@ class Parallels:
                 input=base64.b64encode(helper.program),
                 capture_output=True,
                 timeout=120,
+                deadline=deadline,
+                require_running=True,
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             if isinstance(error, subprocess.CalledProcessError) and error.returncode != 255:
                 raise
             # Only inspect after a lost reply. Never replay helper creation or replace a partial upload.
             response = self._idempotent_powershell(
-                _windows_helper_script(*args), "Windows helper inspection"
+                _windows_helper_script(*args),
+                "Windows helper inspection",
+                deadline=deadline,
+                require_running=True,
             )
             self.receipt["windowsHelperAcknowledgmentRecovered"] = True
         if response.stdout.strip() != str(WINDOWS_HELPER_PROTOCOL).encode():
@@ -1124,7 +1134,8 @@ class Parallels:
         if not (git := self.profile.get("git")):
             raise ValueError("Windows profile git is required to install offline Git sources")
         _require_windows_helper_pin(self.host, source_helper)
-        job, helper_lease, helper_digest = self._windows_helper_args(directory)
+        helper_args = self._windows_helper_args(directory)
+        job, helper_lease, helper_digest = helper_args
         if "sourceTransfer" in self.receipt or "guestRunner" in self.receipt:
             raise RuntimeError("Source setup requires its exact unused runner directory")
         if verified_archive.sha256 != digest:
@@ -1136,7 +1147,7 @@ class Parallels:
         self.receipt["sourceTransfer"] = transfer
         self.save()
         session = WindowsSession(Path(archive).parent, transfer, self.save, self, log)
-        session._upload_snapshot(verified_archive)
+        session._upload_snapshot(verified_archive, helper_args=helper_args)
 
         value = {
             "action": "sources",

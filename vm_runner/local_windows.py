@@ -23,7 +23,11 @@ from .guest_environment import (
     windows_tool_path,
 )
 from .parallels import (
+    SOURCE_PACK_HELPER,
     WINDOWS_GUEST_FILES,
+    WINDOWS_HELPER_DIRECTORY,
+    _windows_helper_script,
+    prepare_windows_source_helper,
     private_directory_acl,
     python_stdin_script,
     validate_machine,
@@ -286,25 +290,29 @@ class WindowsSession:
             options.setdefault("stderr", self.log)
         return self.vm.powershell(script, require_running=True, **options)
 
-    def _python(self, action, value, *, timeout, **options):
+    def _python(self, action, value, *, timeout, helper_args=None, **options):
         # All retries in this lease must use the same guest helper program.
         if self._python_script is None:
             self._python_script = python_stdin_script(
                 self.vm.profile, local_guest_source(), isolated=False
             )
+        script = self._python_script
+        if helper_args is not None:
+            script = _windows_helper_script(*helper_args, script)
         return self._transport(
-            self._python_script,
+            script,
             input=json.dumps(dict(value, action=action)).encode(),
             timeout=timeout,
             **options,
         )
 
-    def _initialize(self, timeout=120):
+    def _initialize(self, timeout=120, *, deadline=None):
         if self.uploaded:
             return
+        if deadline is None:
+            deadline = time.monotonic() + timeout
         self.receipt["workspaceAttempted"] = {"work": self.work, "workspace": self.guest}
         self.save()
-        deadline = time.monotonic() + timeout
 
         def remaining():
             value = deadline - time.monotonic()
@@ -373,12 +381,21 @@ class WindowsSession:
         self.uploaded = True
         self.save()
 
-    def _extract(self, value, *, deadline):
+    def _extract(self, value, *, deadline, helper_args):
+        job, _, _ = helper_args
+        value = value | {"helper": str(job / WINDOWS_HELPER_DIRECTORY / SOURCE_PACK_HELPER)}
+
         def request(action):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Source extraction exceeded its deadline")
-            self._python(action, value, timeout=remaining, deadline=deadline)
+            self._python(
+                action,
+                value,
+                timeout=remaining,
+                deadline=deadline,
+                helper_args=helper_args if action == "extract" else None,
+            )
 
         receipt = self.receipt["sourceArchive"]
         for attempt in range(2):
@@ -415,7 +432,7 @@ class WindowsSession:
         with _source_snapshot(payload, deadline=deadline) as source:
             self._upload_snapshot(source, deadline=deadline)
 
-    def _upload_snapshot(self, source, *, deadline=None):
+    def _upload_snapshot(self, source, *, deadline=None, helper_args=None):
         """Send an already validated private source ZIP."""
         snapshot, size, digest = source.stream, source.size, source.sha256
         if deadline is None:
@@ -426,9 +443,20 @@ class WindowsSession:
 
         remaining()
         source.verify()
+        helper = None
+        if helper_args is None:
+            if "windowsHelper" in self.receipt:
+                helper_args = self.vm._windows_helper_args(self.work)
+            else:
+                helper = prepare_windows_source_helper(self.vm.host)
+        remaining()
         self.receipt["sourceArchive"] = {"bytes": size, "sha256": digest, "complete": False}
         self.save()
-        self._initialize(timeout=remaining())
+        self._initialize(deadline=deadline)
+        if helper is not None:
+            remaining()
+            self.vm.install_windows_helper(self.work, helper, deadline=deadline)
+            helper_args = self.vm._windows_helper_args(self.work)
         archive_path = str(PureWindowsPath(self.work) / "payload.zip")
         snapshot.seek(0)
         offset = 0
@@ -474,6 +502,7 @@ class WindowsSession:
                 "chunks": True,
             },
             deadline=deadline,
+            helper_args=helper_args,
         )
         source.verify()
         self.receipt["sourceArchive"]["complete"] = True

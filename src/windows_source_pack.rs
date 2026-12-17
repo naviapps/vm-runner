@@ -5,6 +5,8 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(windows)]
+mod archive_policy;
+#[cfg(windows)]
 mod archive_writer;
 #[cfg(windows)]
 mod digest;
@@ -12,6 +14,8 @@ mod digest;
 mod source_git_pack;
 #[cfg(windows)]
 mod windows_artifacts;
+#[cfg(windows)]
+mod windows_source_zip;
 
 #[cfg(windows)]
 type Check<T> = Result<T, Box<dyn std::error::Error>>;
@@ -29,7 +33,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(windows)]
 mod windows {
-    use super::{Check, source_git_pack, windows_artifacts};
+    use super::{Check, source_git_pack, windows_artifacts, windows_source_zip};
     use std::env;
     use std::ffi::OsStr;
     use std::fs::{self, File};
@@ -60,8 +64,29 @@ mod windows {
     pub(super) fn run() -> Check<()> {
         let arguments: Vec<_> = env::args_os().skip(1).collect();
         if arguments == [OsStr::new("--source-pack-protocol")] {
-            println!("3");
+            println!("4");
             return Ok(());
+        }
+        if let [command, archive, workspace, digest, size, reserved @ ..] = arguments.as_slice()
+            && command == "--extract-source-zip-windows-v1"
+        {
+            let size = size.to_str().ok_or("Invalid source ZIP size")?.parse()?;
+            let digest = digest.to_str().ok_or("Invalid source ZIP checksum")?;
+            let reserved = reserved
+                .iter()
+                .map(|root| {
+                    root.to_str()
+                        .map(str::to_owned)
+                        .ok_or("Invalid reserved ZIP root")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return windows_source_zip::extract(
+                Path::new(archive),
+                Path::new(workspace),
+                digest,
+                size,
+                &reserved,
+            );
         }
         if let [command, root, output, limit] = arguments.as_slice()
             && command == "--archive-artifacts-windows-v1"
@@ -203,7 +228,7 @@ mod windows {
         Ok(metadata)
     }
 
-    fn require_ordinary_file(file: &File) -> io::Result<()> {
+    pub(super) fn require_ordinary_file(file: &File) -> io::Result<()> {
         let handle = file.as_raw_handle();
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: The file owns the handle and the information buffer is writable.

@@ -61,14 +61,16 @@ the host. For dependency ZIPs built for Actions, one Rust process writes the ZIP
 and checks the retained file's size and SHA-256 while copying it to a separate,
 unlinked upload file. The host binds both files to the writer's receipt.
 The archive and declared expanded contents each have a 64 MiB limit. The transport accepts
-regular files and directories, rejecting path escapes, links, duplicates,
+Stored or Deflated regular files and directories, rejecting path escapes, links, duplicates,
 reserved ownership names and Windows aliases,
 including conflicting implicit directory names. The host sends chunks of up to
 8 MiB in one upload deadline. An exclusive claim writes each range directly to
 the guest ZIP and publishes a completion marker after syncing the bytes. A retry
 checks the recorded range against the same bytes. Extraction claims the ZIP
-once and requires every range to be complete. The guest independently checks
-the SHA-256, byte count and ZIP members before writing to the workspace.
+once and requires every range to be complete. The pinned Rust helper checks the
+SHA-256, byte count and ZIP members on the same protected file before writing to
+the workspace. The guest transport publishes completion after the helper
+succeeds.
 
 For a ZIP supplied by path, the host companion copies and validates the same
 private file in one call. The caller's upload deadline includes this preflight.
@@ -102,9 +104,11 @@ receipt records the transferred hash and completion state.
 ## Private source transfer
 
 Actions private Git sources use a distinct nested `sourceTransfer` name and lease.
-An exclusive source setup moves the leased upload to the runner's `sources`
-directory. The pinned native helper checks each pack's size and digest and
-verifies the restored mirror's shallow boundary and exact commit `HEAD`. The
+ZIP extraction uses the helper admitted under the outer job lease and the
+workspace authorized under the transfer lease. An exclusive source setup moves
+the leased upload to the runner's `sources` directory. The same native helper
+checks each pack's size and digest and verifies the restored mirror's shallow
+boundary and exact commit `HEAD`. The
 guest publishes Git configuration with a completion marker after all mirrors
 pass. When acknowledging a completed setup, the same helper verifies the
 retained pack and mirror without rewriting either. A repeated frame waits for
@@ -112,20 +116,22 @@ an incomplete setup. Source setup allows three transport failures within a
 120-second deadline. Partial ownership or setup fails closed and the existing
 VM cleanup discards the transfer directories.
 
-## Artifact producer
+## Native helper
 
-For jobs that collect artifacts or restore offline Git sources, VM Runner
-captures the pinned ARM64 executable on the host and installs those exact bytes
-in a private `.windows-helper` directory under the job's work root. The
+VM Runner captures the pinned ARM64 executable on the host and installs those
+exact bytes in a private `.windows-helper` directory under the job's work root. The
 `windowsHelper` receipt records the job lease and executable SHA-256. It records
-protocol 3 only after the uploaded executable answers the native probe.
+protocol 4 only after the uploaded executable answers the native probe.
 A lost upload response permits inspection of the same files and lease. A partial
 or foreign installation requires baseline restoration.
 
-Artifact collection and Git source setup use the same helper. Each invocation
-checks the exact job lease and pins the executable against writes and deletion
-while checking its SHA-256 and running the command. The host verifies the ZIP's
-size and digest before retaining it. Actions recovery uses the recorded producer
+Local jobs with artifact collection install the helper before the caller's
+operation. Local jobs with source upload alone capture the helper on first
+upload and install it after workspace initialization, within the upload
+deadline. Each helper invocation checks the exact job lease and pins the
+executable against writes and deletion while checking its SHA-256 and running
+the command. The host verifies the artifact ZIP's size and digest before
+retaining it. Actions recovery uses the recorded producer
 only if its digest still matches the host pin. Complete pending recoveries with
 their original controller before upgrading. The current controller restores the
 baseline when an earlier or incomplete receipt cannot authorize collection.

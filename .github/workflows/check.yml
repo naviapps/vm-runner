@@ -51,8 +51,8 @@ jobs:
           cargo "+$toolchain" test @build
           cargo "+$toolchain" build @build
           $helper = (Resolve-Path "target/$target/release/vm-runner-source-pack.exe").Path
-          if ((& $helper --source-pack-protocol) -ne '3') {
-            throw 'Expected Windows helper protocol 3'
+          if ((& $helper --source-pack-protocol) -ne '4') {
+            throw 'Expected Windows helper protocol 4'
           }
           (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash.ToLowerInvariant()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

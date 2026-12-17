@@ -519,7 +519,7 @@ its acceptance criteria fail.
 
 Install the [matching host companion](../README.md#install), configure the
 [reviewed Windows ARM64 helper](OPERATIONS.md#windows-arm64) for artifact
-collection or offline Git sources, and prepare the job's source ZIP in a private
+collection or source ZIP upload, and prepare the job's source ZIP in a private
 directory. Open the prepared archive before acquiring a VM lease.
 
 The companion command `vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES`
@@ -585,7 +585,8 @@ Windows session methods:
   names to bytes and the prepared source. With no selections the dictionary is
   empty. Pass the prepared source to `upload_archive` inside the context. It provides
   `size` and `sha256` for provenance and `verify()` to check file identity before
-  reusing the retained path. See [Windows source transfer](WINDOWS-TRANSPORT.md#source-transfer)
+  reusing the retained path. The pinned Windows helper extracts the admitted
+  ZIP inside the upload deadline. See [Windows source transfer](WINDOWS-TRANSPORT.md#source-transfer)
   for archive limits, ownership checks and bounded recovery.
 - `execute(argv, cwd=..., env=..., input=..., timeout=...)` requires an absolute
   native `.exe`/`.com` path. JSON transports argv, including empty, quoted and Unicode

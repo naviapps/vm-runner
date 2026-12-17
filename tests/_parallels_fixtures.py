@@ -2,6 +2,9 @@
 
 import hashlib
 import struct
+import subprocess
+import zipfile
+from pathlib import Path
 
 
 def windows_source_helper_fixture(path, *, machine=0xAA64, flags=0x0002):
@@ -18,6 +21,19 @@ def windows_source_helper_fixture(path, *, machine=0xAA64, flags=0x0002):
         "windows_source_helper": str(path),
         "windows_source_helper_sha256": hashlib.sha256(program).hexdigest(),
     }
+
+
+def extract_source_fixture(command, *, check):
+    """Stand in for native materialization of the ZIPs made by these tests."""
+    helper, action, archive, workspace, digest, size, *reserved = command
+    assert Path(helper).is_absolute() and check
+    assert action == "--extract-source-zip-windows-v1"
+    assert reserved == [".source-upload.json", ".source-upload.json.pending", "lease.json"]
+    data = Path(archive).read_bytes()
+    if len(data) != int(size) or hashlib.sha256(data).hexdigest() != digest:
+        raise subprocess.CalledProcessError(1, command)
+    with zipfile.ZipFile(archive) as source:
+        source.extractall(workspace)
 
 
 def sealed_policy():

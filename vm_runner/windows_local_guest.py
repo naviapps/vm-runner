@@ -6,12 +6,11 @@ import json
 import os
 import subprocess
 import sys
-import zipfile
 from contextlib import contextmanager
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 if __package__:
-    from .archive_paths import MAXIMUM_BYTES, windows_zip_members
+    from .archive_paths import MAXIMUM_BYTES
     from .windows_guest_files import (
         LEASE_RECORD,
         SOURCE_RECORDS,
@@ -177,15 +176,13 @@ def _open_payload(path, mode):
         yield stream
 
 
-@contextmanager
-def _verified_archive(source, spec):
+def _verify_archive(source, spec):
     with _open_payload(source, "rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         if size != spec["bytes"] or not 0 < size <= MAXIMUM_BYTES:
             raise ValueError("Source archive byte count changed")
         if hashlib.file_digest(stream, "sha256").hexdigest() != spec["sha256"]:
             raise ValueError("Source archive checksum changed")
-        yield stream
 
 
 def source_extraction_state(spec):
@@ -203,8 +200,7 @@ def source_extraction_state(spec):
         expected = _upload_record(spec)
         if read_json(claim) != expected or read_json(completed) != expected:
             raise ValueError("Source extraction completion identity changed")
-        with _verified_archive(source, spec):
-            pass
+        _verify_archive(source, spec)
         return 0
     if _present(claim):
         plain_metadata(claim)
@@ -240,27 +236,18 @@ def extract(spec):
         read_json(directory / name) != size for name, size in ranges.items()
     ):
         raise ValueError("Source assembly chunk changed")
-    with _verified_archive(source, spec) as stream, zipfile.ZipFile(stream) as archive:
-        members = windows_zip_members(archive, reserved_roots=SOURCE_RECORDS)
-        for member in members:
-            target = destination.joinpath(*PurePosixPath(member.filename).parts)
-            if target.exists() or target.is_symlink():
-                raise FileExistsError("Source archive would replace workspace data")
-        for member in members:
-            target = destination.joinpath(*PurePosixPath(member.filename).parts)
-            if member.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(member) as source_file, target.open("xb") as output:
-                count = 0
-                while chunk := source_file.read(1024 * 1024):
-                    count += len(chunk)
-                    if count > member.file_size:
-                        raise ValueError("Source archive member exceeds declared size")
-                    output.write(chunk)
-                if count != member.file_size:
-                    raise ValueError("Source archive member is truncated")
+    subprocess.run(
+        [
+            spec["helper"],
+            "--extract-source-zip-windows-v1",
+            str(source),
+            str(destination),
+            spec["sha256"],
+            str(spec["bytes"]),
+            *sorted(SOURCE_RECORDS),
+        ],
+        check=True,
+    )
     completed = destination / SOURCE_UPLOAD_RECORD
     pending = destination / SOURCE_UPLOAD_PENDING
     with pending.open("x", encoding="utf-8") as output:

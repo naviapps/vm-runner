@@ -12,7 +12,12 @@ import zipfile
 from pathlib import Path, PureWindowsPath
 from unittest.mock import Mock, patch
 
-from tests._parallels_fixtures import guest_inspection, sealed_policy, windows_source_helper_fixture
+from tests._parallels_fixtures import (
+    extract_source_fixture,
+    guest_inspection,
+    sealed_policy,
+    windows_source_helper_fixture,
+)
 from tests._receipt_fixture import receipt_binary
 from vm_runner import windows_input_desktop, windows_local_guest, windows_runner_guest
 from vm_runner.local_windows import _source_guard, _ValidatedSource, _VerifiedGitSources
@@ -667,7 +672,7 @@ class ParallelsTests(unittest.TestCase):
         self.source_calls, self.restored_mirrors, self.verified_mirrors = [], [], []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
-        self.helper_protocol = b"3\r\n"
+        self.helper_protocol = b"4\r\n"
         helper_path = Path(self.temporary.name) / SOURCE_PACK_HELPER
         self.vm.host.update(windows_source_helper_fixture(helper_path))
         self.helper = prepare_windows_source_helper(self.vm.host)
@@ -721,7 +726,7 @@ class ParallelsTests(unittest.TestCase):
             value = json.loads(options["input"])
             action = value["action"]
             self.source_calls.append((action, value, options))
-            for key in ("directory", "work", "workspace", "archive"):
+            for key in ("directory", "work", "workspace", "archive", "helper"):
                 if key in value:
                     value[key] = str(self.guest_path(value[key]))
             if action == "initialize":
@@ -737,10 +742,17 @@ class ParallelsTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(255, ["lost-chunk-ack"])
                 return Mock(stdout=b"")
             if action == "extract":
-                windows_local_guest.extract(value)
+                self.assertNotEqual(value["lease"], lease)
+                self.assertEqual(Path(value["helper"]), self.guest_helper)
+                self.assertIn("Get-FileHash -InputStream $f", script)
+                self.assertIn(lease, script)
+                with patch.object(
+                    windows_local_guest.subprocess, "run", side_effect=extract_source_fixture
+                ):
+                    windows_local_guest.extract(value)
                 return Mock(stdout=b"")
             self.assertEqual(action, "sources")
-            self.assertEqual(self.receipt["windowsHelper"]["protocol"], 3)
+            self.assertEqual(self.receipt["windowsHelper"]["protocol"], 4)
             self.assertIn("Get-FileHash -InputStream $f", script)
             self.assertIn(lease, script)
             if self.drop_setup_before:
@@ -806,7 +818,7 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(transfer["setupTransportRetries"], 1)
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 3)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 4)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
         self.assertEqual(len(self.restored_mirrors), 1)
         self.assertEqual(self.verified_mirrors, self.restored_mirrors)
@@ -862,6 +874,8 @@ class ParallelsTests(unittest.TestCase):
 
         def drop_ack(script, **options):
             nonlocal helper_sends
+            if "--source-pack-protocol" in script:
+                self.assertTrue(options["require_running"])
             result = transport(script, **options)
             if "Windows helper requires an unused private job path" in script:
                 helper_sends += 1
@@ -875,13 +889,13 @@ class ParallelsTests(unittest.TestCase):
         transfer = self.receipt["sourceTransfer"]
         self.assertTrue(self.receipt["windowsHelperAcknowledgmentRecovered"])
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 3)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 4)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
 
     def test_old_source_helper_protocol_does_not_start_source_setup(self):
         self.source_archive(install_helper=False)
-        self.helper_protocol = b"2\r\n"
-        with self.assertRaisesRegex(ValueError, "must support protocol 3"):
+        self.helper_protocol = b"3\r\n"
+        with self.assertRaisesRegex(ValueError, "must support protocol 4"):
             self.vm.install_windows_helper(self.runner_directory, self.helper)
         self.assertNotIn("sourceTransfer", self.receipt)
         self.assertNotIn("protocol", self.receipt["windowsHelper"])
@@ -1625,10 +1639,11 @@ class ParallelsTests(unittest.TestCase):
                 now = 20
                 deadlines = []
 
-                def invoke(script, *, timeout, deadline, capture_output):
+                def invoke(script, *, timeout, deadline, capture_output, require_running):
                     nonlocal now
                     self.assertEqual(timeout, 90)
                     self.assertTrue(capture_output)
+                    self.assertFalse(require_running)
                     deadlines.append(deadline)
                     if len(deadlines) == 2 and succeeds:
                         return Mock(stdout=json.dumps(guest).encode())
@@ -1789,7 +1804,7 @@ class ParallelsTests(unittest.TestCase):
         self.profile["work_root"] = r"C:\CI worker's jobs"
         directory, lease = self.bind_windows_job()
         digest = self.vm.host["windows_source_helper_sha256"] = "a" * 64
-        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 3}
+        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 4}
         return directory, helper
 
     def test_artifact_only_recovery_retries_the_same_verified_native_collection(self):
@@ -1852,7 +1867,7 @@ class ParallelsTests(unittest.TestCase):
             {"protocol": True},
             {"protocol": 1},
             {"protocol": 2},
-            {"protocol": 4},
+            {"protocol": 3},
             {"protocol": None},
         ):
             with (

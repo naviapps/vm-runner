@@ -15,7 +15,12 @@ from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tests._parallels_fixtures import guest_inspection, sealed_policy, windows_source_helper_fixture
+from tests._parallels_fixtures import (
+    extract_source_fixture,
+    guest_inspection,
+    sealed_policy,
+    windows_source_helper_fixture,
+)
 from tests._receipt_fixture import receipt_binary
 from vm_runner import (
     local,
@@ -24,7 +29,7 @@ from vm_runner import (
 from vm_runner import (
     windows_local_guest as guest,
 )
-from vm_runner.archive_paths import MAXIMUM_BYTES, windows_zip_members
+from vm_runner.archive_paths import MAXIMUM_BYTES
 from vm_runner.artifacts import TRANSFER_BYTES, store_chunks, synced_artifact_output
 from vm_runner.config import load
 from vm_runner.local_windows import WindowsSession
@@ -122,8 +127,14 @@ class WindowsSessionTests(unittest.TestCase):
         write_zip(self.payload)
         self.events = []
         self.vm = Mock(profile=profile(self.root))
-        self.receipt = {"lease": "fixture", "name": "vm-job-fixture"}
+        self.receipt = {"lease": "fixture", "name": "vm-job-fixture", "windowsHelper": {}}
         self.session = WindowsSession(self.root, self.receipt, Mock(), self.vm, io.BytesIO())
+        self.vm.host = windows_source_helper_fixture(self.root / "vm-runner-source-pack.exe")
+        self.vm._windows_helper_args.return_value = (
+            PureWindowsPath(self.session.work),
+            self.session.lease,
+            self.vm.host["windows_source_helper_sha256"],
+        )
 
     def test_guest_program_is_frozen_once_per_session(self):
         source = Mock(return_value=b"local helper")
@@ -154,9 +165,7 @@ class WindowsSessionTests(unittest.TestCase):
         self.vm.powershell.side_effect = operation
         self.session.upload_archive(link)
         specifications = [
-            json.loads(options["input"])
-            for script, options in self.events
-            if script.startswith("$OutputEncoding=")
+            json.loads(options["input"]) for script, options in self.events if "input" in options
         ]
         self.assertEqual(
             [spec["action"] for spec in specifications],
@@ -183,9 +192,9 @@ class WindowsSessionTests(unittest.TestCase):
         self.assertEqual(self.session.guest, r"C:\w\vm-job-fixture")
         self.assertEqual(self.session.artifacts, r"C:\jobs\vm-job-fixture\artifacts")
         self.assertTrue(self.session.uploaded)
-        self.assertFalse(
-            any("runner" in script or "JITCONFIG" in script for script, _ in self.events)
-        )
+        self.assertFalse(any("JITCONFIG" in script for script, _ in self.events))
+        self.vm.install_windows_helper.assert_not_called()
+        self.assertIn("Get-FileHash -InputStream $f", self.events[-1][0])
 
     def test_owned_source_archive_reuses_the_checked_file_and_digest(self):
         self.payload.chmod(0o600)
@@ -201,7 +210,7 @@ class WindowsSessionTests(unittest.TestCase):
         specifications = [
             json.loads(call.kwargs["input"])
             for call in self.vm.powershell.call_args_list
-            if call.args[0].startswith("$OutputEncoding=")
+            if "input" in call.kwargs
         ]
         chunks = [spec for spec in specifications if spec["action"] == "chunk"]
         self.assertEqual(b"".join(base64.b64decode(spec["data"]) for spec in chunks), expected)
@@ -243,7 +252,6 @@ class WindowsSessionTests(unittest.TestCase):
             label.create_system = 0
             label.external_attr = 0x08
             archive.writestr(label, b"")
-            archive.writestr("bzip2", b"other compression", compress_type=zipfile.ZIP_BZIP2)
         self.payload.chmod(0o600)
         for names, diagnostic in (
             (("ordinary", "missing"), "member is missing"),
@@ -253,7 +261,6 @@ class WindowsSessionTests(unittest.TestCase):
             (("dir",), "regular source ZIP member"),
             (("directory-without-slash",), "regular source ZIP member"),
             (("label",), "regular source ZIP member"),
-            (("bzip2",), "Unsupported source ZIP compression"),
             (("name",) * 65, "selection exceeds size limit"),
             (("a" * (16 * 1024 + 1),), "selection exceeds size limit"),
         ):
@@ -384,6 +391,14 @@ class WindowsSessionTests(unittest.TestCase):
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceArchive", self.receipt)
 
+    def test_unsupported_source_compression_never_reaches_guest(self):
+        with zipfile.ZipFile(self.payload, "w", zipfile.ZIP_BZIP2) as archive:
+            archive.writestr("source.txt", b"fixture")
+        with self.assertRaisesRegex(ValueError, "Unsupported source ZIP compression"):
+            self.session.upload_archive(self.payload)
+        self.vm.powershell.assert_not_called()
+        self.assertNotIn("sourceArchive", self.receipt)
+
     def test_lost_chunk_acknowledgement_retries_only_identical_cache_requests(self):
         for failure in (
             subprocess.CalledProcessError(255, ["prlctl"]),
@@ -456,6 +471,31 @@ class WindowsSessionTests(unittest.TestCase):
                 self.session.upload_archive(self.payload, timeout=300)
         self.vm.powershell.assert_not_called()
 
+    def test_source_upload_admits_the_helper_lazily_under_the_same_deadline(self):
+        self.receipt.pop("windowsHelper")
+        with (
+            patch.object(local_windows.time, "monotonic", return_value=5),
+            patch.object(self.session, "_initialize") as initialize,
+        ):
+            self.vm.install_windows_helper.side_effect = lambda *args, **options: (
+                initialize.assert_called_once_with(deadline=15)
+            )
+            self.session.upload_archive(self.payload, timeout=10)
+        work, helper = self.vm.install_windows_helper.call_args.args
+        self.assertEqual(work, self.session.work)
+        self.assertEqual(helper.sha256, self.vm.host["windows_source_helper_sha256"])
+        self.assertEqual(self.vm.install_windows_helper.call_args.kwargs["deadline"], 15)
+        self.assertTrue(self.receipt["sourceArchive"]["complete"])
+
+    def test_source_upload_with_no_helper_pin_has_no_guest_effects(self):
+        self.receipt.pop("windowsHelper")
+        self.vm.host.pop("windows_source_helper_sha256")
+        with self.assertRaisesRegex(ValueError, "host.windows_source_helper"):
+            self.session.upload_archive(self.payload)
+        self.vm.powershell.assert_not_called()
+        self.vm.install_windows_helper.assert_not_called()
+        self.assertNotIn("sourceArchive", self.receipt)
+
     def test_failed_source_preflight_never_reaches_guest(self):
         for failure, error, diagnostic in (
             (subprocess.TimeoutExpired("--capture-file-v1", 300), TimeoutError, "deadline"),
@@ -519,7 +559,7 @@ class WindowsSessionTests(unittest.TestCase):
             ):
                 self.session.upload_archive(self.payload, timeout=10)
         self.assertEqual(preflight, [("--capture-file-v1", "--source-zip", 10)])
-        initialize.assert_called_once_with(timeout=3)
+        initialize.assert_called_once_with(deadline=10)
         self.assertEqual(
             [call.kwargs["timeout"] for call in self.vm.powershell.call_args_list], [3, 3]
         )
@@ -580,7 +620,11 @@ class WindowsSessionTests(unittest.TestCase):
                         calls.append(action)
                         frames.append(spec)
                         deadlines.add(options["deadline"])
-                        spec |= {"archive": str(work / "payload.zip"), "workspace": str(workspace)}
+                        spec |= {
+                            "archive": str(work / "payload.zip"),
+                            "workspace": str(workspace),
+                            "helper": str(work / "vm-runner-source-pack.exe"),
+                        }
                         if action == "extracted":
                             try:
                                 result = guest.source_extraction_state(spec)
@@ -594,7 +638,10 @@ class WindowsSessionTests(unittest.TestCase):
                                 (work / "payload.zip").write_bytes(b"partial")
                                 (workspace / "partial").write_bytes(b"retained")
                                 raise subprocess.CalledProcessError(255, ["prlctl"])
-                            result = extract(spec)
+                            with patch.object(
+                                guest.subprocess, "run", side_effect=extract_source_fixture
+                            ):
+                                result = extract(spec)
                             if failure == "changed_archive":
                                 (work / "payload.zip").write_bytes(b"changed")
                             if failure == "changed_lease":
@@ -1215,15 +1262,12 @@ class GuestChunkTests(unittest.TestCase):
             "archive": str(self.work / "payload.zip"),
             "workspace": str(self.source),
             "chunks": True,
+            "helper": str(self.work / "vm-runner-source-pack.exe"),
         }
-        subprocess.run(
-            [sys.executable, "-I", "-B", "-c", local_windows.local_guest_source().decode()],
-            input=json.dumps(request | {"action": "extract"}).encode(),
-            cwd=self.root,
-            check=True,
-            timeout=10,
-        )
-        self.assertEqual(guest.extract(request), 0)
+        with patch.object(guest.subprocess, "run", side_effect=extract_source_fixture) as native:
+            self.assertIsNone(guest.extract(request))
+            self.assertEqual(guest.extract(request), 0)
+        native.assert_called_once()
         self.assertEqual((self.source / "src/日本語.rs").read_bytes(), data)
         self.assertEqual((self.source / ".hidden").read_bytes(), b"fixture")
         self.assertEqual(json.loads((self.source / ".source-upload.json").read_text()), identity)
@@ -1264,6 +1308,7 @@ class GuestChunkTests(unittest.TestCase):
             "bytes": len(raw),
             "sha256": hashlib.sha256(raw).hexdigest(),
             "chunks": True,
+            "helper": str(self.work / "vm-runner-source-pack.exe"),
         }
         self.assertEqual(guest.source_extraction_state(spec), guest.EXTRACT_NOT_STARTED)
         claim = self.work / ".source-extract.json"
@@ -1277,8 +1322,12 @@ class GuestChunkTests(unittest.TestCase):
                     written.append((self.source / "source.bin").stat().st_ino)
             return original(path, mode, *args, **kwargs)
 
-        with patch.object(Path, "open", open_with_late_request):
+        with (
+            patch.object(Path, "open", open_with_late_request),
+            patch.object(guest.subprocess, "run", side_effect=extract_source_fixture) as native,
+        ):
             self.assertEqual(guest.extract(spec), guest.EXTRACT_INCOMPLETE)
+        native.assert_called_once()
         self.assertEqual(guest.source_extraction_state(spec), 0)
         self.assertEqual((self.source / "source.bin").stat().st_ino, written[0])
 
@@ -1307,7 +1356,7 @@ class WindowsJobTests(unittest.TestCase):
             receipt["windowsHelper"] = {
                 "lease": receipt["lease"],
                 "sha256": helper.sha256,
-                "protocol": 3,
+                "protocol": 4,
             }
 
         self.vm.install_windows_helper.side_effect = install_windows_helper
@@ -1466,7 +1515,7 @@ class WindowsJobTests(unittest.TestCase):
                     base64.b64decode(options["input"], validate=True),
                     Path(self.host["windows_source_helper"]).read_bytes(),
                 )
-                return subprocess.CompletedProcess([], 0, stdout=b"3")
+                return subprocess.CompletedProcess([], 0, stdout=b"4")
             if "--archive-artifacts-windows-v1" in script:
                 self.events.append("transfer")
                 self.assertEqual(options["deadline"], 15)
@@ -1788,6 +1837,7 @@ class GuestTransportTests(unittest.TestCase):
             "bytes": len(data),
             "sha256": digest,
             "chunks": True,
+            "helper": str(root / "work/vm-runner-source-pack.exe"),
         }
 
     def test_standalone_guest_execution_unsets_and_overrides_inherited_environment(self):
@@ -1818,7 +1868,6 @@ class GuestTransportTests(unittest.TestCase):
 
     def test_wrong_identity_or_protocol_prevents_source_extraction(self):
         for change, error in (
-            ({"sha256": "a" * 64}, "checksum changed"),
             ({"bytes": 1}, "chunk changed"),
             ({"lease": "foreign"}, "lease changed"),
             ({"chunks": False}, "requires the leased chunked source upload"),
@@ -1831,82 +1880,16 @@ class GuestTransportTests(unittest.TestCase):
                     [path.name for path in Path(spec["workspace"]).iterdir()], ["lease.json"]
                 )
 
-    def test_source_ownership_names_are_reserved_only_at_the_workspace_root(self):
-        write_zip(self.payload, [("./LEASE.JSON", b"fixture")])
-        with zipfile.ZipFile(self.payload) as archive:
-            self.assertEqual(len(windows_zip_members(archive)), 1)
-        with tempfile.TemporaryDirectory(dir=self.root) as root:
-            spec = self.stage_archive(Path(root))
-            with self.assertRaisesRegex(ValueError, "workspace ownership record"):
-                guest.extract(spec)
-            self.assertEqual(guest.source_extraction_state(spec), guest.EXTRACT_INCOMPLETE)
-        write_zip(self.payload, [("source/lease.json", b"fixture")])
-        spec = self.stage_archive(self.root)
-        self.assertIsNone(guest.extract(spec))
-        self.assertEqual((Path(spec["workspace"]) / "source/lease.json").read_bytes(), b"fixture")
-
-    def test_archive_rejects_ambiguous_directory_spellings(self):
-        for pair in (
-            ("Src/first.rs", "src/second.rs"),
-            ("src/Core/first.rs", "src/core/second.rs"),
-            ("Src/", "src/second.rs"),
-        ):
-            for names in (pair, pair[::-1]):
-                write_zip(
-                    self.payload, [(name, b"" if name.endswith("/") else b"data") for name in names]
-                )
-                with (
-                    self.subTest(names=names),
-                    zipfile.ZipFile(self.payload) as archive,
-                    self.assertRaisesRegex(ValueError, "ambiguous Windows directory names"),
-                ):
-                    windows_zip_members(archive)
-
-    def test_directory_entries_and_implicit_parents_with_exact_spelling_are_accepted(self):
-        names = ("src/Core/first.rs", "src/Core/", "src/Core/second.rs", "other/core/first.rs")
-        for order in (names, names[::-1]):
-            write_zip(
-                self.payload, [(name, b"" if name.endswith("/") else b"data") for name in order]
-            )
-            with self.subTest(order=order), zipfile.ZipFile(self.payload) as archive:
-                self.assertEqual(
-                    [member.filename for member in windows_zip_members(archive)], list(order)
-                )
-
-    def test_windows_aliases_links_parent_files_and_size_limits_are_refused(self):
-        names = [
-            "../outside",
-            "/absolute",
-            "C:/drive",
-            r"dir\file",
-            "trailing. ",
-            "CON.txt",
-            "file:stream",
-        ]
-        for entries in [[(name, b"fixture")] for name in names] + [
-            [("A", b"first"), ("a", b"second")],
-            [("parent", b"file"), ("parent/child", b"child")],
-        ]:
-            write_zip(self.payload, entries)
-            with (
-                self.subTest(entries=entries),
-                zipfile.ZipFile(self.payload) as archive,
-                self.assertRaises(ValueError),
-            ):
-                windows_zip_members(archive)
-        for mode in (stat.S_IFLNK, stat.S_IFIFO):
-            with zipfile.ZipFile(self.payload, "w") as archive:
-                item = zipfile.ZipInfo("link")
-                item.external_attr = (mode | 0o777) << 16
-                archive.writestr(item, b"target")
-            with zipfile.ZipFile(self.payload) as archive, self.assertRaises(ValueError):
-                windows_zip_members(archive)
-        write_zip(self.payload)
+    def test_native_source_failure_keeps_the_claim_without_publishing_completion(self):
+        spec = self.stage_archive(self.root) | {"sha256": "a" * 64}
         with (
-            zipfile.ZipFile(self.payload) as archive,
-            self.assertRaisesRegex(ValueError, "size limit"),
+            patch.object(guest.subprocess, "run", side_effect=extract_source_fixture) as native,
+            self.assertRaises(subprocess.CalledProcessError),
         ):
-            windows_zip_members(archive, limit=1)
+            guest.extract(spec)
+        native.assert_called_once()
+        self.assertEqual(guest.source_extraction_state(spec), guest.EXTRACT_INCOMPLETE)
+        self.assertEqual([path.name for path in Path(spec["workspace"]).iterdir()], ["lease.json"])
 
     def test_existing_workspace_data_prevents_source_extraction(self):
         spec = self.stage_archive(self.root)

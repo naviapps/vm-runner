@@ -9,10 +9,13 @@ pub(super) mod workspace;
 mod workspace_git;
 mod writer;
 
+use crate::archive_policy::{
+    Kind, MAXIMUM_ZIP_ENTRIES, Paths, case_fold, exact_parts, invalid_source_zip, visit_source_zip,
+    visit_windows_zip,
+};
 pub(crate) use crate::archive_writer::MAXIMUM_BYTES;
 use crate::digest::DigestReader;
 pub(super) use crate::digest::hex_digest;
-use caseless::Caseless;
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, Stat, fstat, mkdirat, open, openat, readlinkat, statat,
 };
@@ -25,14 +28,12 @@ use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
-use unicode_normalization::UnicodeNormalization;
 use writer::{ArchiveStream, ZipWriter};
 use zip::ZipArchive;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Digests = HashMap<String, (u64, String)>;
 
-const MAXIMUM_ZIP_ENTRIES: usize = 100_000;
 const MAXIMUM_SELECTED_ZIP_BYTES: usize = 4 * 1024 * 1024;
 const MAXIMUM_SELECTED_ZIP_NAMES: usize = 64;
 const MAXIMUM_SELECTED_ZIP_NAME_BYTES: usize = 16 * 1024;
@@ -277,20 +278,6 @@ pub(super) fn capture_file(path: &Path, limit: u64, output: impl Write) -> Resul
     Ok(json!({ "bytes": bytes, "sha256": sha256 }))
 }
 
-fn exact_parts(name: &str) -> Result<impl Iterator<Item = &str> + Clone> {
-    let parts = name.split('/');
-    if name.contains(['\\', '\0']) || parts.clone().any(|part| matches!(part, "" | "." | "..")) {
-        return Err("Artifact members require exact relative POSIX paths".into());
-    }
-    Ok(parts)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Tar,
-    Zip,
-}
-
 impl Kind {
     fn filename(self) -> &'static str {
         match self {
@@ -314,73 +301,6 @@ impl Kind {
     }
 }
 
-struct PathEntry {
-    spelling: String,
-    directory: Option<bool>,
-    id: usize,
-    has_children: bool,
-}
-
-#[derive(Default)]
-struct Paths(HashMap<(usize, String), PathEntry>);
-
-fn case_fold(value: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
-    // Use full folds from caseless and the additional case pairs in Rust's Unicode 17 tables.
-    value.default_case_fold().flat_map(char::to_lowercase)
-}
-
-impl Paths {
-    fn add(&mut self, name: &str, directory: bool, kind: Kind) -> Result<()> {
-        let mut parts = exact_parts(name)?.peekable();
-        let mut parent = 0;
-        while let Some(part) = parts.next() {
-            let last = parts.peek().is_none();
-            if kind == Kind::Zip && !valid_windows_part(part) {
-                return Err(format!("Unsafe Windows source archive member: {name}").into());
-            }
-            let folded = case_fold(part.chars().nfd()).nfd().collect();
-            let id = self.0.len() + 1;
-            let entry = self.0.entry((parent, folded)).or_insert_with(|| PathEntry {
-                spelling: part.to_owned(),
-                directory: None,
-                id,
-                has_children: false,
-            });
-            let same_case_fold = || case_fold(entry.spelling.chars()).eq(case_fold(part.chars()));
-            if last
-                && entry.directory.is_some()
-                && (entry.spelling == part || kind == Kind::Zip && same_case_fold())
-            {
-                return Err(match kind {
-                    Kind::Tar => "Retained Tart archive has an unsafe or duplicate member",
-                    Kind::Zip => "Duplicate Windows source archive path",
-                }
-                .into());
-            }
-            if entry.spelling != part {
-                return Err(match kind {
-                    Kind::Tar => "Retained Tart archive has ambiguous member names",
-                    Kind::Zip if same_case_fold() => {
-                        "Source archive has ambiguous Windows directory names"
-                    }
-                    Kind::Zip => "Retained Windows archive has ambiguous member names",
-                }
-                .into());
-            }
-            if !last && entry.directory == Some(false) || last && !directory && entry.has_children {
-                return Err("Retained archive has a file as a parent".into());
-            }
-            if last {
-                entry.directory = Some(directory);
-            } else {
-                entry.has_children = true;
-            }
-            parent = entry.id;
-        }
-        Ok(())
-    }
-}
-
 pub(super) fn validate_tart_paths(input: impl Read) -> Result<()> {
     let mut bytes = Vec::new();
     input.take(MAXIMUM_BYTES + 1).read_to_end(&mut bytes)?;
@@ -393,18 +313,6 @@ pub(super) fn validate_tart_paths(input: impl Read) -> Result<()> {
         paths.add(&name, directory, Kind::Tar)?;
     }
     Ok(())
-}
-
-fn valid_windows_part(part: &str) -> bool {
-    if part.ends_with(['.', ' ']) || part.chars().any(|ch| ch < ' ' || "<>:\"|?*".contains(ch)) {
-        return false;
-    }
-    let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
-    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        && !matches!(
-            stem.as_bytes(),
-            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
-        )
 }
 
 fn read_tar<'a, R: Read + 'a>(
@@ -629,49 +537,6 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
     Ok(())
 }
 
-fn visit_windows_zip<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    maximum_bytes: u64,
-    invalid: impl Fn(zip::result::ZipError) -> String,
-    mut visit: impl FnMut(usize, &str, bool, &zip::read::ZipFile<'_, R>) -> Result<()>,
-) -> Result<()> {
-    if archive.has_duplicate_names() {
-        return Err("Duplicate Windows source archive path".into());
-    }
-    if archive.len() > MAXIMUM_ZIP_ENTRIES {
-        return Err("Source archive has too many entries".into());
-    }
-    archive.validate_header_consistency().map_err(&invalid)?;
-    let mut paths = Paths::default();
-    let mut total = 0u64;
-    for index in 0..archive.len() {
-        let entry = archive.by_index_raw(index).map_err(&invalid)?;
-        // VM Runner archives have one spelling per member, directly in the ZIP header.
-        if entry
-            .extra_data_fields()
-            .any(|field| matches!(field, zip::ExtraField::UnicodePath(_)))
-        {
-            return Err("Windows artifact members require exact relative POSIX paths".into());
-        }
-        let raw_name = entry.name().map_err(&invalid)?;
-        let directory = raw_name.ends_with('/');
-        let name = raw_name.strip_suffix('/').unwrap_or(&raw_name);
-        let attributes = entry.external_attributes();
-        let mode = (attributes >> 16) & 0o170000;
-        if entry.encrypted() || attributes & 0x400 != 0 || !matches!(mode, 0 | 0o100000 | 0o040000)
-        {
-            return Err(format!("Unsafe Windows source archive member: {name}").into());
-        }
-        paths.add(name, directory, Kind::Zip)?;
-        total = total
-            .checked_add(entry.size())
-            .filter(|&bytes| bytes <= maximum_bytes)
-            .ok_or("Expanded source archive exceeds size limit")?;
-        visit(index, name, directory, &entry)?;
-    }
-    Ok(())
-}
-
 pub(super) fn validate_source_zip(
     file: File,
     maximum_bytes: u64,
@@ -717,36 +582,6 @@ fn check_source_zip_size(metadata: &Metadata, maximum_bytes: u64) -> Result<()> 
     Ok(())
 }
 
-fn invalid_source_zip(error: impl std::fmt::Display) -> String {
-    format!("Invalid source ZIP: {error}")
-}
-
-fn visit_source_zip<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    maximum_bytes: u64,
-    reserved: &[String],
-    mut visit: impl FnMut(usize, &str, bool, &zip::read::ZipFile<'_, R>) -> Result<()>,
-) -> Result<()> {
-    visit_windows_zip(
-        archive,
-        maximum_bytes,
-        invalid_source_zip,
-        |index, name, directory, entry| {
-            let root = name
-                .split('/')
-                .next()
-                .expect("validated relative member path");
-            if reserved
-                .iter()
-                .any(|reserved| case_fold(root.chars()).eq(reserved.chars()))
-            {
-                return Err("Source archive collides with a workspace ownership record".into());
-            }
-            visit(index, name, directory, entry)
-        },
-    )
-}
-
 pub(super) fn prepare_source_zip(
     file: File,
     maximum_bytes: u64,
@@ -782,12 +617,6 @@ pub(super) fn prepare_source_zip(
                 if directory || attributes & 0x18 != 0 || (attributes >> 16) & 0o170000 == 0o040000
                 {
                     return Err(format!("Expected a regular source ZIP member: {name}").into());
-                }
-                if !matches!(
-                    entry.compression(),
-                    zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-                ) {
-                    return Err(format!("Unsupported source ZIP compression: {name}").into());
                 }
                 *selected = Some(index);
             }
