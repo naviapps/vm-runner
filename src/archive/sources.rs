@@ -213,7 +213,6 @@ fn detach_upload(directory: &File, name: &OsStr) -> Result<File> {
 }
 
 pub(crate) enum ActionsArchive<'a> {
-    Staged,
     Tart(&'a Path),
     Windows(&'a OsStr),
 }
@@ -222,7 +221,6 @@ pub(crate) fn write_actions(
     pending: &Path,
     limit: u64,
     pin_size: usize,
-    bounded_manifest: bool,
     destination: ActionsArchive<'_>,
     mut commands: impl BufRead,
     mut output: impl Write,
@@ -255,7 +253,7 @@ pub(crate) fn write_actions(
     let directory = private_directory(parent)?;
     let upload = match destination {
         ActionsArchive::Windows(name) => Some(detach_upload(&directory, name)?),
-        _ => None,
+        ActionsArchive::Tart(_) => None,
     };
     let mut archive = SourceZip::create(&directory, name, limit)?;
     reply(&mut output, &pins)?;
@@ -274,7 +272,7 @@ pub(crate) fn write_actions(
     if !commands.fill_buf()?.is_empty() {
         return Err(invalid.into());
     }
-    let mut receipt = archive.finish(bounded_manifest)?;
+    let mut receipt = archive.finish(upload.is_some())?;
     if let Some(mut upload) = upload {
         reply(&mut output, ())?;
         let retained = capture_written_archive(&directory, name, &receipt, &mut upload)?;

@@ -315,37 +315,18 @@ fn run() -> Check<()> {
                     output.flush()?;
                     input
                 }
-                [mode, options @ ..] if mode == "--source-zip" => {
-                    let (expected, reserved) = match options {
-                        [flag, sha256, reserved @ ..] if flag == "--sha256" => (
-                            Some(
-                                sha256
-                                    .to_str()
-                                    .ok_or("Expected a UTF-8 source ZIP checksum")?,
-                            ),
-                            reserved,
-                        ),
-                        [flag] if flag == "--sha256" => {
-                            return Err("--sha256 requires a source ZIP checksum".into());
-                        }
-                        _ => (None, options),
-                    };
+                [mode, reserved @ ..] if mode == "--source-zip" => {
                     let reserved = reserved
                         .iter()
                         .map(|name| {
-                            name.clone()
-                                .into_string()
-                                .map_err(|_| "Windows ZIP name is not UTF-8")
+                            name.to_str()
+                                .filter(|name| !name.starts_with("--"))
+                                .map(str::to_owned)
+                                .ok_or("Expected a UTF-8 reserved ZIP root after --source-zip")
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let snapshot = File::from(rustix::io::dup(io::stdout())?);
-                    archive::capture_source_zip(
-                        Path::new(path),
-                        limit,
-                        expected,
-                        &reserved,
-                        snapshot,
-                    )?
+                    archive::capture_source_zip(Path::new(path), limit, &reserved, snapshot)?
                 }
                 _ => return Err("--capture-file-v1 requires PATH MAXIMUM_BYTES".into()),
             };
@@ -424,9 +405,8 @@ fn run() -> Check<()> {
             output.flush()?;
             return Ok(());
         }
-        Some("--validate-source-zip-v1" | "--prepare-source-zip-v1") => {
-            let prepare =
-                arguments.next().as_deref() == Some(OsStr::new("--prepare-source-zip-v1"));
+        Some("--prepare-source-zip-v1") => {
+            let mut arguments = arguments.skip(1);
             let maximum_bytes = arguments
                 .next()
                 .and_then(|value| value.to_str()?.parse().ok())
@@ -438,9 +418,6 @@ fn run() -> Check<()> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let input = File::from(rustix::io::dup(io::stdin())?);
-            if !prepare {
-                return archive::validate_source_zip(input, maximum_bytes, &names);
-            }
             let delimiter = names.iter().position(|name| name == "--").ok_or(
                 "--prepare-source-zip-v1 requires MAXIMUM_BYTES [RESERVED_ROOT ...] -- [MEMBER ...]",
             )?;
@@ -608,33 +585,18 @@ fn run() -> Check<()> {
             output.flush()?;
             return Ok(());
         }
-        Some(
-            command @ ("--write-source-packs-v2"
-            | "--write-tart-source-packs-v1"
-            | "--write-windows-source-packs-v1"
-            | "--write-windows-source-packs-v2"),
-        ) => {
+        Some(command @ ("--write-tart-source-packs-v1" | "--write-windows-source-packs-v2")) => {
             use archive::sources::ActionsArchive;
 
-            let bounded_manifest = command.starts_with("--write-windows-");
-            let args: Vec<_> = arguments.collect();
-            let (path, limit, pin_size, destination) = match args.as_slice() {
-                [command, path, limit, pin_size, published]
-                    if command == "--write-tart-source-packs-v1" =>
-                {
-                    (path, limit, pin_size, ActionsArchive::Tart(Path::new(published)))
-                }
-                [command, path, limit, pin_size, upload]
-                    if command == "--write-windows-source-packs-v2" =>
-                {
-                    (path, limit, pin_size, ActionsArchive::Windows(upload.as_os_str()))
-                }
-                [command, path, limit, pin_size]
-                    if command == "--write-source-packs-v2" || command == "--write-windows-source-packs-v1" =>
-                {
-                    (path, limit, pin_size, ActionsArchive::Staged)
-                }
-                _ => return Err("Expected ARCHIVE MAXIMUM_BYTES PIN_BYTES and the destination for the source ZIP writer".into()),
+            let windows = command == "--write-windows-source-packs-v2";
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [path, limit, pin_size, target] = args.as_slice() else {
+                return Err("Expected ARCHIVE MAXIMUM_BYTES PIN_BYTES and the destination for the source ZIP writer".into());
+            };
+            let destination = if windows {
+                ActionsArchive::Windows(target)
+            } else {
+                ActionsArchive::Tart(Path::new(target))
             };
             let limit = limit
                 .to_str()
@@ -648,7 +610,6 @@ fn run() -> Check<()> {
                 Path::new(path),
                 limit,
                 pin_size,
-                bounded_manifest,
                 destination,
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),

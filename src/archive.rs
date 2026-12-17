@@ -537,11 +537,7 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
     Ok(())
 }
 
-pub(super) fn validate_source_zip(
-    file: File,
-    maximum_bytes: u64,
-    reserved: &[String],
-) -> Result<()> {
+fn validate_source_zip(file: File, maximum_bytes: u64, reserved: &[String]) -> Result<()> {
     check_source_zip_size(&file.metadata()?, maximum_bytes)?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(invalid_source_zip)?;
     visit_source_zip(&mut archive, maximum_bytes, reserved, |_, _, _, _| Ok(()))
@@ -550,7 +546,6 @@ pub(super) fn validate_source_zip(
 pub(super) fn capture_source_zip(
     path: &Path,
     maximum_bytes: u64,
-    expected_sha256: Option<&str>,
     reserved: &[String],
     mut file: File,
 ) -> Result<Value> {
@@ -564,9 +559,6 @@ pub(super) fn capture_source_zip(
         output.flush()?;
         receipt
     };
-    if expected_sha256.is_some_and(|expected| receipt["sha256"] != expected) {
-        return Err("Input capture configured checksum mismatch".into());
-    }
     file.rewind()?;
     validate_source_zip(file, maximum_bytes, reserved)?;
     Ok(receipt)
