@@ -69,12 +69,7 @@ def prepare_windows(
     ):
         after, check = _source_guard(output, stream)
         # Link publication and removal of the staging name update ctime.
-        if (
-            not os.path.samestat(before, after)
-            or before.st_mode != after.st_mode
-            or before.st_size != after.st_size
-            or before.st_mtime_ns != after.st_mtime_ns
-        ):
+        if _identity(before)[:-1] != _identity(after)[:-1]:
             raise ValueError("Windows source archive changed during publication")
         snapshot = _VerifiedGitSources(
             stream, info["bytes"], info["sha256"], check, manifest_sha256=info["manifestSHA256"]

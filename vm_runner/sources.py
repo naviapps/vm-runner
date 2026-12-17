@@ -215,6 +215,20 @@ def _download_packs(staging, sources, github, allowed, *, gh, companion):
         pool.shutdown(wait=True, cancel_futures=True)
 
 
+def _require_source_identity(stream, identity, changed, *, path=None):
+    """Recheck a private source while it remains open for transfer."""
+    try:
+        info = os.fstat(stream.fileno())
+        if path is None:
+            private = info.st_nlink == 0
+        else:
+            private = _private_file(info) and _identity(path.lstat()) == identity
+    except OSError as error:
+        raise ValueError(changed) from error
+    if not private or _identity(info) != identity:
+        raise ValueError(changed)
+
+
 def _written_windows_upload(pending, stream, receipt):
     from .local_windows import _VerifiedGitSources
 
@@ -234,16 +248,12 @@ def _written_windows_upload(pending, stream, receipt):
     ):
         raise RuntimeError(changed)
 
-    def verify():
-        if _identity(os.fstat(stream.fileno())) != identity:
-            raise ValueError("Verified Windows source archive changed before upload")
-
-    return _VerifiedGitSources(
+    return _VerifiedGitSources.detached(
         stream,
         receipt["bytes"],
         receipt["sha256"],
-        verify,
-        manifest_sha256=receipt["manifestSHA256"],
+        identity,
+        receipt["manifestSHA256"],
     )
 
 
@@ -343,14 +353,9 @@ class VerifiedSourceArchive:
     identity: tuple[int, ...]
 
     def verify(self):
-        changed = "Source archive: verified snapshot changed"
-        try:
-            info = os.fstat(self.stream.fileno())
-            named = _identity(self.path.lstat())
-        except OSError as error:
-            raise ValueError(changed) from error
-        if not _private_file(info) or _identity(info) != self.identity or named != self.identity:
-            raise ValueError(changed)
+        _require_source_identity(
+            self.stream, self.identity, "Source archive: verified snapshot changed", path=self.path
+        )
 
 
 @contextmanager

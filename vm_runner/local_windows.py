@@ -10,6 +10,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import islice
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO, Callable
@@ -32,7 +33,7 @@ from .parallels import (
     python_stdin_script,
     validate_machine,
 )
-from .sources import _upload_remaining
+from .sources import _require_source_identity, _upload_remaining
 from .state import _private_file, state_directory
 from .vm import DEFAULT_JOB_TIMEOUT
 from .windows_guest_files import SOURCE_RECORDS
@@ -85,6 +86,16 @@ class _VerifiedGitSources(_ValidatedSource):
         ):
             raise ValueError("Invalid verified Git source manifest checksum")
 
+    @classmethod
+    def detached(cls, stream, size, digest, identity, manifest_sha256):
+        check = partial(
+            _require_source_identity,
+            stream,
+            identity,
+            "Verified Windows source archive changed before upload",
+        )
+        return cls(stream, size, digest, check, manifest_sha256=manifest_sha256)
+
 
 @contextmanager
 def _source_snapshot(payload, *, deadline):
@@ -118,21 +129,13 @@ def _source_guard(path, stream):
         raise ValueError("Expected a private regular Windows source archive")
     if initial.st_size > MAXIMUM_BYTES:
         raise ValueError("Source archive exceeds size limit")
-    identity = _identity(initial)
-
-    def check():
-        current = os.fstat(stream.fileno())
-        try:
-            named = path.lstat()
-        except FileNotFoundError:
-            raise ValueError("Owned Windows source archive changed after opening") from None
-        if (
-            not _private_file(current)
-            or _identity(current) != identity
-            or _identity(named) != identity
-        ):
-            raise ValueError("Owned Windows source archive changed after opening")
-
+    check = partial(
+        _require_source_identity,
+        stream,
+        _identity(initial),
+        "Owned Windows source archive changed after opening",
+        path=path,
+    )
     check()
     return initial, check
 

@@ -113,16 +113,12 @@ def _unlink_windows_sources(source):
     if before.st_nlink or identity[:-1] != source.identity[:-1]:
         raise ValueError("Verified Windows source archive changed during detachment")
 
-    def verify():
-        if _identity(os.fstat(source.stream.fileno())) != identity:
-            raise ValueError("Verified Windows source archive changed before upload")
-
-    return _VerifiedGitSources(
+    return _VerifiedGitSources.detached(
         source.stream,
         source.receipt["bytes"],
         source.receipt["sha256"],
-        verify,
-        manifest_sha256=source.receipt["manifestSHA256"],
+        identity,
+        source.receipt["manifestSHA256"],
     )
 
 
