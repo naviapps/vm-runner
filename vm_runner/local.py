@@ -133,7 +133,7 @@ def _archive_tool(*, timeout=5, protocol_cache=None):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"32":
+    if result.returncode or result.stdout.strip() != b"33":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     if protocol_cache is not None:
@@ -282,10 +282,13 @@ def _valid_tart_member(member, archive_size):
         case "file":
             offset = member.get("offset")
             size = member.get("size")
+            mode = member.get("mode")
             return (
                 type(offset) is int
                 and type(size) is int
                 and 0 <= offset <= offset + size <= archive_size
+                and type(mode) is int
+                and 0 <= mode <= 0xFFFF_FFFF
             )
         case "symlink":
             return all(isinstance(member.get(key), str) for key in ("target", "destination"))
@@ -295,7 +298,7 @@ def _valid_tart_member(member, archive_size):
 
 
 def read_tart_source_members(source: TartSourceArchive) -> dict:
-    """Index explicit members and file ranges in a sealed, uncompressed source TAR."""
+    """Index explicit members, file modes and ranges in a sealed, uncompressed source TAR."""
     if not isinstance(source, TartSourceArchive):
         raise ValueError("Tart source member validation requires a sealed TartSourceArchive")
     with source.open_verified() as stream:

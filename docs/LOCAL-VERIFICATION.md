@@ -344,7 +344,8 @@ Use `files=` for individual regular files with a resolved `source`, archive
 each emitted digest and includes it in the receipt's `files` map.
 Pass `include_members=True` to receive the archive's `members` map keyed by
 exact relative path. Each entry has a `kind` of `directory`, `file`, or `symlink`.
-File entries include the payload's byte `offset` and `size` in the emitted TAR.
+File entries include the payload's byte `offset` and `size` and the TAR header's
+numeric `mode`.
 Symbolic link entries include their literal `target` and fully resolved
 archive-relative `destination`. This option requires all link destinations to
 resolve to an emitted file or directory and includes only explicitly emitted

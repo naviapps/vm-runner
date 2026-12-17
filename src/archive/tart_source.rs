@@ -167,7 +167,10 @@ impl Extensions {
             None => String::from_utf8(header.path_bytes().into_owned())?,
         };
         match (kind, size) {
-            (b'0', _) => Ok((path, Member::File { size, offset })),
+            (b'0', _) => {
+                let mode = u32::try_from(octal(&header.as_old().mode)?)?;
+                Ok((path, Member::File { size, offset, mode }))
+            }
             (b'5', 0) => Ok((
                 path.strip_suffix('/').unwrap_or(&path).to_owned(),
                 Member::Directory,

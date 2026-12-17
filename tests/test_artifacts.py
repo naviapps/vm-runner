@@ -68,7 +68,7 @@ class TartArtifactTransferTests(unittest.TestCase):
         first = self.root.resolve() / "first"
         second = self.root.resolve() / "second"
         for executable in (first, second):
-            executable.write_text("#!/bin/sh\nprintf '32\\n'\n")
+            executable.write_text("#!/bin/sh\nprintf '33\\n'\n")
             executable.chmod(0o700)
 
         digest = local._archive_tool_digest

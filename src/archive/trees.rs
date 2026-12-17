@@ -53,7 +53,7 @@ pub(super) type Members = BTreeMap<String, Member>;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Member {
     Directory,
-    File { size: u64, offset: u64 },
+    File { size: u64, offset: u64, mode: u32 },
     Symlink { target: String, destination: String },
 }
 
@@ -146,7 +146,7 @@ fn write_file(
     // Start at the emitted entry's end, after the payload length has been verified.
     let padding = (512 - size % 512) % 512;
     let offset = archive.position() - size - padding;
-    Ok((Member::File { size, offset }, digest))
+    Ok((Member::File { size, offset, mode }, digest))
 }
 
 fn write_aliased_file(
@@ -534,10 +534,11 @@ mod tests {
             let member = inventory.remove(path).expect(path);
             match member {
                 Member::Directory => assert!(entry.header().entry_type().is_dir()),
-                Member::File { size, offset } => {
+                Member::File { size, offset, mode } => {
                     assert!(entry.header().entry_type().is_file());
                     assert_eq!(size, entry.size());
                     assert_eq!(offset, entry.raw_file_position());
+                    assert_eq!(mode, entry.header().mode().unwrap());
                     let mut contents = Vec::new();
                     entry.read_to_end(&mut contents).unwrap();
                     assert_eq!(

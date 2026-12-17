@@ -1039,12 +1039,18 @@ class LocalTests(unittest.TestCase):
             program = archive.getmember("output/program")
             self.assertEqual(
                 receipt["members"][program.name],
-                {"kind": "file", "size": program.size, "offset": program.offset_data},
+                {
+                    "kind": "file",
+                    "size": program.size,
+                    "offset": program.offset_data,
+                    "mode": program.mode,
+                },
             )
             self.assertEqual(program.mode, 0o700)
             self.assertEqual(archive.getmember("output/current").linkname, "program")
             self.assertEqual(archive.extractfile("receipt.json").read(), b"{}")
             self.assertEqual(archive.getmember("private/manifest.json").mode, 0o600)
+            self.assertEqual(receipt["members"]["private/manifest.json"]["mode"], 0o600)
             self.assertEqual(archive.extractfile("private/manifest.json").read(), b"{}")
         payload = self.root / "payload.tar"
         payload.write_bytes(data)
@@ -1085,10 +1091,12 @@ class LocalTests(unittest.TestCase):
             archive.addfile(directory)
             file = tarfile.TarInfo(f"reports/{name}")
             file.size = len(data)
+            file.mode = 0o4700
             file.pax_headers = {"mtime": "1.25", "size": str(file.size)}
             archive.addfile(file, io.BytesIO(data))
             link = tarfile.TarInfo("reports/current")
             link.type = tarfile.SYMTYPE
+            link.mode = 0o700
             link.linkname = name
             archive.addfile(link)
             archive.addfile(tarfile.TarInfo("manifest.json"))
@@ -1102,6 +1110,7 @@ class LocalTests(unittest.TestCase):
             )
             file = members[f"reports/{name}"]
             self.assertEqual(file["size"], len(data))
+            self.assertEqual(file["mode"], 0o4700)
             self.assertEqual(members["manifest.json"]["size"], 0)
             with staged.open_verified() as stream:
                 stream.seek(file["offset"])
@@ -1110,11 +1119,16 @@ class LocalTests(unittest.TestCase):
     def test_tart_reader_rejects_corrupt_framing_and_unsupported_members(self):
         payload = self.root / "payload.tar"
         raw = archive_bytes([("data", b"x", tarfile.REGTYPE)])
+        bad_mode_header = bytearray(raw[:512])
+        bad_mode_header[100:108] = b"0000800\0"
+        bad_mode_header[148:156] = b" " * 8
+        bad_mode_header[148:156] = f"{sum(bad_mode_header):06o}\0 ".encode("ascii")
         compressed = io.BytesIO()
         with tarfile.open(fileobj=compressed, mode="w:gz") as archive:
             archive.addfile(tarfile.TarInfo("data"))
         cases = [
             (b"X" + raw[1:], "checksum"),
+            (bad_mode_header + raw[512:], "Invalid Tart source TAR number"),
             (raw[:513] + b"X" + raw[514:], "padding"),
             (raw[:1536], "end marker"),
             (raw + raw, "trailing bytes"),
@@ -1131,9 +1145,17 @@ class LocalTests(unittest.TestCase):
                 ):
                     local.read_tart_source_members(staged)
 
+    def test_tart_file_inventory_requires_unsigned_integer_mode(self):
+        entry = {"kind": "file", "offset": 512, "size": 1}
+        self.assertFalse(local._valid_tart_member(entry, 1024))
+        for invalid in (True, -1, 2**32, 448.0, "700"):
+            with self.subTest(mode=invalid):
+                self.assertFalse(local._valid_tart_member(entry | {"mode": invalid}, 1024))
+        self.assertTrue(local._valid_tart_member(entry | {"mode": 0o4700}, 1024))
+
     def test_tart_collection_requires_the_host_companion_before_creating_the_vm(self):
         legacy = self.root / "legacy-helper"
-        legacy.write_text('#!/bin/sh\nprintf "20\\n"\n')
+        legacy.write_text('#!/bin/sh\nprintf "32\\n"\n')
         legacy.chmod(0o700)
         for helper in (self.root / "missing-helper", legacy):
             with (
