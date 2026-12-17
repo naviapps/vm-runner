@@ -305,6 +305,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
             def change_archive(workspace, repositories, pending, **options):
                 verified, pins = _pack(workspace, repositories, pending, **options)
+                original = pending.stat()
                 raw = pending.read_bytes()
                 with zipfile.ZipFile(pending) as packed:
                     content = packed.read("0.pack")
@@ -314,6 +315,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                     old = verified["manifest"][0]["sha256"].encode()
                     raw = raw.replace(old, hashlib.sha256(changed).hexdigest().encode(), 1)
                 pending.write_bytes(raw)
+                os.utime(pending, ns=(original.st_atime_ns, original.st_mtime_ns))
                 return verified, pins
 
             with (

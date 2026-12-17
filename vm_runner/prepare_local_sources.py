@@ -3,12 +3,11 @@
 import argparse
 import json
 import os
-import stat
 import subprocess
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from .artifacts import MAXIMUM_BYTES, copy_with_digest, staged_output
+from .artifacts import MAXIMUM_BYTES, staged_output
 from .local import _archive_tool, _run_source_git
 from .sources import MAXIMUM_PIN_BYTES, SOURCE_ZIP_TIMEOUT, manifest_path, read_pins
 from .workspace_source import _identity
@@ -17,7 +16,7 @@ from .workspace_source import _identity
 def _pack(workspace, local_repositories, pending, *, source_manifest, maximum_bytes, companion):
     limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
     origins = {url: list(os.fsencode(path)) for url, path in local_repositories.items()}
-    # Keep the combined export, append and finalization budgets of the separate calls.
+    # Keep the export, append and finalization budgets and allow a staged ZIP readback.
     output = _run_source_git(
         companion,
         [
@@ -28,7 +27,7 @@ def _pack(workspace, local_repositories, pending, *, source_manifest, maximum_by
             source_manifest,
             str(MAXIMUM_PIN_BYTES),
         ],
-        timeout=SOURCE_ZIP_TIMEOUT * (2 * len(origins) + 1),
+        timeout=SOURCE_ZIP_TIMEOUT * (2 * len(origins) + 2),
         input=json.dumps(origins).encode(),
         failure="Cannot prepare the local source archive",
     )
@@ -108,18 +107,18 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
                 companion=companion,
             )
             flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-            stream = opened.enter_context(os.fdopen(os.open(pending, flags), "rb", buffering=0))
+            try:
+                descriptor = os.open(pending, flags)
+            except OSError as error:
+                raise ValueError("Source archive changed after writing") from error
+            stream = opened.enter_context(os.fdopen(descriptor, "rb", buffering=0))
             initial = os.fstat(stream.fileno())
-            if not stat.S_ISREG(initial.st_mode):
-                raise ValueError("Expected an ordinary source ZIP")
-            # Bind the retained descriptor to the exact ZIP bytes written from Git's verified packs.
-            size, digest = copy_with_digest(stream, None, maximum_bytes=maximum_bytes)
-            if (size, digest) != (receipt["bytes"], receipt["sha256"]):
+            identity = _identity(initial)
+            if receipt.pop("stagedIdentity", None) != list(identity):
                 raise ValueError("Source archive changed after writing")
-            stream.seek(0)
             if read_pins(workspace, source_manifest, companion=companion) != pins:
                 raise ValueError("Workspace pins changed while preparing offline sources")
-            if size != initial.st_size or _identity(pending.lstat()) != _identity(initial):
+            if _identity(pending.lstat()) != identity:
                 raise ValueError("Source archive changed while preparing offline sources")
         yield receipt, stream, initial
 

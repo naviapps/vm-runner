@@ -202,10 +202,10 @@ python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
 ```
 
 The matching Rust host companion captures the pin file, validates the repository
-mapping, and builds the ZIP from verified Git packs. The command rechecks the
-pin file and ZIP checksum before publishing to a new path outside the workspace
-and dependency repositories. Keep archives containing private source in private
-storage.
+mapping, builds the ZIP from verified Git packs, and rechecks the staged
+checksum. The command confirms the staged file's identity and rechecks the
+pin file before publishing to a new path outside the workspace and dependency
+repositories. Keep archives containing private source in private storage.
 
 Python callers that prepare sources locally can call
 `vm_runner.prepare_local_sources.prepare(workspace, repositories, output, source_manifest=...)`.

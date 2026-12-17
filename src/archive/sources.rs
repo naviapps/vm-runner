@@ -14,8 +14,8 @@ use super::{
 use crate::receipt::lower_hex;
 use crate::source_git_pack::{self, BRANCH_REF};
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, linkat, mkdirat, openat,
-    renameat_with, statat, unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, linkat, mkdirat,
+    openat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,19 @@ fn require_directory_identity(path: &Path, directory: &File) -> Result<()> {
         return Err("Source staging directory changed during Git verification".into());
     }
     Ok(())
+}
+
+fn staged_identity(metadata: &Stat) -> Result<Value> {
+    let nanoseconds =
+        |seconds: i128, fraction: i128| i64::try_from(seconds * 1_000_000_000 + fraction);
+    Ok(json!([
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_mode,
+        metadata.st_size,
+        nanoseconds(metadata.st_mtime.into(), metadata.st_mtime_nsec.into())?,
+        nanoseconds(metadata.st_ctime.into(), metadata.st_ctime_nsec.into())?,
+    ]))
 }
 
 struct SourceZip {
@@ -247,7 +260,8 @@ pub(crate) fn write_local(
         .parent()
         .ok_or("Expected a source staging directory")?;
     let name = pending.file_name().ok_or("Expected a source ZIP name")?;
-    let mut archive = SourceZip::create(private_directory(staging)?, name, limit)?;
+    let directory = private_directory(staging)?;
+    let mut archive = SourceZip::create(directory.try_clone()?, name, limit)?;
     for (index, (pin, origin)) in pins.into_iter().zip(origins.into_values()).enumerate() {
         let name = format!("{index}.pack");
         let origin = Path::new(OsStr::from_bytes(&origin));
@@ -265,7 +279,22 @@ pub(crate) fn write_local(
         archive.append(pin.into_pack(name.clone(), sha256))?;
         unlinkat(&archive.directory, name.as_str(), AtFlags::empty())?;
     }
-    Ok((archive.finish(true)?, pin_bytes))
+    let mut receipt = archive.finish(true)?;
+    const CHANGED: &str = "Source archive changed after writing";
+    let expected = receipt["bytes"].as_u64().ok_or(CHANGED)?;
+    let member = SourceMember::open_with_owner(
+        &directory,
+        Path::new(name),
+        Some(rustix::process::geteuid().as_raw()),
+    )
+    .map_err(|_| CHANGED)?;
+    let (bytes, digest) = member.capture(io::sink(), expected, CHANGED, CHANGED, CHANGED)?;
+    if bytes != expected || receipt["sha256"] != digest {
+        return Err(CHANGED.into());
+    }
+    require_directory_identity(staging, &directory)?;
+    receipt["stagedIdentity"] = staged_identity(&member.before)?;
+    Ok((receipt, pin_bytes))
 }
 
 fn invalid(error: zip::result::ZipError) -> String {
@@ -661,16 +690,7 @@ pub(crate) fn verify_offline(
         result?;
     }
     recheck(&archive.into_inner().into_inner())?;
-    let nanoseconds =
-        |seconds: i128, fraction: i128| i64::try_from(seconds * 1_000_000_000 + fraction);
-    receipt["stagedIdentity"] = json!([
-        captured.st_dev,
-        captured.st_ino,
-        captured.st_mode,
-        captured.st_size,
-        nanoseconds(captured.st_mtime.into(), captured.st_mtime_nsec.into())?,
-        nanoseconds(captured.st_ctime.into(), captured.st_ctime_nsec.into())?,
-    ]);
+    receipt["stagedIdentity"] = staged_identity(&captured)?;
     receipt["manifest"] = serde_json::to_value(manifest)?;
     receipt["manifestSHA256"] = json!(hex_digest(&Sha256::digest(&encoded)));
     Ok(receipt)
