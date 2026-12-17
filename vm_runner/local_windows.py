@@ -284,9 +284,7 @@ class WindowsSession:
         if not options.get("capture_output"):
             options.setdefault("stdout", self.log)
             options.setdefault("stderr", self.log)
-        if not self.vm.is_running():
-            raise RuntimeError("Windows VM process ownership changed; refusing local transport")
-        return self.vm.powershell(script, **options)
+        return self.vm.powershell(script, require_running=True, **options)
 
     def _python(self, action, value, *, timeout, **options):
         # All retries in this lease must use the same guest helper program.

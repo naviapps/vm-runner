@@ -771,36 +771,72 @@ class WindowsSessionTests(unittest.TestCase):
         self.vm.collect_artifacts.assert_not_called()
         self.assertFalse((self.root / "artifacts.zip").exists())
 
-    def test_replaced_process_owner_cannot_execute_transfer_or_collect(self):
+    def test_replaced_process_owner_cannot_collect(self):
         self.session.uploaded = True
         self.vm.is_running.return_value = False
-        for operation in (
-            lambda: self.session.execute([r"C:\Tools\fixture.exe"]),
-            lambda: self.session.powershell("Write-Output fixture"),
-            self.session.collect_artifacts,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "ownership changed"):
-                operation()
+        with self.assertRaisesRegex(RuntimeError, "ownership changed"):
+            self.session.collect_artifacts()
         self.vm.powershell.assert_not_called()
         self.vm.collect_artifacts.assert_not_called()
 
-    def test_existing_powershell_transport_keeps_source_and_command_frames_off_argv(self):
+    def owned_provider(self):
         self.session.uploaded = True
         vm = Parallels(
             {"prlctl": "/fixture/prlctl"}, self.vm.profile, self.receipt, Mock(), io.BytesIO()
         )
-        vm.verify = Mock()
-        vm.is_running = Mock(return_value=True)
+        home = Path(vm.profile["home"])
+        home.mkdir()
+        details = {
+            "ID": VM_ID,
+            "Name": vm.profile["vm_name"],
+            "Home": str(home),
+            "State": "running",
+        }
+        self.receipt["vmIdentity"] = vm._identity_from_details(details)
+        self.receipt["vmProcess"] = {"pid": 111, "identity": "owned"}
         self.session.vm = vm
-        with patch("vm_runner.parallels.subprocess.run") as operation:
+        return details
+
+    def test_powershell_transport_checks_ownership_once_and_keeps_data_off_argv(self):
+        details = self.owned_provider()
+        with (
+            patch("vm_runner.parallels.process_identity", return_value="owned") as inspect,
+            patch(
+                "vm_runner.parallels.subprocess.run",
+                side_effect=[Mock(stdout=json.dumps([details]).encode()), Mock()],
+            ) as operation,
+        ):
             self.session.execute([r"C:\Tools\fixture.exe", "literal data"], timeout=9)
-        call = operation.call_args
+        probe, call = operation.call_args_list
+        self.assertEqual(probe.args[0], ["/fixture/prlctl", "list", "-i", "-j", VM_ID])
+        inspect.assert_called_once_with(111, timeout=None)
+        self.assertEqual(call.args[0][:4], ["/fixture/prlctl", "exec", VM_ID, "--current-user"])
         encoded_script, data = call.kwargs["input"].split(b"\n", 1)
         self.assertIn("literal data", json.loads(data)["argv"])
         self.assertNotIn("literal data", " ".join(call.args[0]))
         self.assertIn("$data | &", base64.b64decode(encoded_script).decode())
         self.assertLess(len(" ".join(call.args[0])), 2048)
-        vm.verify.assert_called_once()
+
+    def test_local_transport_refuses_a_replaced_machine_or_process_and_a_stopped_vm(self):
+        details = self.owned_provider()
+        for changes, process, error in (
+            ({"ID": BASELINE}, "owned", "Parallels VM identity changed"),
+            ({"Name": "different"}, "owned", "machine name or home changed"),
+            ({}, "reused", "process ownership changed"),
+            ({"State": "stopped"}, "owned", "process ownership changed"),
+        ):
+            with (
+                self.subTest(changes=changes, process=process),
+                patch("vm_runner.parallels.process_identity", return_value=process),
+                patch(
+                    "vm_runner.parallels.subprocess.run",
+                    return_value=Mock(stdout=json.dumps([dict(details, **changes)]).encode()),
+                ) as operation,
+                self.assertRaisesRegex(RuntimeError, error),
+            ):
+                self.session.powershell("Write-Output fixture")
+            operation.assert_called_once()
+            self.assertEqual(operation.call_args.args[0][1], "list")
 
 
 class WorkspaceAclTests(unittest.TestCase):

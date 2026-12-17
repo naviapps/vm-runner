@@ -637,18 +637,22 @@ class Parallels:
         if details["Security"]["TPM enabled"] != "yes" or details["EFI Secure boot"] != "on":
             raise RuntimeError("Windows CI TPM/Secure Boot policy changed")
 
-    def powershell(self, script, *, user=True, deadline=None, **kwargs):
+    def powershell(self, script, *, user=True, deadline=None, require_running=False, **kwargs):
         timeout = kwargs.pop("timeout", 120)
-        if deadline is None:
-            self.verify()
-        else:
-            remaining = min(timeout, deadline - time.monotonic())
-            if remaining <= 0:
+
+        def remaining():
+            budget = min(timeout, deadline - time.monotonic())
+            if budget <= 0:
                 raise subprocess.TimeoutExpired("Parallels guest control", timeout)
-            self.verify(timeout=remaining)
-            timeout = min(timeout, deadline - time.monotonic())
-            if timeout <= 0:
-                raise subprocess.TimeoutExpired("Parallels guest control", timeout)
+            return budget
+
+        details = self.verify() if deadline is None else self.verify(timeout=remaining())
+        if require_running and not self.is_running(
+            details=details, timeout=None if deadline is None else remaining()
+        ):
+            raise RuntimeError("Windows VM process ownership changed; refusing local transport")
+        if deadline is not None:
+            timeout = remaining()
         payload = kwargs.pop("input", b"")
         return subprocess.run(
             invocation(self.host["prlctl"], self.vm_id, user),
@@ -814,12 +818,12 @@ class Parallels:
             raise RuntimeError(MISSING_TRANSPORT_PYTHON)
         return value
 
-    def is_running(self):
+    def is_running(self, *, details=None, timeout=None):
         process = self.receipt.get("vmProcess", {})
         return (
             bool(process.get("identity"))
-            and process_identity(process["pid"]) == process["identity"]
-            and self.details()["State"] == "running"
+            and process_identity(process["pid"], timeout=timeout) == process["identity"]
+            and (self.details() if details is None else details)["State"] == "running"
         )
 
     def publish_baseline(self, name, description):

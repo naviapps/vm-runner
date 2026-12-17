@@ -530,6 +530,29 @@ class ParallelsTests(unittest.TestCase):
                 self.vm.powershell("'status'", timeout=10, deadline=11)
             run.assert_not_called()
 
+    def test_local_rpc_deadline_includes_vm_and_process_identity_inspection(self):
+        self.receipt["vmProcess"] = {"pid": 111, "identity": "owned"}
+        self.vm.verify = Mock(return_value={"State": "running"})
+        for current, expected in ((7, 4), (12, None)):
+            self.vm.verify.reset_mock()
+            with (
+                self.subTest(current=current),
+                patch("vm_runner.parallels.time.monotonic", side_effect=[1, 4, current]),
+                patch("vm_runner.parallels.process_identity", return_value="owned") as inspect,
+                patch("vm_runner.parallels.subprocess.run") as run,
+            ):
+                if expected is None:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        self.vm.powershell(
+                            "'status'", require_running=True, timeout=10, deadline=11
+                        )
+                    run.assert_not_called()
+                else:
+                    self.vm.powershell("'status'", require_running=True, timeout=10, deadline=11)
+                    self.assertEqual(run.call_args.kwargs["timeout"], expected)
+            self.vm.verify.assert_called_once_with(timeout=10)
+            inspect.assert_called_once_with(111, timeout=7)
+
     def test_guest_sharing_and_secure_boot_must_remain_sealed(self):
         details = sealed_policy()
         Parallels.validate_policy(details)
