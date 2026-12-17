@@ -64,6 +64,42 @@ class TartArtifactTransferTests(unittest.TestCase):
             self.vm.collect_artifacts(str(self.root), destination)
         self.assertFalse(destination.exists())
 
+    def test_protocol_cache_binds_a_successful_probe_to_path_and_digest(self):
+        first = self.root.resolve() / "first"
+        second = self.root.resolve() / "second"
+        for executable in (first, second):
+            executable.write_text("#!/bin/sh\nprintf '31\\n'\n")
+            executable.chmod(0o700)
+
+        digest = local._archive_tool_digest
+
+        def revoke_execute(path):
+            sha256 = digest(path)
+            path.chmod(0o600)
+            return sha256
+
+        cache = set()
+        with (
+            patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(first)),
+            patch("subprocess.run", wraps=subprocess.run) as run,
+        ):
+            local._archive_tool(protocol_cache=cache)
+            local._archive_tool(protocol_cache=cache)
+            with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(second)):
+                local._archive_tool(protocol_cache=cache)
+            with patch.object(local, "_archive_tool_digest", side_effect=revoke_execute):
+                with self.assertRaises(PermissionError):
+                    local._archive_tool(protocol_cache=cache)
+            first.chmod(0o700)
+            first.write_text("#!/bin/sh\nprintf 'wrong protocol\\n'\n")
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "incompatible archive protocol"):
+                    local._archive_tool(protocol_cache=cache)
+
+        self.assertEqual(
+            [call.args[0][0] for call in run.call_args_list], [first, second, first, first, first]
+        )
+
     def test_retains_a_zip_with_exact_file_contents_and_empty_directories(self):
         artifacts = self.root / "artifacts"
         artifacts.mkdir()

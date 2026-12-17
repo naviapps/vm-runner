@@ -244,7 +244,9 @@ def _written_windows_upload(pending, stream, receipt):
 
 
 @contextmanager
-def prepared(config, repository, head, github, directory, *, windows_upload=False):
+def prepared(
+    config, repository, head, github, directory, *, windows_upload=False, protocol_cache=None
+):
     """Keep a frozen Windows upload independent of its retained archive path."""
     from .local import _archive_tool
 
@@ -268,7 +270,7 @@ def prepared(config, repository, head, github, directory, *, windows_upload=Fals
         raise RuntimeError("Source manifest length differs")
     archive = directory / "sources.zip"
     gh = config.get("host", {}).get("gh", "gh")
-    companion = _archive_tool()
+    companion = _archive_tool(protocol_cache=protocol_cache)
     with ExitStack() as resources:
         snapshot = None
         with tempfile.TemporaryDirectory(prefix="source-packs-", dir=directory) as temporary:

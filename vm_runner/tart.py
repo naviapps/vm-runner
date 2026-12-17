@@ -151,7 +151,9 @@ class _TartSourceInstall:
 
 
 @contextmanager
-def prepare_tart_source_install(archive, receipt, *, os_major, captured=None, companion=None):
+def prepare_tart_source_install(
+    archive, receipt, *, os_major, captured=None, companion=None, protocol_cache=None
+):
     """Bind the ZIP and freeze the exact reviewed companion before the VM starts."""
     from .local import _archive_tool
 
@@ -166,7 +168,7 @@ def prepare_tart_source_install(archive, receipt, *, os_major, captured=None, co
     ):
         raise ValueError(invalid)
     if companion is None:
-        companion = _archive_tool()
+        companion = _archive_tool(protocol_cache=protocol_cache)
     if captured is None:
         source = _open_source_file(path)
     else:
@@ -349,11 +351,11 @@ class Tart(TartVM):
         execute(INSTALL_SOURCES, source.stream, source.helper_sha256, str(source.size), digest)
         source.verify()
 
-    def collect_artifacts(self, directory, destination):
+    def collect_artifacts(self, directory, destination, *, protocol_cache=None):
         from .local import _archive_tool, collect_tart_archive, tart_archive_command
 
         destination = Path(destination)
-        tool = _archive_tool()
+        tool = _archive_tool(protocol_cache=protocol_cache)
         command = [
             "/bin/sh",
             "-c",

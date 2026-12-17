@@ -446,6 +446,7 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
         ExitStack() as inputs,
     ):
         vm = virtual_machine(config["host"], config["profiles"][profile], receipt, save, log)
+        archive_options = {"protocol_cache": set()} if vm.runner_platform == "macos" else {}
         try:
             if not still_queued():
                 return directory
@@ -458,6 +459,7 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
                         github,
                         directory,
                         windows_upload=vm.runner_platform == "windows",
+                        **archive_options,
                     )
                 )
                 if source_archive is not None and vm.runner_platform == "macos":
@@ -466,6 +468,7 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
                             source_archive,
                             source_receipt,
                             os_major=config["profiles"][profile]["os_major"],
+                            **archive_options,
                         )
                     )
                     receipt["sourceHelperSHA256"] = snapshot.helper_sha256
@@ -545,7 +548,7 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
                     if config["repositories"][repository].get("collect_artifacts", False):
                         with phase(receipt, "artifacts"):
                             receipt["artifacts"] = vm.collect_artifacts(
-                                destination, directory / "artifacts.zip"
+                                destination, directory / "artifacts.zip", **archive_options
                             )
                         save()
                     break

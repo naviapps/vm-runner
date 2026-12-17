@@ -116,7 +116,7 @@ class _ArchiveTool:
         return result
 
 
-def _archive_tool(*, timeout=5):
+def _archive_tool(*, timeout=5, protocol_cache=None):
     path = Path(
         os.environ.get("VM_RUNNER_RECEIPT_BIN", Path(sys.executable).with_name("vm-runner-receipt"))
     )
@@ -125,6 +125,8 @@ def _archive_tool(*, timeout=5):
         raise ValueError(hint)
     path = path.resolve(strict=True)
     helper = _ArchiveTool(path, _archive_tool_digest(path))
+    if protocol_cache is not None and helper in protocol_cache and os.access(path, os.X_OK):
+        return helper
     result = subprocess.run(
         [path, "--tart-extractor-protocol"],
         capture_output=True,
@@ -134,6 +136,8 @@ def _archive_tool(*, timeout=5):
     if result.returncode or result.stdout.strip() != b"31":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
+    if protocol_cache is not None:
+        protocol_cache.add(helper)
     return helper
 
 

@@ -6,6 +6,7 @@ import os
 import plistlib
 import signal
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from contextlib import contextmanager, nullcontext
@@ -32,6 +33,7 @@ from vm_runner.github import GitHub, GitHubError, GitHubPaginationChanged
 from vm_runner.parallels import Parallels, WindowsRunner
 from vm_runner.sources import prepared
 from vm_runner.state import ExecutionInterrupted, Lease, LeaseBusy, interruptible, phase, write_json
+from vm_runner.tart import Tart
 from vm_runner.vm import StorageUnavailable, TartExecutableError
 
 
@@ -1793,7 +1795,7 @@ macAddress = "00:00:00:00:00:01"
         }
         snapshot = Mock(helper_sha256="f" * 64)
 
-        def bind(path, receipt, *, os_major):
+        def bind(path, receipt, *, os_major, protocol_cache):
             vm.create.assert_not_called()
             self.assertEqual((path, receipt, os_major), (archive, captured, 26))
             return nullcontext(snapshot)
@@ -1820,6 +1822,56 @@ macAddress = "00:00:00:00:00:01"
         self.assertEqual(receipt["state"], "finished")
         self.assertNotIn("registrationAttempted", receipt)
         self.assertEqual(receipt["sourceHelperSHA256"], snapshot.helper_sha256)
+
+    def test_hosted_tart_sources_and_artifacts_share_one_protocol_probe(self):
+        args, vm, _, github, _, _ = self.runner_fixture()
+        self.config["repositories"][args[1]].update(
+            source_manifest="ci/sources.json",
+            sources={"example/source": {"id": 7}},
+            collect_artifacts=True,
+        )
+        pins = b'{"https://github.com/example/source.git":"' + b"a" * 40 + b'"}'
+        github.request.side_effect = [
+            {"status": "queued"},
+            {"encoding": "base64", "size": len(pins), "content": base64.b64encode(pins).decode()},
+            {"status": "queued"},
+            {"status": "completed", "runner_id": 3, "conclusion": "success", "completed_at": "now"},
+        ]
+
+        def export_pack(source, path, **options):
+            path.write_bytes(b"pack")
+            return hashlib.sha256(b"pack").hexdigest()
+
+        @contextmanager
+        def stream_artifacts(*command, **options):
+            with tempfile.TemporaryFile() as stream:
+                with tarfile.open(fileobj=stream, mode="w") as archive:
+                    archive.addfile(tarfile.TarInfo("artifacts/result.txt"))
+                stream.seek(0)
+                yield Mock(stdout=stream), lambda: 5
+
+        vm.install_runner.return_value = "/tmp/hosted-tart-fixture"
+        vm.execute_stream.side_effect = stream_artifacts
+        vm.collect_artifacts.side_effect = lambda *a, **kw: Tart.collect_artifacts(vm, *a, **kw)
+        with (
+            patch("vm_runner.controller.prepare_sources", wraps=prepared),
+            patch("vm_runner.sources.pack_source", side_effect=export_pack),
+            patch("vm_runner.tart._require_mac_arm64_source_helper"),
+            patch("subprocess.run", wraps=subprocess.run) as run,
+        ):
+            directory = run_job(*args)
+
+        self.assertEqual(
+            [call.args[0][1] for call in run.call_args_list],
+            ["--tart-extractor-protocol", "--archive-tart-artifacts-v1"],
+        )
+        receipt = json.loads((directory / "receipt.json").read_text())
+        self.assertEqual(receipt["outcome"], "success")
+        self.assertEqual(
+            receipt["sourceHelperSHA256"],
+            vm.install_sources.call_args.kwargs["verified_archive"].helper_sha256,
+        )
+        self.assertTrue((directory / "artifacts.zip").is_file())
 
     def test_windows_upload_and_receipt_reuse_the_prepared_source_snapshot(self):
         args, vm, _, github, _, _ = self.runner_fixture(guest=True)
