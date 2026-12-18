@@ -9,6 +9,7 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path, PureWindowsPath
 
 from .archive_tool import _archive_tool
@@ -37,6 +38,7 @@ RUNNER_SOURCE = Path(__file__).with_name("windows_runner_guest.py")
 WINDOWS_GUEST_FILES = Path(__file__).with_name("windows_guest_files.py")
 WINDOWS_INPUT_DESKTOP_SOURCE = Path(__file__).with_name("windows_input_desktop.py")
 ARTIFACT_RECOVERY_SECONDS = 180
+ARTIFACT_CHUNKS_PER_REQUEST = 4
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
 SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
@@ -1249,7 +1251,7 @@ class Parallels:
 
         def execute(script):
             try:
-                return self._idempotent_powershell(
+                output = self._idempotent_powershell(
                     script, "artifact collection", deadline=deadline
                 ).stdout
             except subprocess.CalledProcessError as error:
@@ -1259,11 +1261,12 @@ class Parallels:
                 raise RuntimeError(
                     f"Windows artifact collection failed (exit {error.returncode}); see vm.log"
                 ) from None
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Windows artifact collection exceeded its deadline")
+            return output
 
         result = json.loads(execute(script))
         if result is None:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("Windows artifact collection exceeded its deadline")
             return None
         if not isinstance(result, dict) or set(result) != {"bytes", "sha256"}:
             raise RuntimeError("Unexpected Windows artifact collection result")
@@ -1275,19 +1278,27 @@ class Parallels:
             raise RuntimeError("Unexpected Windows artifact collection checksum")
 
         def chunks():
-            for offset in range(0, size, TRANSFER_BYTES):
-                command = _windows_helper_command(
-                    "--read-artifact-chunk-windows-v1", job, size, offset
+            for offsets in batched(range(0, size, TRANSFER_BYTES), ARTIFACT_CHUNKS_PER_REQUEST):
+                commands = (
+                    _windows_helper_command("--read-artifact-chunk-windows-v1", job, size, offset)
+                    for offset in offsets
                 )
-                # Keep one exact Base64 response without a PowerShell line ending.
-                yield execute(
-                    _windows_helper_script(
-                        job,
-                        lease,
-                        helper_digest,
-                        f"$chunk=$({command});[Console]::Out.Write($chunk)",
-                    )
+                # Reuse one verified helper handle and return one LF-terminated line per range.
+                script = ";".join(
+                    f"$chunk=$({command});[Console]::Out.Write($chunk);[Console]::Out.Write([char]10)"
+                    for command in commands
                 )
+                response = execute(_windows_helper_script(job, lease, helper_digest, script))
+                lengths = [
+                    4 * ((min(size - offset, TRANSFER_BYTES) + 2) // 3) for offset in offsets
+                ]
+                malformed = "Guest artifact transfer truncated or malformed"
+                if len(response) != sum(lengths) + len(offsets):
+                    raise RuntimeError(malformed)
+                frames = response.split(b"\n", len(offsets))
+                if [len(frame) for frame in frames] != [*lengths, 0]:
+                    raise RuntimeError(malformed)
+                yield from frames[:-1]
 
         return store_windows_chunks(
             destination,

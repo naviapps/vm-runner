@@ -135,13 +135,15 @@ or foreign installation requires baseline restoration.
 Local jobs with artifact collection install the helper before the caller's
 operation. Local jobs with source upload alone capture the helper on first
 upload and install it after workspace initialization, within the upload
-deadline. Each helper invocation checks the exact job lease and pins the
+deadline. Each Parallels helper request checks the exact job lease and pins the
 executable against writes and deletion while checking its SHA-256 and running
-the command. For each artifact response, the guest helper pins the archive and
-its parent directories, checks the archive's size, and reads at most 1 MiB from
-the requested offset. The host frames each Base64 response for its matching
-Rust companion, which checks each chunk's exact length and the complete ZIP's
-size and digest as it stages the decoded bytes.
+the commands. One request can read up to four artifact ranges with the same
+verified helper. For each range, the helper pins the archive and its
+parent directories, checks the archive's size, and reads at most 1 MiB from
+the requested offset. The host checks the complete batch's Base64 line framing
+before passing the individual lines to its matching Rust companion. The
+companion checks each chunk's exact length and the complete ZIP's size and
+digest as it stages the decoded bytes. A transport retry repeats the same batch.
 The host publishes the synced archive only within the collection deadline.
 Actions recovery uses the recorded producer only if its digest still matches
 the host pin. Complete pending recoveries with

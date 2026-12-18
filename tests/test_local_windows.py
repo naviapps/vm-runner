@@ -1506,7 +1506,7 @@ class WindowsJobTests(unittest.TestCase):
                     [], 0, stdout=json.dumps({"bytes": len(data), "sha256": digest}).encode()
                 )
             if "--read-artifact-chunk-windows-v1" in script:
-                return subprocess.CompletedProcess([], 0, stdout=base64.b64encode(data))
+                return subprocess.CompletedProcess([], 0, stdout=base64.b64encode(data) + b"\n")
             return subprocess.CompletedProcess([], 0)
 
         receive = socket.socket.recv

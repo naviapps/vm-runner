@@ -42,7 +42,7 @@ from vm_runner.parallels import (
     script_frame,
     validate_machine,
 )
-from vm_runner.workspace_source import _identity
+from vm_runner.workspace_source import TRANSFER_BYTES, _identity
 
 WINDOWS_SOURCE_SETUP = "--setup-source-git-packs-windows-v1"
 WINDOWS_SOURCE_UPLOAD = "--windows-source-upload-v2"
@@ -1837,7 +1837,7 @@ class ParallelsTests(unittest.TestCase):
             Mock(stdout=json.dumps(exited).encode()),
             subprocess.CalledProcessError(255, ["lost archive response"]),
             Mock(stdout=json.dumps({"bytes": len(data), "sha256": digest}).encode()),
-            Mock(stdout=base64.b64encode(data)),
+            Mock(stdout=base64.b64encode(data) + b"\n"),
         ]
         destination = Path(self.temporary.name) / "artifacts.zip"
         with patch("vm_runner.parallels.time.sleep"):
@@ -1958,15 +1958,18 @@ class ParallelsTests(unittest.TestCase):
 
     def test_artifact_transfer_reassembles_bounded_chunks_and_rejects_truncation(self):
         directory, _ = self.native_artifact_transfer()
-        data = b"a" * (1024 * 1024) + b"tail"
+        chunks = [bytes([index]) * TRANSFER_BYTES for index in range(4)]
+        tail = b"tail"
+        data = b"".join([*chunks, tail])
+        batch = b"".join(base64.b64encode(chunk) + b"\n" for chunk in chunks)
         metadata = json.dumps(
             {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         ).encode()
         self.vm.powershell = Mock(
             side_effect=[
                 Mock(stdout=metadata),
-                Mock(stdout=base64.b64encode(data[: 1024 * 1024])),
-                Mock(stdout=base64.b64encode(data[1024 * 1024 :])),
+                Mock(stdout=batch),
+                Mock(stdout=base64.b64encode(tail) + b"\n"),
             ]
         )
         output = Path(self.temporary.name) / "artifacts.zip"
@@ -1981,31 +1984,34 @@ class ParallelsTests(unittest.TestCase):
             run.call_args.args[0][3:], [output.name, str(len(data)), json.loads(metadata)["sha256"]]
         )
         self.assertEqual(output.read_bytes(), data)
-        for call, offset in zip(
-            self.vm.powershell.call_args_list[1:], (0, 1024 * 1024), strict=True
+        for call, offsets in zip(
+            self.vm.powershell.call_args_list[1:], (range(4), range(4, 5)), strict=True
         ):
             job = directory.replace("'", "''")
-            self.assertIn(
-                f"'--read-artifact-chunk-windows-v1' '{job}' '{len(data)}' '{offset}'",
-                call.args[0],
-            )
+            script = call.args[0]
+            self.assertEqual(script.count("Get-FileHash -InputStream $f"), 1)
+            self.assertEqual(script.count("'--read-artifact-chunk-windows-v1'"), len(offsets))
+            for offset in offsets:
+                self.assertIn(
+                    f"'--read-artifact-chunk-windows-v1' '{job}' '{len(data)}' '{offset * TRANSFER_BYTES}'",
+                    script,
+                )
         output.unlink()
-        self.vm.powershell = Mock(
-            side_effect=[
-                Mock(stdout=metadata),
-                Mock(stdout=base64.b64encode(data[: 1024 * 1024])),
-                Mock(stdout=b""),
-            ]
-        )
-        with self.assertRaisesRegex(RuntimeError, "truncated"):
-            self.vm.collect_artifacts(directory, output)
-        self.assertFalse(output.exists())
-        self.assertEqual(list(output.parent.glob(".artifact-*")), [])
+        # Reject a missing terminator, extra data, or misplaced delimiter before another request.
+        for invalid in (batch[:-1], batch + b"\n", batch.replace(b"\n", b"", 1) + b"\n"):
+            self.vm.powershell = Mock(side_effect=[Mock(stdout=metadata), Mock(stdout=invalid)])
+            with self.assertRaisesRegex(RuntimeError, "truncated or malformed"):
+                self.vm.collect_artifacts(directory, output)
+            self.assertEqual(self.vm.powershell.call_count, 2)
+            self.assertFalse(output.exists())
+            self.assertEqual(list(output.parent.glob(".artifact-*")), [])
 
     def test_artifact_transfer_only_publishes_verified_bytes_to_a_new_path(self):
         directory, _ = self.native_artifact_transfer()
         output = Path(self.temporary.name) / "artifact.zip"
-        data = b"a" * (1024 * 1024) + b"tail"
+        first, last = b"a" * TRANSFER_BYTES, b"tail"
+        data = first + last
+        response = base64.b64encode(first) + b"\n" + base64.b64encode(last) + b"\n"
         digest = hashlib.sha256(data).hexdigest()
 
         for checksum, error in [("0" * 64, "checksum"), (digest, "replace")]:
@@ -2013,8 +2019,7 @@ class ParallelsTests(unittest.TestCase):
                 self.vm.powershell = Mock(
                     side_effect=[
                         Mock(stdout=json.dumps({"bytes": len(data), "sha256": checksum}).encode()),
-                        Mock(stdout=base64.b64encode(data[: 1024 * 1024])),
-                        Mock(stdout=base64.b64encode(data[1024 * 1024 :])),
+                        Mock(stdout=response),
                     ]
                 )
                 if error == "replace":
@@ -2059,15 +2064,19 @@ class ParallelsTests(unittest.TestCase):
     def test_artifact_transport_retries_the_same_bounded_read(self):
         directory, _ = self.native_artifact_transfer()
         self.vm.log = io.BytesIO()
-        data = b"owned artifact"
+        first, last = b"a" * TRANSFER_BYTES, b"owned artifact"
+        data = first + last
+        first_frame = base64.b64encode(first) + b"\n"
         metadata = json.dumps(
             {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         ).encode()
         self.vm.powershell = Mock(
             side_effect=[
                 Mock(stdout=metadata),
-                subprocess.CalledProcessError(255, ["guest"], stderr=b"transport disconnected"),
-                Mock(stdout=base64.b64encode(data)),
+                subprocess.CalledProcessError(
+                    255, ["guest"], output=first_frame, stderr=b"transport disconnected"
+                ),
+                Mock(stdout=first_frame + base64.b64encode(last) + b"\n"),
             ]
         )
         output = Path(self.temporary.name) / "artifact.zip"
@@ -2077,7 +2086,8 @@ class ParallelsTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), data)
         calls = self.vm.powershell.call_args_list
         self.assertEqual(calls[1].args, calls[2].args)
-        self.assertIn("--read-artifact-chunk-windows-v1", calls[1].args[0])
+        self.assertEqual(calls[1].args[0].count("'--read-artifact-chunk-windows-v1'"), 2)
+        self.assertNotIn(first_frame, self.vm.log.getvalue())
 
     def test_artifact_failure_logs_diagnostics_without_encoded_contents(self):
         directory, _ = self.native_artifact_transfer()
