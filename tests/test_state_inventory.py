@@ -3,9 +3,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from tests._receipt_fixture import receipt_binary
+from vm_runner import state as job_state
 from vm_runner.state import unfinished_action_receipts, write_json
 
 
@@ -49,9 +50,26 @@ class ActionInventoryTests(unittest.TestCase):
         first = self.receipt(self.root, 1, state="cleanup-required", cleanupErrors=errors)
         (self.root / "jobs" / ".DS_Store").write_bytes(b"metadata")
         self.assertGreater(first.stat().st_size, 1024 * 1024)
-        rows = list(unfinished_action_receipts(self.root))
+        with patch.object(
+            job_state, "_decode_job_receipt", wraps=job_state._decode_job_receipt
+        ) as decode:
+            rows = unfinished_action_receipts(self.root)
         self.assertEqual([path for path, _ in rows], [first, last])
         self.assertEqual(rows[0][1]["cleanupErrors"], errors)
+        self.assertEqual(
+            decode.call_args_list,
+            [call(path, path.read_bytes(), diagnostic=False) for path in (first, last)],
+        )
+
+    def test_utf16_finished_receipt_keeps_python_json_compatibility(self):
+        path = self.receipt(self.root, 1, state="finished")
+        data = path.read_text(encoding="utf-8").encode("utf-16")
+        path.write_bytes(data)
+        with patch.object(
+            job_state, "_decode_job_receipt", wraps=job_state._decode_job_receipt
+        ) as decode:
+            self.assertEqual(unfinished_action_receipts(self.root), [])
+        decode.assert_called_once_with(path, data, diagnostic=False)
 
     def test_invalid_later_job_prevents_any_partial_recovery(self):
         for kind in ("symlink", "hardlink", "linked-job", "corrupt", "wrong-name"):
@@ -72,9 +90,15 @@ class ActionInventoryTests(unittest.TestCase):
                     else:
                         os.link(external, later)
                 elif kind == "corrupt":
-                    later.write_text("{")
+                    later.write_text(
+                        json.dumps({"name": later.parent.name, "state": "finished"})[:-1] + ","
+                    )
                 else:
-                    write_json(later, json.loads(later.read_bytes()) | {"name": first.parent.name})
+                    write_json(
+                        later,
+                        json.loads(later.read_bytes())
+                        | {"name": first.parent.name, "state": "finished"},
+                    )
 
                 with self.assertRaises((OSError, ValueError, RuntimeError)):
                     for path, receipt in unfinished_action_receipts(state):

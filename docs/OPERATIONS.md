@@ -220,7 +220,8 @@ Actions receipt requires the CI service. If a prior version left a
 Recovery checks disk identity and PID/start-time/command identity before stopping
 anything. The matching host `vm-runner-receipt` reads the private jobs directory for
 recovery and queue diagnostics and rejects linked, replaced or conflicting records.
-Actions recovery checks all pending receipts before it begins cleanup.
+For Actions recovery, the companion omits receipts it recognizes as finished from
+the inventory stream. The controller checks the remaining receipts before cleanup.
 An unverified partial clone or changed identity needs inspection. Keep one state
 directory per host.
 If GitHub identity verification fails, recovery still cleans up its verified

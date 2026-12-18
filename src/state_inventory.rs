@@ -111,6 +111,22 @@ struct JobReceipt<'name> {
     body: Vec<u8>,
 }
 
+impl JobReceipt<'_> {
+    fn is_finished_action(&self) -> bool {
+        // Bound the extra parse. Python still handles large receipts and legacy JSON encodings.
+        if self.body.len() > 1024 * 1024 {
+            return false;
+        }
+        let Ok(Value::Object(receipt)) = serde_json::from_slice(&self.body) else {
+            return false;
+        };
+        receipt.get("state").and_then(Value::as_str) == Some("finished")
+            && receipt
+                .get("name")
+                .is_none_or(|name| name.as_str() == Some(self.name))
+    }
+}
+
 impl Job<'_> {
     fn verify(&self, jobs: &File, name: &OsStr) -> Check<()> {
         verify_version(&self.initial, &fstat(&self.directory)?, CHANGED_DIRECTORY)?;
@@ -266,7 +282,10 @@ fn scan(
                     }
                     Err(error) => return Err(error),
                 };
-                if let Some(receipt) = &job.receipt {
+                let receipt_to_send = job.receipt.as_ref().filter(|receipt| {
+                    !matches!(selection, Selection::Actions) || !receipt.is_finished_action()
+                });
+                if let Some(receipt) = receipt_to_send {
                     reply(
                         &mut output,
                         (receipt.name, receipt.filename, receipt.body.len()),
@@ -281,7 +300,7 @@ fn scan(
                     }
                 }
                 let stable = job.verify(&jobs, &name);
-                if job.receipt.is_some() {
+                if receipt_to_send.is_some() {
                     reply(&mut output, stable.is_ok())?;
                     output.flush()?;
                 } else if selection.diagnostic() && stable.is_err() {
@@ -412,5 +431,25 @@ mod tests {
             error.downcast::<io::Error>().unwrap().kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn finished_actions_need_no_inventory_acknowledgement() {
+        let state = tempfile::tempdir().unwrap();
+        let jobs = state.path().join("jobs");
+        let job = jobs.join("fixture-job");
+        fs::create_dir_all(&job).unwrap();
+        private_write(
+            &job.join(ACTIONS),
+            br#"{"name":"fixture-job","state":"finished"}"#,
+        );
+
+        let mut output = Vec::new();
+        scan(state.path(), Selection::Actions, io::empty(), &mut output).unwrap();
+
+        let mut expected = Vec::new();
+        let jobs = jobs.canonicalize().unwrap();
+        reply(&mut expected, jobs.as_os_str().as_bytes()).unwrap();
+        assert_eq!(output, expected);
     }
 }

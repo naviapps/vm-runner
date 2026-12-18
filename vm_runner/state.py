@@ -134,7 +134,10 @@ def validate_local_receipt(host, name, receipt):
 
 
 def read_job_inventory(state_path, selection, *bounds):
-    """Stream receipt snapshots from the companion without acquiring the execution lease."""
+    """Stream receipt snapshots from the companion without acquiring the execution lease.
+
+    The Actions selection may omit finished receipts.
+    """
     companion = _archive_tool_candidate()
     diagnostic = selection == "diagnostic"
     arguments = [
@@ -211,6 +214,7 @@ def unfinished_action_receipts(directory):
     """Read all unfinished receipts under the lease before starting any recovery effects."""
     pending = []
     for path, receipt in read_job_inventory(directory, "actions"):
+        # Legacy receipts may still need Python decoding before their state is known.
         if receipt["state"] != "finished":
             pending.append((Path(directory) / "jobs" / path.parent.name / path.name, receipt))
     return pending
