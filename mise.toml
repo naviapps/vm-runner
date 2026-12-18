@@ -19,8 +19,7 @@ description = "Check the source, lifecycle boundaries, and installed CLI"
 run = [
   { task = "lint" },
   { task = "check-rust" },
-  { task = "test-python" },
-  { task = "check-package" },
+  "mise exec -- python3 -B tools/check-package.py --test-source",
 ]
 
 [tasks.check-package]
@@ -30,20 +29,18 @@ run = "mise exec -- python3 -B tools/check-package.py"
 [tasks.check-minimum-python]
 description = "Run the tests and installed CLI check on Python 3.11"
 env = { MISE_PYTHON_VERSION = "{{ vars.minimum_python }}", MISE_ACTIVATE_AGGRESSIVE = "1" }
-run = [{ task = "test-python" }, { task = "check-package" }]
+run = "mise exec -- python3 -B tools/check-package.py --test-source"
 
 [tasks.check-supported-python]
 description = "Test both Python versions and install one verified wheel in both"
 run = [
   { task = "lint" },
   { task = "check-rust" },
-  { task = "test-python" },
   '''
 set -eu
 current_python="$(mise which python3)"
 export MISE_PYTHON_VERSION="{{ vars.minimum_python }}" MISE_ACTIVATE_AGGRESSIVE=1
-mise run test-python
-mise exec -- python3 -B tools/check-package.py --also-python "$current_python"
+mise exec -- python3 -B tools/check-package.py --test-source --also-python "$current_python"
 ''',
 ]
 

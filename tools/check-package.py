@@ -183,6 +183,9 @@ print(json.dumps(str(root)))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--also-python", type=Path, help="Install the same wheel on another Python")
+    parser.add_argument(
+        "--test-source", action="store_true", help="Run the source tests on each Python first"
+    )
     args = parser.parse_args()
     environment = {
         key: value
@@ -214,10 +217,25 @@ def main():
     if args.also_python is not None:
         interpreters.append(args.also_python.resolve(strict=True))
 
+    companion = build_companion(run)
+    if args.test_source:
+        source_environment = os.environ | {"VM_RUNNER_RECEIPT_BIN": str(companion)}
+        for interpreter in interpreters:
+            run(
+                interpreter,
+                "-B",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "tests",
+                cwd=ROOT,
+                run_environment=source_environment,
+            )
+
     with tempfile.TemporaryDirectory(prefix="vm-runner-package-") as directory:
         work = Path(directory)
         package = check_distribution(run, work, runtime_files)
-        companion = build_companion(run)
         for index, interpreter in enumerate(interpreters):
             check_installation(
                 run,
