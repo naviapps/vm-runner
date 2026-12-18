@@ -115,6 +115,45 @@ def _capture_file(path, destination, maximum_bytes, companion, *, label):
     return receipt
 
 
+def capture_gzip(path, destination, before):
+    """Capture a nonempty file and return its original and compressed digests.
+
+    Keep the input descriptor used to obtain ``before`` open through capture.
+    The destination must be a new absolute path in a private directory.
+    """
+    if not stat.S_ISREG(before.st_mode) or before.st_size <= 0:
+        raise ValueError("Expected a nonempty ordinary gzip input file")
+    identity = (
+        before.st_dev,
+        before.st_ino,
+        before.st_size,
+        *divmod(before.st_mtime_ns, 10**9),
+        *divmod(before.st_ctime_ns, 10**9),
+    )
+    result = _archive_tool().run(
+        [
+            "capture-gzip",
+            os.fspath(path),
+            os.fspath(destination),
+            str(before.st_size),
+            json.dumps(identity),
+        ],
+        failure="Cannot capture gzip file with the matching host vm-runner-receipt",
+    )
+    receipt = json.loads(result.stdout)
+    if (
+        not isinstance(receipt, dict)
+        or type(size := receipt.get("bytes")) is not int
+        or size != before.st_size
+        or not all(
+            isinstance(digest := receipt.get(field), str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+            for field in ("sha256", "gzipSha256")
+        )
+    ):
+        raise ValueError("Invalid gzip capture receipt")
+    return receipt
+
+
 @contextmanager
 def stage_tart_source_archive(path, *, expect_sha256=None):
     """Freeze a caller's TAR before validation and remove the sealed copy on exit."""

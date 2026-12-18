@@ -30,6 +30,7 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --prepare-source-git-pack-v1 mirror MIRROR REVISION SHA256 SIZE POLICY_JSON
        vm-runner-receipt --prepare-source-git-pack-v1 checkout CHECKOUT REVISION SHA256 SIZE POLICY_JSON [PROTECTED_DIRECTORY ...]
        vm-runner-receipt --validate-committed-git-tree-v1 REPOSITORY REVISION
+       vm-runner-receipt capture-gzip INPUT OUTPUT MAXIMUM_BYTES IDENTITY_JSON
        vm-runner-receipt restore-gzip INPUT OUTPUT SIZE SHA256
 
 Summarize one existing local VM lease receipt without consulting the runner.
@@ -179,6 +180,27 @@ fn workspace_limit(limit: &OsStr) -> Check<u64> {
 fn run() -> Check<()> {
     let mut arguments = std::env::args_os().skip(1).peekable();
     match arguments.peek().and_then(|argument| argument.to_str()) {
+        Some("capture-gzip") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [input, output, limit, identity] = args.as_slice() else {
+                return Err(
+                    "capture-gzip requires INPUT OUTPUT MAXIMUM_BYTES IDENTITY_JSON".into(),
+                );
+            };
+            let limit = limit
+                .to_str()
+                .and_then(|limit| limit.parse::<u64>().ok())
+                .filter(|limit| *limit > 0)
+                .ok_or("Expected a positive gzip input size limit")?;
+            let identity = identity
+                .to_str()
+                .and_then(|identity| serde_json::from_str(identity).ok())
+                .ok_or("Invalid gzip input identity")?;
+            let receipt =
+                archive::gzip::capture(Path::new(input), Path::new(output), limit, identity)?;
+            writeln!(io::stdout().lock(), "{receipt}")?;
+            return Ok(());
+        }
         Some("restore-gzip") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [input, output, size, sha256] = args.as_slice() else {

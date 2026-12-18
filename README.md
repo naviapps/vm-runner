@@ -62,6 +62,8 @@ Use `vm-runner-receipt restore-gzip INPUT OUTPUT SIZE SHA256` to restore an
 executable offline. Pass absolute paths without symbolic link components, an
 existing private output directory, and the expected expanded size and lowercase
 SHA-256. The command publishes a new file with mode `0700` after verification.
+Use [`vm_runner.local.capture_gzip`](docs/LOCAL-VERIFICATION.md#capture-a-standalone-gzip-file)
+to create a deterministic gzip file with a verified size and digests.
 
 ## Run an independent project
 

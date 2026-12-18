@@ -39,6 +39,8 @@ type Digests = HashMap<String, (u64, String)>;
 const MAXIMUM_SELECTED_ZIP_BYTES: usize = 4 * 1024 * 1024;
 const MAXIMUM_SELECTED_ZIP_NAMES: usize = 64;
 const MAXIMUM_SELECTED_ZIP_NAME_BYTES: usize = 16 * 1024;
+const INVALID_INPUT: &str = "Input capture requires a readable regular file, without a symlink";
+const CHANGED_INPUT: &str = "Input capture changed while reading";
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -77,7 +79,9 @@ fn new_private_file(directory: &File, name: impl AsRef<Path>) -> io::Result<File
     Ok(openat(directory, name.as_ref(), flags, Mode::RUSR | Mode::WUSR)?.into())
 }
 
-pub(super) fn file_identity(metadata: &Metadata) -> impl PartialEq {
+pub(super) type FileIdentity = (u64, u64, u64, i64, i64, i64, i64);
+
+pub(super) fn file_identity(metadata: &Metadata) -> FileIdentity {
     (
         metadata.dev(),
         metadata.ino(),
@@ -282,32 +286,40 @@ pub(super) fn capture_pins(
     Ok(member.before)
 }
 
-pub(super) fn capture_file(path: &Path, limit: u64, output: impl Write) -> Result<Value> {
-    const INVALID: &str = "Input capture requires a readable regular file, without a symlink";
-    const CHANGED: &str = "Input capture changed while reading";
-    let leaf = path.file_name().ok_or(INVALID)?;
+fn with_capture_file<T>(
+    path: &Path,
+    capture: impl FnOnce(&SourceMember<'_>) -> Result<T>,
+) -> Result<T> {
+    let leaf = path.file_name().ok_or(INVALID_INPUT)?;
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     // Allow a symlink to the containing directory, but never to the input file.
     let directory: File = open(parent, DIRECTORY_FLAGS - OFlags::NOFOLLOW, Mode::empty())
-        .map_err(|_| INVALID)?
+        .map_err(|_| INVALID_INPUT)?
         .into();
-    let member = SourceMember::open(&directory, Path::new(leaf)).map_err(|_| INVALID)?;
-    let (bytes, sha256) = member.capture(
-        output,
-        limit,
-        INVALID,
-        format!("Input capture exceeds --maximum-bytes={limit}"),
-        CHANGED,
-    )?;
+    let member = SourceMember::open(&directory, Path::new(leaf)).map_err(|_| INVALID_INPUT)?;
+    let result = capture(&member)?;
     let owned = directory.metadata()?;
-    let named = parent.metadata().map_err(|_| CHANGED)?;
+    let named = parent.metadata().map_err(|_| CHANGED_INPUT)?;
     if (owned.dev(), owned.ino()) != (named.dev(), named.ino()) {
-        return Err(CHANGED.into());
+        return Err(CHANGED_INPUT.into());
     }
-    Ok(json!({ "bytes": bytes, "sha256": sha256 }))
+    Ok(result)
+}
+
+pub(super) fn capture_file(path: &Path, limit: u64, output: impl Write) -> Result<Value> {
+    with_capture_file(path, |member| {
+        let (bytes, sha256) = member.capture(
+            output,
+            limit,
+            INVALID_INPUT,
+            format!("Input capture exceeds --maximum-bytes={limit}"),
+            CHANGED_INPUT,
+        )?;
+        Ok(json!({ "bytes": bytes, "sha256": sha256 }))
+    })
 }
 
 impl Kind {

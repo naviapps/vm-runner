@@ -1,10 +1,12 @@
 use flate2::{Compression, write::GzEncoder};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fs::{self, Permissions};
+use std::fs::{self, File, FileTimes, Metadata, Permissions};
 use std::io::Write;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::SystemTime;
 use tempfile::TempDir;
 
 struct Workspace {
@@ -52,6 +54,26 @@ fn restore(input: &Path, output: &Path, size: usize, digest: &str) -> Output {
         .arg(output)
         .arg(size.to_string())
         .arg(digest)
+        .output()
+        .unwrap()
+}
+
+fn capture(input: &Path, output: &Path, limit: u64, original: &Metadata) -> Output {
+    let identity = json!([
+        original.dev(),
+        original.ino(),
+        original.len(),
+        original.mtime(),
+        original.mtime_nsec(),
+        original.ctime(),
+        original.ctime_nsec(),
+    ]);
+    Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
+        .arg("capture-gzip")
+        .arg(input)
+        .arg(output)
+        .arg(limit.to_string())
+        .arg(identity.to_string())
         .output()
         .unwrap()
 }
@@ -198,6 +220,102 @@ fn concurrent_restorations_publish_only_once() {
         assert_ne!(first.status.success(), second.status.success());
     });
     assert_eq!(fs::read(&fixture.output).unwrap(), data);
+    assert_eq!(
+        fs::read_dir(fixture.output.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn captures_deterministically_and_restores_the_original_bytes() {
+    let fixture = Workspace::new(b"unused archive");
+    // Incompressible input spanning multiple buffers exercises the gzip expansion allowance.
+    let mut state = 1_u32;
+    let data: Vec<u8> = (0..320_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let mut compressed = Vec::new();
+    for index in 0..2 {
+        let input = fixture.root.join(format!("source-{index}"));
+        let output = fixture.output.with_file_name(format!("capture-{index}.gz"));
+        fs::write(&input, &data).unwrap();
+        let original = File::open(&input).unwrap();
+        let before = original.metadata().unwrap();
+        let result = capture(&input, &output, before.len(), &before);
+        assert!(result.status.success(), "{result:?}");
+        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let captured = fs::read(&output).unwrap();
+        assert_eq!(
+            receipt,
+            json!({ "bytes": data.len(), "sha256": digest(&data), "gzipSha256": digest(&captured) })
+        );
+        assert_eq!(&captured[..8], &[31, 139, 8, 0, 0, 0, 0, 0]);
+        assert_eq!(captured[9], 255);
+        assert_eq!(fs::metadata(&output).unwrap().mode() & 0o7777, 0o600);
+        if index == 0 {
+            assert!(
+                restore(&output, &fixture.output, data.len(), &digest(&data))
+                    .status
+                    .success()
+            );
+            assert_eq!(fs::read(&fixture.output).unwrap(), data);
+        }
+        compressed.push(captured);
+    }
+    assert_eq!(compressed[0], compressed[1]);
+}
+
+#[test]
+fn capture_checks_source_identity_and_never_replaces_an_existing_output() {
+    let data = b"expected input";
+    let fixture = Workspace::new(b"unused archive");
+    fs::write(&fixture.input, data).unwrap();
+    let original = File::open(&fixture.input).unwrap();
+    let before = original.metadata().unwrap();
+    let fail = |input, limit, identity| {
+        let result = capture(input, &fixture.output, limit, identity);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(result.stdout.is_empty());
+        fixture.assert_no_output();
+        String::from_utf8(result.stderr).unwrap()
+    };
+    fail(&fixture.input, before.len() - 1, &before);
+    let link = fixture.input.with_file_name("source-link");
+    symlink(&fixture.input, &link).unwrap();
+    fail(&link, before.len(), &before);
+    fail(fixture.input.parent().unwrap(), before.len(), &before);
+
+    original
+        .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+        .unwrap();
+    let error = fail(&fixture.input, before.len(), &before);
+    assert!(
+        error.contains("Input capture changed while reading"),
+        "{error}"
+    );
+    let same_inode = original.metadata().unwrap();
+
+    let replaced = fixture.input.with_file_name("replacement");
+    fs::write(&replaced, data).unwrap();
+    fs::rename(replaced, &fixture.input).unwrap();
+    let error = fail(&fixture.input, same_inode.len(), &same_inode);
+    assert!(
+        error.contains("Input capture changed while reading"),
+        "{error}"
+    );
+
+    let current = fs::metadata(&fixture.input).unwrap();
+    fs::write(&fixture.output, b"existing").unwrap();
+    let result = capture(&fixture.input, &fixture.output, current.len(), &current);
+    assert!(!result.status.success(), "{result:?}");
+    assert_eq!(fs::read(&fixture.output).unwrap(), b"existing");
     assert_eq!(
         fs::read_dir(fixture.output.parent().unwrap())
             .unwrap()

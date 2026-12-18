@@ -406,6 +406,24 @@ Collection and checkpoint failures cannot bypass VM cleanup. Unknown clone outco
 changed disk/process identities and failed cleanup remain explicit in the receipt
 for owner inspection. No automatic wildcard recovery or cache pruning is performed.
 
+### Capture a standalone gzip file
+
+Use `vm_runner.local.capture_gzip(path, destination, before)` for a nonempty
+file at an absolute path. Keep the descriptor used for `before = os.fstat(fd)`
+open until capture returns. The companion checks the original identity, reads
+exactly the declared bytes, and checks the file and path again before
+publishing a deterministic `0600` gzip file to a new absolute destination in a
+private directory without symbolic link components. The receipt contains the
+original `bytes` and `sha256` and the compressed `gzipSha256`.
+
+The `capture-gzip INPUT OUTPUT MAXIMUM_BYTES IDENTITY_JSON` command accepts
+the identity as a JSON array of device, inode, size, modification seconds and
+nanoseconds, and change seconds and nanoseconds. It writes the receipt to
+standard output.
+
+Use `vm-runner-receipt restore-gzip INPUT OUTPUT SIZE SHA256` to restore the
+executable offline with the original size and digest.
+
 ### Read one local receipt
 
 Install the standalone Rust verifier on macOS or Linux from the reviewed VM
