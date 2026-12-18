@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import signal
 import stat
 import subprocess
@@ -13,7 +14,7 @@ import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from .archive_tool import _archive_tool
+from .archive_tool import _ARCHIVE_PROTOCOL, _ARCHIVE_TOOL_HINT, _archive_tool_candidate
 from .job_identity import local_job_lease
 
 MAX_RECEIPT_BYTES = 1024 * 1024
@@ -134,15 +135,32 @@ def validate_local_receipt(host, name, receipt):
 
 def read_job_inventory(state_path, selection, *bounds):
     """Stream receipt snapshots from the companion without acquiring the execution lease."""
-    companion = _archive_tool()
+    companion = _archive_tool_candidate()
     diagnostic = selection == "diagnostic"
+    arguments = [
+        companion.path,
+        "--read-job-inventory-v1",
+        "--protocol",
+        Path(state_path),
+        selection,
+        *map(str, bounds),
+    ]
     with subprocess.Popen(
-        [companion.path, "--read-job-inventory-v1", Path(state_path), selection, *map(str, bounds)],
+        arguments,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) as process:
         try:
+            # The companion flushes the protocol before opening state. Bound this admission
+            # separately from scanning and leave the following receipt bytes in the pipe.
+            protocol = _ARCHIVE_PROTOCOL + b"\n"
+            with selectors.DefaultSelector() as ready:
+                ready.register(process.stdout, selectors.EVENT_READ)
+                if not ready.select(5):
+                    raise subprocess.TimeoutExpired(arguments, 5)
+            if process.stdout.read1(len(protocol)) != protocol:
+                raise ValueError(f"{_ARCHIVE_TOOL_HINT}: incompatible archive protocol")
             header = process.stdout.readline()
             if header:
                 jobs = Path(os.fsdecode(bytes(json.loads(header))))
@@ -170,15 +188,8 @@ def read_job_inventory(state_path, selection, *bounds):
                     elif diagnostic:
                         yield None
             stderr = process.stderr.read()
-            status = process.wait()
-            if (
-                status
-                and stderr.strip()
-                == b"vm-runner-receipt: Unrecognized argument --read-job-inventory-v1"
-            ):
-                raise ValueError("Install the matching host vm-runner-receipt to read job receipts")
             companion.require_success(
-                status, stderr, failure="Could not read job receipt inventory"
+                process.wait(), stderr, failure="Could not read job receipt inventory"
             )
             if not header:
                 raise ValueError("Missing job receipt inventory")

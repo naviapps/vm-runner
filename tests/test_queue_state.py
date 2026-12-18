@@ -249,6 +249,18 @@ class QueueStateTests(unittest.TestCase):
         self.host["state"] = str(self.root / "missing")
         self.assertEqual(self.observe(), {"status": "unknown", "target_receipts": [], "active": []})
 
+    def test_incompatible_inventory_companion_is_rejected(self):
+        self.action()
+        helper = self.root / "outdated-receipt"
+        helper.write_text("#!/bin/sh\nprintf '46\\n'\n", encoding="utf-8")
+        helper.chmod(0o700)
+        with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(helper)):
+            with self.assertRaisesRegex(ValueError, "incompatible archive protocol"):
+                list(state.read_job_inventory(self.state, "actions"))
+            self.assertEqual(
+                self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
+            )
+
     def test_one_inventory_keeps_valid_local_and_actions_evidence_with_a_broken_job(self):
         broken = self.local()
         broken.write_text("not JSON", encoding="utf-8")
@@ -256,12 +268,12 @@ class QueueStateTests(unittest.TestCase):
         self.action("action-first", state="running", outcome=None)
         self.local()
         with (
-            patch.object(state, "read_job_inventory", wraps=state.read_job_inventory) as snapshot,
+            patch.object(subprocess, "Popen", wraps=subprocess.Popen) as launch,
             patch.object(state, "_observed_process", return_value=OWNER["identity"]) as probe,
         ):
             result = self.observe()
         summary = {"job_id": 76, "state": "running", "outcome": None}
-        snapshot.assert_called_once()
+        launch.assert_called_once()
         self.assertEqual(result["status"], "unknown")
         self.assertEqual(result["target_receipts"], [summary])
         self.assertEqual(

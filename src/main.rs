@@ -20,6 +20,8 @@ use std::process::ExitCode;
 
 pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
+const HOST_ARCHIVE_PROTOCOL: &str = "47";
+
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
        vm-runner-receipt --list-selected-source-v1 ROOT SELECTION_SHA256
@@ -241,11 +243,16 @@ fn run() -> Check<()> {
             return Ok(());
         }
         Some("--read-job-inventory-v1") => {
-            return state_inventory::command(
-                arguments.skip(1),
-                io::stdin().lock(),
-                BufWriter::new(io::stdout().lock()),
-            );
+            arguments.next();
+            let mut output = BufWriter::new(io::stdout().lock());
+            if arguments
+                .next_if(|argument| argument == "--protocol")
+                .is_some()
+            {
+                writeln!(output, "{HOST_ARCHIVE_PROTOCOL}")?;
+                output.flush()?;
+            }
+            return state_inventory::command(arguments, io::stdin().lock(), output);
         }
         Some("capture-gzip") => {
             let args: Vec<_> = arguments.skip(1).collect();
@@ -331,7 +338,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("47");
+            println!("{HOST_ARCHIVE_PROTOCOL}");
             return Ok(());
         }
         Some("--stage-artifact-transfer-v2") => {

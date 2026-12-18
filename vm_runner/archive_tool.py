@@ -8,6 +8,9 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+_ARCHIVE_PROTOCOL = b"47"
+_ARCHIVE_TOOL_HINT = "Install the matching host vm-runner-receipt or set VM_RUNNER_RECEIPT_BIN"
+
 
 def _archive_tool_digest(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -41,25 +44,28 @@ class _ArchiveTool:
         return result
 
 
-def _archive_tool(*, timeout=5, protocol_cache=None):
+def _archive_tool_candidate():
     path = Path(
         os.environ.get("VM_RUNNER_RECEIPT_BIN", Path(sys.executable).with_name("vm-runner-receipt"))
     )
-    hint = "Install the matching host vm-runner-receipt or set VM_RUNNER_RECEIPT_BIN"
     if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-        raise ValueError(hint)
+        raise ValueError(_ARCHIVE_TOOL_HINT)
     path = path.resolve(strict=True)
-    helper = _ArchiveTool(path, _archive_tool_digest(path))
-    if protocol_cache is not None and helper in protocol_cache and os.access(path, os.X_OK):
+    return _ArchiveTool(path, _archive_tool_digest(path))
+
+
+def _archive_tool(*, timeout=5, protocol_cache=None):
+    helper = _archive_tool_candidate()
+    if protocol_cache is not None and helper in protocol_cache and os.access(helper.path, os.X_OK):
         return helper
     result = subprocess.run(
-        [path, "--tart-extractor-protocol"],
+        [helper.path, "--tart-extractor-protocol"],
         capture_output=True,
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"47":
-        raise ValueError(f"{hint}: incompatible archive protocol")
+    if result.returncode or result.stdout.strip() != _ARCHIVE_PROTOCOL:
+        raise ValueError(f"{_ARCHIVE_TOOL_HINT}: incompatible archive protocol")
     helper.verify()
     if protocol_cache is not None:
         protocol_cache.add(helper)
