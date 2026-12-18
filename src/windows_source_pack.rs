@@ -79,7 +79,7 @@ mod windows {
             return Ok(0);
         }
         if arguments == [OsStr::new("--setup-source-git-packs-windows-v1")] {
-            let result = windows_source_setup::run(io::stdin().lock())?;
+            let result = windows_source_setup::run()?;
             writeln!(io::stdout().lock(), "{}", serde_json::to_string(&result)?)?;
             return Ok(0);
         }
@@ -311,7 +311,7 @@ mod windows {
         Ok(())
     }
 
-    fn remaining(deadline: Instant) -> io::Result<Duration> {
+    pub(super) fn remaining(deadline: Instant) -> io::Result<Duration> {
         let time = deadline.saturating_duration_since(Instant::now());
         if time.is_zero() {
             return Err(io::Error::new(

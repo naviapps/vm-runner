@@ -5,7 +5,7 @@ use crate::archive_policy::UPLOAD_RECORD;
 use crate::archive_writer::MAXIMUM_BYTES;
 use crate::digest::hex_digest;
 use crate::source_git_pack::lower_hex;
-use crate::windows::{process_manifest, protect_git_processes, publish};
+use crate::windows::{process_manifest, protect_git_processes, publish, remaining};
 use crate::windows_artifacts::{self, Identity};
 use crate::windows_source_upload::{
     UploadRecord, open_regular, read_record, require_lease, write_record,
@@ -17,8 +17,10 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
 const REQUEST_BYTES: u64 = 16 * 1024;
 const SETUP_TIME: Duration = Duration::from_secs(90);
@@ -59,14 +61,19 @@ struct Completion {
     configuration_sha256: String,
 }
 
-pub(super) fn run(input: impl Read) -> Check<Value> {
+pub(super) fn run() -> Check<Value> {
+    let deadline = Instant::now() + SETUP_TIME;
+    start_setup_watchdog(deadline)?;
     let mut bytes = Vec::new();
-    input.take(REQUEST_BYTES + 1).read_to_end(&mut bytes)?;
+    io::stdin()
+        .lock()
+        .take(REQUEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > REQUEST_BYTES {
         return Err("Source setup request exceeds limit".into());
     }
     let request: Request = serde_json::from_slice(&bytes)?;
-    let state = request.setup(|git, source, digest, deadline, prepare| {
+    let state = request.setup(deadline, |git, source, digest, deadline, prepare| {
         protect_git_processes()?;
         process_manifest(git, source, digest, deadline, prepare)
     })?;
@@ -76,11 +83,24 @@ pub(super) fn run(input: impl Read) -> Check<Value> {
     })
 }
 
+fn start_setup_watchdog(deadline: Instant) -> io::Result<()> {
+    // This process serves one request. Keep the watchdog armed through the response write.
+    drop(thread::Builder::new().spawn(move || {
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        // SAFETY: The current-process pseudo-handle is valid and has terminate access.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+        std::process::abort();
+    })?);
+    Ok(())
+}
+
 impl Request {
     fn setup(
         &self,
+        deadline: Instant,
         process: impl FnOnce(&Path, &Path, &str, Instant, bool) -> Check<Vec<String>>,
     ) -> Check<State> {
+        remaining(deadline)?;
         if !(1..=MAXIMUM_BYTES).contains(&self.bytes)
             || [
                 &self.sha256,
@@ -129,7 +149,6 @@ impl Request {
             Some(complete)
         };
 
-        let deadline = Instant::now() + SETUP_TIME;
         let upload = UploadRecord {
             lease: self.lease.clone(),
             bytes: self.bytes,
@@ -170,9 +189,7 @@ impl Request {
             let mirror = file_origin(&source.join(format!("{index}.git")))?;
             writeln!(configuration, "[url \"{mirror}\"]\n insteadOf = {url}")?;
         }
-        if Instant::now() >= deadline {
-            return Err("Source pack setup exceeded its deadline".into());
-        }
+        remaining(deadline)?;
         let configuration = configuration.as_bytes();
         let completion = Completion {
             lease: upload.lease,

@@ -1,4 +1,4 @@
-use super::{Request, State};
+use super::{Request, SETUP_TIME, State, start_setup_watchdog};
 use crate::Check;
 use crate::digest::hex_digest;
 use crate::source_git_pack::configure_offline_git;
@@ -7,9 +7,13 @@ use crate::windows::{process_manifest, tests::fixture_git, tests::fixture_pack};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{self, Read};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -88,17 +92,54 @@ impl Fixture {
         manifest.into_iter().map(|entry| entry.revision).collect()
     }
 
+    fn setup(
+        &self,
+        process: impl FnOnce(&Path, &Path, &str, Instant, bool) -> Check<Vec<String>>,
+    ) -> Check<State> {
+        self.request.setup(Instant::now() + SETUP_TIME, process)
+    }
+
     fn verify(&self) -> Check<State> {
-        self.request
-            .setup(|git, source, digest, deadline, prepare| {
-                assert!(!prepare);
-                process_manifest(git, source, digest, deadline, prepare)
-            })
+        self.setup(|git, source, digest, deadline, prepare| {
+            assert!(!prepare);
+            process_manifest(git, source, digest, deadline, prepare)
+        })
     }
 }
 
 fn unexpected_git(_: &Path, _: &Path, _: &str, _: Instant, _: bool) -> Check<Vec<String>> {
     panic!("Source setup unexpectedly called Git")
+}
+
+#[test]
+fn setup_watchdog_terminates_a_blocked_read() {
+    const CHILD: &str = "VM_RUNNER_TEST_SOURCE_SETUP_WATCHDOG_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        start_setup_watchdog(Instant::now() + Duration::from_millis(100)).unwrap();
+        io::stdin().read_exact(&mut [0]).unwrap();
+        panic!("Source setup stdin unexpectedly became readable");
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            concat!(module_path!(), "::setup_watchdog_terminates_a_blocked_read")
+                .split_once("::")
+                .unwrap()
+                .1,
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _input = child.stdin.take().unwrap();
+    // SAFETY: The child owns the live process handle for the duration of the wait.
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), 10_000) } != WAIT_OBJECT_0 {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("Source setup watchdog did not terminate the blocked child");
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(1));
 }
 
 #[test]
@@ -108,20 +149,17 @@ fn partial_and_foreign_claims_never_move_the_workspace() {
     fs::create_dir(&control).unwrap();
     let temporary = control.join("owner.tmp");
     fs::write(&temporary, b"{").unwrap();
-    assert_eq!(
-        fixture.request.setup(unexpected_git).unwrap(),
-        State::Pending
-    );
+    assert_eq!(fixture.setup(unexpected_git).unwrap(), State::Pending);
     assert_eq!(fs::read(&temporary).unwrap(), b"{");
 
     let owner = control.join("owner.json");
     fs::write(&owner, b"{").unwrap();
-    assert!(fixture.request.setup(unexpected_git).is_err());
+    assert!(fixture.setup(unexpected_git).is_err());
     assert_eq!(fs::read(&owner).unwrap(), b"{");
     let mut foreign = serde_json::to_value(&fixture.request).unwrap();
     foreign["lease"] = json!("foreign");
     fs::write(&owner, serde_json::to_vec(&foreign).unwrap()).unwrap();
-    assert!(fixture.request.setup(unexpected_git).is_err());
+    assert!(fixture.setup(unexpected_git).is_err());
     assert!(fixture.request.workspace.is_dir());
     assert!(!fixture.sources().exists());
 }
@@ -130,7 +168,7 @@ fn partial_and_foreign_claims_never_move_the_workspace() {
 fn missing_manifest_digest_does_not_claim_the_workspace() {
     let mut fixture = Fixture::new();
     fixture.request.manifest_sha256.clear();
-    assert!(fixture.request.setup(unexpected_git).is_err());
+    assert!(fixture.setup(unexpected_git).is_err());
     assert!(fixture.request.workspace.is_dir());
     assert!(!fixture.control().exists());
     assert!(!fixture.sources().exists());
@@ -162,7 +200,7 @@ fn source_transfer_and_helper_records_must_match_exactly() {
             serde_json::to_vec(&changed).unwrap(),
         )
         .unwrap();
-        assert!(fixture.request.setup(unexpected_git).is_err(), "{marker}");
+        assert!(fixture.setup(unexpected_git).is_err(), "{marker}");
         assert!(fixture.request.workspace.is_dir(), "{marker}");
         assert!(!fixture.sources().exists(), "{marker}");
     }
@@ -178,16 +216,13 @@ fn failed_pack_preparation_retains_the_only_claim() {
     damaged[0] ^= 1;
     fs::write(staged, damaged).unwrap();
 
-    assert!(fixture.request.setup(process_manifest).is_err());
+    assert!(fixture.setup(process_manifest).is_err());
     assert!(fixture.control().join("owner.json").is_file());
     assert!(!fixture.control().join("complete.json").exists());
     assert!(!fixture.request.directory.join("gitconfig").exists());
     assert!(!fixture.sources().join("0.git").exists());
     fs::write(fixture.sources().join("0.pack"), original).unwrap();
-    assert_eq!(
-        fixture.request.setup(unexpected_git).unwrap(),
-        State::Pending
-    );
+    assert_eq!(fixture.setup(unexpected_git).unwrap(), State::Pending);
 }
 
 #[test]
@@ -201,13 +236,9 @@ fn completed_replay_verifies_pinned_mirrors_without_publishing_again() {
     assert_ne!(revisions[0], revisions[1]);
     assert_eq!(
         fixture
-            .request
             .setup(|git, source, digest, deadline, prepare| {
                 assert!(prepare);
-                assert_eq!(
-                    fixture.request.setup(unexpected_git).unwrap(),
-                    State::Pending
-                );
+                assert_eq!(fixture.setup(unexpected_git).unwrap(), State::Pending);
                 process_manifest(git, source, digest, deadline, prepare)
             })
             .unwrap(),
@@ -278,7 +309,7 @@ fn completed_replay_verifies_pinned_mirrors_without_publishing_again() {
     let mut changed: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
     changed["sha256"] = json!("d".repeat(64));
     fs::write(&upload, serde_json::to_vec(&changed).unwrap()).unwrap();
-    assert!(fixture.request.setup(unexpected_git).is_err());
+    assert!(fixture.setup(unexpected_git).is_err());
     fs::write(&upload, receipt).unwrap();
 
     let manifest = fixture.sources().join(MANIFEST);
@@ -289,7 +320,7 @@ fn completed_replay_verifies_pinned_mirrors_without_publishing_again() {
     assert!(fixture.verify().is_err());
     let expected = fixture.request.manifest_sha256.clone();
     fixture.request.manifest_sha256 = hex_digest(&Sha256::digest(&changed));
-    assert!(fixture.request.setup(unexpected_git).is_err());
+    assert!(fixture.setup(unexpected_git).is_err());
     fixture.request.manifest_sha256 = expected;
     fs::write(&manifest, original).unwrap();
 
