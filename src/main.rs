@@ -225,7 +225,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("35");
+            println!("36");
             return Ok(());
         }
         Some("--verify-artifact-transfer-v1") => {
@@ -582,11 +582,11 @@ fn run() -> Check<()> {
                 policy.as_bytes(),
             );
         }
-        Some("--write-local-source-zip-v2") => {
+        Some("--write-local-source-zip-v3") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [pending, limit, workspace, manifest, pin_limit] = args.as_slice() else {
                 return Err(
-                    "--write-local-source-zip-v2 requires ARCHIVE MAXIMUM_BYTES ROOT MANIFEST MAXIMUM_PIN_BYTES"
+                    "--write-local-source-zip-v3 requires ARCHIVE MAXIMUM_BYTES ROOT MANIFEST MAXIMUM_PIN_BYTES"
                         .into(),
                 );
             };
@@ -594,7 +594,7 @@ fn run() -> Check<()> {
                 .to_str()
                 .and_then(|value| value.parse::<u64>().ok())
                 .ok_or("Invalid source ZIP size limit")?;
-            let (receipt, pins) = archive::sources::write_local(
+            let receipt = archive::sources::write_local(
                 Path::new(pending),
                 limit,
                 Path::new(workspace),
@@ -604,10 +604,7 @@ fn run() -> Check<()> {
                 workspace_limit(pin_limit)?,
                 io::stdin().lock(),
             )?;
-            let mut output = BufWriter::new(io::stdout().lock());
-            writeln!(output, "{receipt}")?;
-            output.write_all(&pins)?;
-            output.flush()?;
+            writeln!(io::stdout().lock(), "{receipt}")?;
             return Ok(());
         }
         Some("--write-hosted-source-zip-v1") => {

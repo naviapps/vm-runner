@@ -432,9 +432,9 @@ pub(crate) fn write_local(
     manifest: &str,
     pin_limit: u64,
     input: impl Read,
-) -> Result<(Value, Vec<u8>)> {
+) -> Result<Value> {
     let mut pin_bytes = Vec::new();
-    capture_pins(workspace, manifest, pin_limit, &mut pin_bytes)?;
+    let pin_identity = capture_pins(workspace, manifest, pin_limit, &mut pin_bytes)?;
     let mut pins = pins::read(&pin_bytes, None)?;
     pins.sort_unstable_by(|left, right| left.url.cmp(&right.url));
     let origins: BTreeMap<String, Vec<u8>> = serde_json::from_reader(input)?;
@@ -469,7 +469,8 @@ pub(crate) fn write_local(
     let staged = capture_written_archive(&directory, name, &receipt, io::sink())?;
     require_directory_identity(staging, &directory)?;
     receipt["stagedIdentity"] = staged_identity(&staged)?;
-    Ok((receipt, pin_bytes))
+    receipt["pinIdentity"] = staged_identity(&pin_identity)?;
+    Ok(receipt)
 }
 
 fn invalid(error: zip::result::ZipError) -> String {

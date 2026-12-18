@@ -57,7 +57,7 @@ def _archive_tool(*, timeout=5, protocol_cache=None):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"35":
+    if result.returncode or result.stdout.strip() != b"36":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     if protocol_cache is not None:

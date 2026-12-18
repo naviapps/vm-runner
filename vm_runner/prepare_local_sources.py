@@ -10,7 +10,8 @@ from pathlib import Path
 from .archive_tool import _archive_tool
 from .artifacts import MAXIMUM_BYTES, staged_output
 from .local import _run_source_git
-from .sources import MAXIMUM_PIN_BYTES, SOURCE_ZIP_TIMEOUT, manifest_path, read_pins
+from .sources import MAXIMUM_PIN_BYTES, SOURCE_ZIP_TIMEOUT, manifest_path
+from .state import state_directory
 from .workspace_source import _identity
 
 
@@ -21,7 +22,7 @@ def _pack(workspace, local_repositories, pending, *, source_manifest, maximum_by
     output = _run_source_git(
         companion,
         [
-            "--write-local-source-zip-v2",
+            "--write-local-source-zip-v3",
             pending,
             str(limit),
             workspace,
@@ -32,10 +33,22 @@ def _pack(workspace, local_repositories, pending, *, source_manifest, maximum_by
         input=json.dumps(origins).encode(),
         failure="Cannot prepare the local source archive",
     )
-    receipt, _, pins = output.partition(b"\n")
-    if not 0 < len(pins) <= MAXIMUM_PIN_BYTES:
-        raise ValueError("Invalid local source archive receipt")
-    return json.loads(receipt), pins
+    return json.loads(output)
+
+
+def _require_pin_identity(workspace, manifest, expected):
+    """Recheck the pin path without reading its contents again or following links."""
+    changed = "Workspace pins changed while preparing offline sources"
+    try:
+        with ExitStack() as directories:
+            parent, _ = directories.enter_context(state_directory(None, workspace))
+            for part in manifest.parts[:-1]:
+                parent, _ = directories.enter_context(state_directory(parent, part))
+            info = os.stat(manifest.name, dir_fd=parent, follow_symlinks=False)
+    except (OSError, ValueError) as error:
+        raise ValueError(changed) from error
+    if list(_identity(info)) != expected:
+        raise ValueError(changed)
 
 
 def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=MAXIMUM_BYTES):
@@ -55,7 +68,6 @@ def prepare_windows(
     output directory must be private and the ZIP remains there for inspection.
     """
     from .local_windows import _source_guard, _VerifiedGitSources
-    from .state import state_directory
 
     output = output.parent.resolve(strict=True) / output.name
     with (
@@ -91,10 +103,10 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
     ):
         raise ValueError("Source archive output must be outside the workspace and dependencies")
     companion = _archive_tool()
-    source_manifest = manifest_path(os.fspath(source_manifest)).as_posix()
+    source_manifest = manifest_path(os.fspath(source_manifest))
     with ExitStack() as opened:
         with staged_output(output, prefix=".local-sources-") as pending:
-            receipt, pins = _pack(
+            receipt = _pack(
                 workspace,
                 local,
                 pending,
@@ -112,8 +124,8 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
             identity = _identity(initial)
             if receipt.pop("stagedIdentity", None) != list(identity):
                 raise ValueError("Source archive changed after writing")
-            if read_pins(workspace, source_manifest, companion=companion) != pins:
-                raise ValueError("Workspace pins changed while preparing offline sources")
+            companion.verify()
+            _require_pin_identity(workspace, source_manifest, receipt.pop("pinIdentity", None))
             if _identity(pending.lstat()) != identity:
                 raise ValueError("Source archive changed while preparing offline sources")
         yield receipt, stream, initial

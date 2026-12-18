@@ -235,7 +235,12 @@ impl<'a> SourceMember<'a> {
     }
 }
 
-pub(super) fn capture_pins(root: &Path, name: &str, limit: u64, output: impl Write) -> Result<()> {
+pub(super) fn capture_pins(
+    root: &Path,
+    name: &str,
+    limit: u64,
+    output: impl Write,
+) -> Result<Stat> {
     const INVALID: &str = "Source manifest must be a bounded regular file";
     let _ = exact_parts(name)?;
     let directory = open_directory(root).map_err(|_| INVALID)?;
@@ -247,7 +252,7 @@ pub(super) fn capture_pins(root: &Path, name: &str, limit: u64, output: impl Wri
         "Source manifest exceeds size limit",
         "Source manifest changed while reading",
     )?;
-    Ok(())
+    Ok(member.before)
 }
 
 pub(super) fn capture_file(path: &Path, limit: u64, output: impl Write) -> Result<Value> {

@@ -122,8 +122,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 self.workspace, repositories, self.output, source_manifest=self.source_manifest
             )
         self.assertEqual(
-            [call.args[0][1] for call in run.call_args_list],
-            ["--tart-extractor-protocol", "--capture-source-pins-v1"],
+            [call.args[0][1] for call in run.call_args_list], ["--tart-extractor-protocol"]
         )
         content = self.output.read_bytes()
         with zipfile.ZipFile(self.output) as packed:
@@ -304,7 +303,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         for rewrite in (False, True):
 
             def change_archive(workspace, repositories, pending, **options):
-                verified, pins = _pack(workspace, repositories, pending, **options)
+                verified = _pack(workspace, repositories, pending, **options)
                 original = pending.stat()
                 raw = pending.read_bytes()
                 with zipfile.ZipFile(pending) as packed:
@@ -316,7 +315,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                     raw = raw.replace(old, hashlib.sha256(changed).hexdigest().encode(), 1)
                 pending.write_bytes(raw)
                 os.utime(pending, ns=(original.st_atime_ns, original.st_mtime_ns))
-                return verified, pins
+                return verified
 
             with (
                 self.subTest(rewrite=rewrite),
@@ -431,7 +430,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         ):
             main(self.arguments(f"{self.tooling_url}={self.source}", f"{other_url}={other_source}"))
         source_git.assert_called_once()
-        self.assertEqual(source_git.call_args.args[0][1], "--write-local-source-zip-v2")
+        self.assertEqual(source_git.call_args.args[0][1], "--write-local-source-zip-v3")
         self.assertTrue(source_git.call_args.kwargs["kill_group_on_failure"])
         self.assertEqual(stdout.getvalue().strip(), str(self.output))
         self.assertEqual(self.git_metadata(), metadata)
@@ -485,9 +484,9 @@ class PrepareLocalSourcesTests(unittest.TestCase):
     def test_manifest_drift_leaves_no_output(self):
         def change_manifest(workspace, repositories, pending, **options):
             result = _pack(workspace, repositories, pending, **options)
-            self.pin.write_text(
-                json.dumps({"https://forge.example.test/team/updated.git": self.revision})
-            )
+            original = self.pin.stat()
+            self.pin.write_text(json.dumps({self.tooling_url: self.ancestor}))
+            os.utime(self.pin, ns=(original.st_atime_ns, original.st_mtime_ns))
             return result
 
         with (
@@ -498,6 +497,28 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             main(self.arguments(f"{self.tooling_url}={self.source}"))
         self.assertIn("Workspace pins changed", stderr.getvalue())
         self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.root.glob(".local-sources-*")))
+
+    def test_manifest_parent_cannot_be_replaced_with_a_link_to_the_same_pins(self):
+        def link_pins(workspace, repositories, pending, **options):
+            receipt = _pack(workspace, repositories, pending, **options)
+            real_directory = self.pin.parent.with_name("original")
+            self.pin.parent.rename(real_directory)
+            self.pin.parent.symlink_to(real_directory, target_is_directory=True)
+            return receipt
+
+        with (
+            patch("vm_runner.prepare_local_sources._pack", side_effect=link_pins),
+            self.assertRaisesRegex(ValueError, "Workspace pins changed"),
+        ):
+            prepare(
+                self.workspace,
+                {self.tooling_url: self.source},
+                self.output,
+                source_manifest=self.source_manifest,
+            )
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.root.glob(".local-sources-*")))
 
     def test_published_pack_keeps_its_fixed_commit_when_dependency_head_moves(self):
         previous_head = self.git(self.source, "rev-parse", "HEAD")
