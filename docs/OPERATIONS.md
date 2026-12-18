@@ -329,7 +329,7 @@ complete archive at a fresh path. Symlinks also reserve the destination. Project
 acceptance verifies the retained output separately.
 
 The Rust host companion writes and syncs each archive in a private staging
-directory. The controller checks its file identity before publishing it with
+directory. Publication checks the staged file's identity and retains it with
 mode `0600`.
 
 Tart streams TAR to the matching Rust host companion. It applies the same path
@@ -343,7 +343,9 @@ and hidden files, rejects reparse points and transfers bounded chunks. It clamps
 timestamps in the ZIP while preserving the originals and checks the 64 MiB
 uncompressed limit before packing. The matching Rust host companion writes and
 verifies the ZIP's exact length and SHA-256 in the same pass. The controller
-checks the collection deadline before publication. Keep build caches
+checks the collection deadline and helper identity before approving publication.
+The same companion checks that the staged file still matches and publishes it
+at a fresh path. Keep build caches
 outside the artifact directory. The guest helper runs under the job's lease.
 The ZIP comment binds the artifact and archive paths, and the archive hash
 covers all bytes including the final directory. A retry after a lost response

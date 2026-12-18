@@ -61,7 +61,7 @@ def staged_artifact_receipt(path, reply, limit, *, optional=False):
 
 
 def store_windows_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=None):
-    """Keep encoded Windows responses private until the companion verifies the ZIP."""
+    """Stream bounded Windows responses and approve publication of the verified ZIP."""
     timeout = "Windows artifact collection exceeded its deadline"
 
     def remaining():
@@ -77,18 +77,14 @@ def store_windows_chunks(path, chunks, *, size, digest, deadline=None, protocol_
         companion = _archive_tool(timeout=remaining(), protocol_cache=protocol_cache)
     except subprocess.TimeoutExpired as error:
         raise TimeoutError(timeout) from error
-    with staged_output(
-        path,
-        prefix=".artifact-",
-        conflict=RuntimeError("Refusing to replace an existing artifact"),
-    ) as staged:
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".artifact-") as staging:
         command = [
             companion.path,
-            "--stage-artifact-transfer-v2",
-            staged.parent.resolve(strict=True) / staged.name,
+            "--publish-windows-artifacts-v1",
+            Path(staging).resolve(strict=True),
+            path.name,
             str(size),
             digest,
-            "--windows-base64-frames",
         ]
         reader, writer = socket.socketpair()
         try:
@@ -98,41 +94,42 @@ def store_windows_chunks(path, chunks, *, size, digest, deadline=None, protocol_
                 with subprocess.Popen(
                     command,
                     stdin=reader,
-                    stdout=subprocess.PIPE,
+                    stdout=reader,
                     stderr=subprocess.PIPE,
                     start_new_session=True,
                 ) as process:
                     try:
                         reader.close()
-                        for chunk in chunks:
-                            writer.settimeout(remaining())
-                            try:
+                        try:
+                            for chunk in chunks:
+                                writer.settimeout(remaining())
                                 writer.sendall(len(chunk).to_bytes(8, "little") + chunk)
-                            except BrokenPipeError, ConnectionResetError:
-                                # Read the native diagnostic when it rejects the stream early.
-                                complete = False
-                                break
-                            except TimeoutError as error:
-                                raise TimeoutError(timeout) from error
-                        else:
-                            complete = True
+                            writer.settimeout(remaining())
+                            writer.sendall(bytes(8))
+                            ready = writer.recv(1) == b"\n"
+                            if ready:
+                                companion.verify()
+                                writer.settimeout(remaining())
+                                writer.sendall(b"\n")
+                        except BrokenPipeError, ConnectionResetError:
+                            # Read the native diagnostic when it rejects the stream early.
+                            ready = False
+                        except TimeoutError as error:
+                            raise TimeoutError(timeout) from error
                         writer.close()
-                        reply, stderr = process.communicate(timeout=remaining())
+                        # After approval, wait for the exclusive rename to finish.
+                        _, stderr = process.communicate(timeout=5 if ready else remaining())
                     except BaseException:
                         kill_process_group(process)
                         process.wait()
                         raise
-            companion.require_success(
-                process.returncode, stderr, failure="Guest artifact verification failed"
-            )
-            if not complete or staged_artifact_receipt(staged, reply, MAXIMUM_BYTES) != {
-                "bytes": size,
-                "sha256": digest,
-            }:
+            if not ready or process.returncode:
+                companion.require_success(
+                    process.returncode, stderr, failure="Guest artifact verification failed"
+                )
                 raise RuntimeError("Guest artifact size or checksum differs")
         except subprocess.TimeoutExpired as error:
             raise TimeoutError(timeout) from error
         except ValueError as error:
             raise RuntimeError(str(error)) from error
-        remaining()
     return {"path": str(path), "bytes": size, "sha256": digest}

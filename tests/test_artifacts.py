@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import os
+import socket
 import subprocess
 import sys
 import tarfile
@@ -363,6 +364,36 @@ class RetainedArtifactTests(unittest.TestCase):
             self.assertFalse(foreign.exists())
             self.assertEqual(list(Path(directory).iterdir()), [destination])
 
+    def test_windows_archive_rejects_replacement_while_waiting_for_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination = root / "artifacts.zip"
+            data = b"verified guest artifact"
+            receive = socket.socket.recv
+
+            def replace(connection, size):
+                ready = receive(connection, size)
+                self.assertEqual(ready, b"\n")
+                self.assertFalse(destination.exists())
+                (pending,) = root.glob(".artifact-*/pending")
+                substitute = pending.with_name("substitute")
+                substitute.write_bytes(b"x" * len(data))
+                substitute.chmod(0o600)
+                substitute.replace(pending)
+                return ready
+
+            with (
+                patch.object(socket.socket, "recv", replace),
+                self.assertRaisesRegex(RuntimeError, "changed before publication"),
+            ):
+                store_windows_chunks(
+                    destination,
+                    [base64.b64encode(data)],
+                    size=len(data),
+                    digest=hashlib.sha256(data).hexdigest(),
+                )
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_stalled_host_companion_is_reaped_at_the_transfer_deadline(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -371,7 +402,7 @@ class RetainedArtifactTests(unittest.TestCase):
                 "#!/bin/sh\n"
                 'if [ "$1" = --tart-extractor-protocol ]; then '
                 f"printf '{archive_tool._ARCHIVE_PROTOCOL.decode()}\\n'; exit; fi\n"
-                'touch "$(dirname "$2")/.vm-runner-output-stalled"\n'
+                'touch "$2/.vm-runner-output-stalled"\n'
                 "exec /bin/sleep 30\n"
             )
             executable.chmod(0o700)
@@ -382,7 +413,7 @@ class RetainedArtifactTests(unittest.TestCase):
             def spawn(command, **options):
                 nonlocal child, clock
                 process = start(command, **options)
-                if command[1] == "--stage-artifact-transfer-v2":
+                if command[1] == "--publish-windows-artifacts-v1":
                     child = process
                     clock = 0.9
                 return process

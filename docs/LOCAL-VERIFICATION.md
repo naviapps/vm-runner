@@ -653,10 +653,11 @@ Windows session methods:
   to reuse it for both source setup and artifact collection. ZIP creation,
   transport retries and 1 MiB chunk reads share one deadline. Pass an integer
   from 1 to 86400 seconds to override the default.
-  The collector verifies the ZIP against a 64 MiB limit and its SHA-256 before
-  publishing `artifacts.zip` on the host. It returns retained metadata, or null
-  for an empty output tree. Failed or late staging files are discarded and
-  existing retained output is never replaced.
+  The host companion verifies the ZIP against a 64 MiB limit and its SHA-256.
+  The controller approves publication before the deadline, and the same
+  companion rechecks the staged file before retaining `artifacts.zip` at a
+  fresh path. The collector returns retained metadata, or null for an empty
+  output tree. Failed or late staging files are discarded.
 
 Collection still runs after command failure or interruption once the private
 workspace exists; collection/checkpoint failures cannot bypass baseline cleanup.

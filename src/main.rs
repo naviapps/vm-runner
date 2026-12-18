@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
-const HOST_ARCHIVE_PROTOCOL: &str = "50";
+const HOST_ARCHIVE_PROTOCOL: &str = "51";
 
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
@@ -348,11 +348,12 @@ fn run() -> Check<()> {
             println!("{HOST_ARCHIVE_PROTOCOL}");
             return Ok(());
         }
-        Some("--stage-artifact-transfer-v2") => {
+        Some("--publish-windows-artifacts-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [pending, size, expected, mode @ ..] = args.as_slice() else {
+            let [staging, name, size, expected] = args.as_slice() else {
                 return Err(
-                    "--stage-artifact-transfer-v2 requires OUTPUT EXACT_BYTES SHA256 [--windows-base64-frames]".into(),
+                    "--publish-windows-artifacts-v1 requires STAGING NAME EXACT_BYTES SHA256"
+                        .into(),
                 );
             };
             let size = size
@@ -364,17 +365,14 @@ fn run() -> Check<()> {
                 .to_str()
                 .filter(|digest| receipt::lower_hex(digest, &[64]))
                 .ok_or("Unexpected Windows artifact collection checksum")?;
-            let input = io::stdin().lock();
-            let output = Path::new(pending);
-            let artifact = match mode {
-                [] => archive::stage_artifact_transfer(input, output, size, expected)?,
-                [mode] if mode == "--windows-base64-frames" => {
-                    archive::stage_windows_artifact_transfer(input, output, size, expected)?
-                }
-                _ => return Err("Invalid artifact transfer mode".into()),
-            };
-            writeln!(io::stdout().lock(), "{artifact}")?;
-            return Ok(());
+            return archive::publish_windows_artifacts(
+                io::stdin().lock(),
+                io::stdout().lock(),
+                Path::new(staging),
+                name,
+                size,
+                expected,
+            );
         }
         Some("--collect-tart-v3") => {
             let args: Vec<_> = arguments.skip(1).collect();

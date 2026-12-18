@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -928,13 +929,11 @@ class WindowsSessionTests(unittest.TestCase):
             )
 
         self.vm.collect_artifacts.side_effect = collect
-        with (
-            patch("vm_runner.local_windows.time.monotonic", return_value=10),
-            patch("vm_runner.artifacts.os.link", wraps=os.link) as link,
-        ):
+        with patch("vm_runner.local_windows.time.monotonic", return_value=10):
             result = self.session.collect_artifacts()
-        link.assert_called_once()
-        self.assertEqual(Path(result["path"]).read_bytes(), data)
+        retained = Path(result["path"])
+        self.assertEqual(retained.read_bytes(), data)
+        self.assertEqual(stat.S_IMODE(retained.stat().st_mode), 0o600)
         self.assertEqual(
             self.receipt["artifactArchive"]["sha256"], hashlib.sha256(data).hexdigest()
         )
@@ -1510,21 +1509,20 @@ class WindowsJobTests(unittest.TestCase):
                 return subprocess.CompletedProcess([], 0, stdout=base64.b64encode(data))
             return subprocess.CompletedProcess([], 0)
 
-        communicate = subprocess.Popen.communicate
+        receive = socket.socket.recv
 
-        def complete(process, *arguments, **options):
+        def expire(connection, size):
             nonlocal clock
-            result = communicate(process, *arguments, **options)
-            if process.args[1] == "--stage-artifact-transfer-v2":
-                self.assertEqual(process.returncode, 0)
-                clock = 15
-            return result
+            ready = receive(connection, size)
+            self.assertEqual(ready, b"\n")
+            clock = 15
+            return ready
 
         self.use_parallels_transport(powershell)
         operation = Mock(side_effect=lambda session: self.events.append("caller"))
         with (
             patch("vm_runner.local_windows.time.monotonic", side_effect=lambda: clock),
-            patch.object(subprocess.Popen, "communicate", complete),
+            patch.object(socket.socket, "recv", expire),
         ):
             directory, receipt = self.run_job(
                 operation, collect=lambda session: session.collect_artifacts(timeout=5)

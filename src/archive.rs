@@ -25,8 +25,8 @@ pub(super) use crate::digest::hex_digest;
 use crate::digest::{DigestReader, require_exact_end};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fstat, mkdirat, open, openat, readlinkat,
-    renameat_with, statat,
+    AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, mkdirat, open, openat,
+    readlinkat, renameat_with, statat,
 };
 use rustix::io::Errno;
 use rustix::process::RawUid;
@@ -716,65 +716,112 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
     })
 }
 
-pub(super) fn stage_artifact_transfer(
-    input: impl Read,
-    pending: &Path,
+pub(super) fn publish_windows_artifacts(
+    mut input: impl Read,
+    mut ready: impl Write,
+    staging: &Path,
+    name: &OsStr,
     size: u64,
     expected: &str,
-) -> Result<Value> {
-    stage_artifact(pending, |output| {
-        let mismatch = "Guest artifact size or checksum differs";
-        let mut content = DigestReader::new(input, size);
-        io::copy(&mut content, output)?;
-        let digest = content.finish_consumed().map_err(|_| mismatch)?;
-        if digest != expected {
-            return Err(mismatch.into());
-        }
-        Ok((size, digest))
-    })
+) -> Result<()> {
+    const CHANGED: &str = "Guest artifact changed before publication";
+    const PENDING: &str = "pending";
+    if Path::new(name).file_name() != Some(name) {
+        return Err("Expected an artifact destination filename".into());
+    }
+    let parent = staging.parent().ok_or(CHANGED)?;
+    let stage_name = staging.file_name().ok_or(CHANGED)?;
+    let destination = open_root(parent)?;
+    let original = fstat(&destination)?;
+    let stage = File::from(openat(
+        &destination,
+        stage_name,
+        DIRECTORY_FLAGS,
+        Mode::empty(),
+    )?);
+    let stage_info = fstat(&stage)?;
+    if stage_info.st_uid != rustix::process::geteuid().as_raw() || stage_info.st_mode & 0o077 != 0 {
+        return Err("Expected a private artifact staging directory".into());
+    }
+    let mut file = new_private_file(&stage, PENDING)?;
+    receive_windows_artifact(&mut input, &mut file, size, expected)?;
+    fchmod(&file, Mode::RUSR | Mode::WUSR)?;
+    file.sync_all()?;
+    let before = fstat(&file)?;
+    if before.st_uid != stage_info.st_uid
+        || before.st_nlink != 1
+        || before.st_mode & 0o7777 != 0o600
+        || u64::try_from(before.st_size)? != size
+    {
+        return Err(CHANGED.into());
+    }
+    let staged = fstat(&stage)?;
+
+    // The controller verifies its deadline and executable before approving publication.
+    ready.write_all(b"\n")?;
+    ready.flush()?;
+    let mut approval = [0];
+    if input.read(&mut approval)? != 1 || approval != *b"\n" || input.read(&mut [0])? != 0 {
+        return Err("Missing Windows artifact publication approval".into());
+    }
+    let current = fstat(open_root(parent)?)?;
+    if (original.st_dev, original.st_ino) != (current.st_dev, current.st_ino)
+        || (staged.st_uid, staged.st_mode) != (stage_info.st_uid, stage_info.st_mode)
+        || stat_identity(&statat(
+            &destination,
+            stage_name,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?) != stat_identity(&staged)
+        || stat_identity(&statat(&stage, PENDING, AtFlags::SYMLINK_NOFOLLOW)?)
+            != stat_identity(&before)
+    {
+        return Err(CHANGED.into());
+    }
+    match renameat_with(&stage, PENDING, &destination, name, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => Err("Refusing to replace an existing artifact".into()),
+        Err(error) => Err(error.into()),
+    }
 }
 
-pub(super) fn stage_windows_artifact_transfer(
+fn receive_windows_artifact(
     mut input: impl Read,
-    pending: &Path,
+    output: &mut File,
     size: u64,
     expected: &str,
-) -> Result<Value> {
+) -> Result<()> {
     const TRUNCATED: &str = "Guest artifact transfer truncated";
     const MISMATCH: &str = "Guest artifact size or checksum differs";
-    stage_artifact(pending, |output| {
-        let mut output = ArchiveStream::new(output, size, MISMATCH);
-        let mut remaining = size;
-        let mut encoded = Vec::new();
-        while remaining != 0 {
-            // Each response from the guest is one length-prefixed Base64 frame.
-            let mut frame_size = [0; 8];
-            input.read_exact(&mut frame_size).map_err(|_| TRUNCATED)?;
-            let frame_size = u64::from_le_bytes(frame_size);
-            let count = remaining.min(WINDOWS_ARTIFACT_CHUNK_BYTES);
-            if frame_size > count.div_ceil(3) * 4 {
-                return Err("Guest artifact exceeds encoded chunk size limit".into());
-            }
-            encoded.resize(usize::try_from(frame_size)?, 0);
-            input.read_exact(&mut encoded).map_err(|_| TRUNCATED)?;
-            let chunk = STANDARD
-                .decode(&encoded)
-                .map_err(|_| "Guest artifact contains invalid Base64")?;
-            if chunk.len() as u64 != count {
-                return Err(TRUNCATED.into());
-            }
-            output.write_all(&chunk)?;
-            remaining -= count;
+    let mut output = ArchiveStream::new(output, size, MISMATCH);
+    let mut remaining = size;
+    let mut encoded = Vec::new();
+    while remaining != 0 {
+        // Each response from the guest is one length-prefixed Base64 frame.
+        let mut frame_size = [0; 8];
+        input.read_exact(&mut frame_size).map_err(|_| TRUNCATED)?;
+        let frame_size = u64::from_le_bytes(frame_size);
+        let count = remaining.min(WINDOWS_ARTIFACT_CHUNK_BYTES);
+        if frame_size > count.div_ceil(3) * 4 {
+            return Err("Guest artifact exceeds encoded chunk size limit".into());
         }
-        if input.read(&mut [0])? != 0 {
-            return Err(MISMATCH.into());
+        encoded.resize(usize::try_from(frame_size)?, 0);
+        input.read_exact(&mut encoded).map_err(|_| TRUNCATED)?;
+        let chunk = STANDARD
+            .decode(&encoded)
+            .map_err(|_| "Guest artifact contains invalid Base64")?;
+        if chunk.len() as u64 != count {
+            return Err(TRUNCATED.into());
         }
-        let (size, digest) = output.finish()?;
-        if digest != expected {
-            return Err(MISMATCH.into());
-        }
-        Ok((size, digest))
-    })
+        output.write_all(&chunk)?;
+        remaining -= count;
+    }
+    let mut end = [0; 8];
+    input.read_exact(&mut end).map_err(|_| TRUNCATED)?;
+    let (_, digest) = output.finish()?;
+    if end != [0; 8] || digest != expected {
+        return Err(MISMATCH.into());
+    }
+    Ok(())
 }
 
 fn stage_artifact(

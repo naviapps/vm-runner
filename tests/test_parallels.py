@@ -1989,9 +1989,11 @@ class ParallelsTests(unittest.TestCase):
         with patch("subprocess.Popen", wraps=subprocess.Popen) as run:
             self.vm.collect_artifacts(directory, output, protocol_cache=cache)
         self.assertEqual(
-            [call.args[0][1] for call in run.call_args_list], ["--stage-artifact-transfer-v2"]
+            [call.args[0][1] for call in run.call_args_list], ["--publish-windows-artifacts-v1"]
         )
-        self.assertEqual(run.call_args.args[0][-1], "--windows-base64-frames")
+        self.assertEqual(
+            run.call_args.args[0][3:], [output.name, str(len(data)), json.loads(metadata)["sha256"]]
+        )
         self.assertEqual(output.read_bytes(), data)
         for call, offset in zip(
             self.vm.powershell.call_args_list[1:], (0, 1024 * 1024), strict=True
