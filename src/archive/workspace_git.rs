@@ -13,7 +13,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -46,6 +46,31 @@ pub(super) fn offline_query(
     operation: &str,
 ) -> Result<Vec<u8>> {
     run(rooted_command(root)?, args, input, operation, 30)
+}
+
+pub(super) fn offline_query_with_input(
+    root: &File,
+    args: &[&str],
+    write_input: impl FnOnce(ChildStdin) -> io::Result<()> + Send,
+    operation: &str,
+) -> Result<Vec<u8>> {
+    let mut child = rooted_command(root)?
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let input = child.stdin.take().expect("piped Git input");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || write_input(input));
+        let output = finish(child, deadline, operation);
+        let written = writer.join().map_err(|_| "Git input writer panicked")?;
+        output.and_then(|bytes| {
+            written?;
+            Ok(bytes)
+        })
+    })
 }
 
 fn rooted_command(root: &File) -> Result<Command> {

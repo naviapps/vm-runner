@@ -368,6 +368,12 @@ to restore a selected Git pack locally. Supply a seekable ordinary file at
 offset zero and a new mirror path inside a private directory owned by the
 caller. The Rust companion verifies the declared byte count and SHA-256 and
 publishes a shallow bare mirror of the exact commit after Git validation.
+For a sealed TAR, pass the descriptor held by `archive.open_verified()` and an
+ordinary file record from its member inventory to
+`vm_runner.local.restore_tart_source_git_pack(stream, member, mirror, revision, sha256, policy=policy)`.
+The companion reads only that byte range, verifies the installed pack and
+checks the committed tree against the supplied policy before publishing the
+private mirror. The result maps exact paths to their directory markers.
 
 An optional `prepare(session)` executes under the host lease before VM creation;
 returning `False` permits reuse of a caller-validated cache without booting a VM.

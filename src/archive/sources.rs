@@ -4,13 +4,13 @@ pub(crate) mod guest;
 mod pins;
 pub(crate) mod tart;
 
-use super::workspace_git::{fetch_source, offline_query};
+use super::workspace_git::{fetch_source, offline_query, offline_query_with_input};
 use super::writer::ZipWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file,
-    capture_pins, file_identity, hex_digest, invalid_source_zip, new_private_file, open_directory,
-    open_member, regular_zip_member, staged_identity, stat_identity, supported_zip_compression,
-    visit_windows_zip,
+    capture_pins, committed_git, file_identity, hex_digest, invalid_source_zip, new_private_file,
+    open_directory, open_member, regular_zip_member, staged_identity, stat_identity,
+    supported_zip_compression, visit_windows_zip,
 };
 use crate::receipt::lower_hex;
 use crate::source_git_pack::{self, BRANCH_REF};
@@ -29,6 +29,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -733,6 +734,84 @@ pub(crate) fn restore_git_pack(
     sha256: &str,
 ) -> Result<()> {
     let before = source_git_pack::check_input(&mut input, size, revision, sha256)?;
+    publish_restored_pack(mirror, |_, staged| {
+        restore_pack_in(staged, &input, &before, size, revision, sha256)
+    })
+}
+
+pub(crate) fn restore_tart_git_pack(
+    mirror: &Path,
+    archive: &File,
+    offset: u64,
+    size: u64,
+    revision: &str,
+    sha256: &str,
+    policy: &[u8],
+) -> Result<BTreeMap<String, bool>> {
+    source_git_pack::check_pin(revision, sha256)?;
+    let before = archive.metadata()?;
+    if !before.is_file()
+        || size == 0
+        || offset
+            .checked_add(size)
+            .is_none_or(|end| end > before.len())
+    {
+        return Err(
+            "Expected an ordinary Tart source archive with a bounded Git pack range".into(),
+        );
+    }
+    publish_restored_pack(mirror, |path, staged| {
+        let git = |args: &[&str], range: Option<(u64, u64)>| {
+            if let Some((offset, size)) = range {
+                offline_query_with_input(
+                    staged,
+                    args,
+                    |mut pipe| copy_pack_range(archive, offset, size, &mut pipe),
+                    "Offline source pack verification",
+                )
+            } else {
+                pack_query(staged)(args, None)
+            }
+        };
+        source_git_pack::install(
+            (offset, size),
+            size,
+            revision,
+            Some(sha256),
+            git,
+            || new_private_file(staged, "shallow"),
+            |path| open_member(staged, path),
+        )?;
+        require_directory_identity(path, staged)?;
+        let paths = committed_git::validate(path, revision, policy)?;
+        if file_identity(&archive.metadata()?) != file_identity(&before) {
+            return Err("Tart source archive changed during Git verification".into());
+        }
+        Ok(paths)
+    })
+}
+
+fn copy_pack_range(
+    archive: &File,
+    mut offset: u64,
+    mut size: u64,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let mut buffer = [0; 64 * 1024];
+    while size != 0 {
+        let count = size.min(buffer.len() as u64) as usize;
+        archive.read_exact_at(&mut buffer[..count], offset)?;
+        output.write_all(&buffer[..count])?;
+        offset += count as u64;
+        size -= count as u64;
+    }
+    Ok(())
+}
+
+fn publish_restored_pack<T>(
+    mirror: &Path,
+    restore: impl FnOnce(&Path, &File) -> Result<T>,
+) -> Result<T> {
     let parent = mirror
         .parent()
         .ok_or("Expected a source staging directory")?;
@@ -744,29 +823,23 @@ pub(crate) fn restore_git_pack(
     if name == staged_name.as_str() {
         staged_name.push('-');
     }
-    let staged = parent.join(&staged_name);
-    mkdirat(&directory, staged_name.as_str(), Mode::RWXU)?;
+    let stage = GitPackRepository::create(&directory, staged_name)?;
+    let staged = parent.join(&stage.name);
     let result = (|| {
-        let staged_directory = openat(
-            &directory,
-            staged_name.as_str(),
-            DIRECTORY_FLAGS,
-            Mode::empty(),
-        )?
-        .into();
-        restore_pack_in(&staged_directory, &input, &before, size, revision, sha256)?;
+        let restored = restore(&staged, &stage.directory)?;
         require_parent()?;
+        require_directory_identity(&staged, &stage.directory)?;
         renameat_with(
             &directory,
-            staged_name.as_str(),
+            stage.name.as_str(),
             &directory,
             name,
             RenameFlags::NOREPLACE,
         )?;
-        Ok(())
+        Ok(restored)
     })();
     if result.is_err() && require_parent().is_ok() {
-        fs::remove_dir_all(&staged)?;
+        stage.remove(parent, &directory)?;
     }
     result
 }

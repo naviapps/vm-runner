@@ -27,6 +27,7 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --install-tart-sources-v1 DIRECTORY EXACT_BYTES SHA256 < SOURCES_ZIP
        vm-runner-receipt --export-source-git-pack-v1 local ORIGIN_PATH DESTINATION REVISION
        vm-runner-receipt --export-source-git-pack-v1 github HTTPS_URL DESTINATION REVISION GH_EXECUTABLE
+       vm-runner-receipt --restore-tart-source-git-pack-v1 MIRROR REVISION SHA256 OFFSET SIZE POLICY_JSON < SOURCE_TAR
        vm-runner-receipt --prepare-source-git-pack-v1 mirror MIRROR REVISION SHA256 SIZE POLICY_JSON
        vm-runner-receipt --prepare-source-git-pack-v1 checkout CHECKOUT REVISION SHA256 SIZE POLICY_JSON [PROTECTED_DIRECTORY ...]
        vm-runner-receipt --validate-committed-git-tree-v1 REPOSITORY REVISION
@@ -308,7 +309,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("43");
+            println!("44");
             return Ok(());
         }
         Some("--stage-artifact-transfer-v2") => {
@@ -656,6 +657,37 @@ fn run() -> Check<()> {
                 revision,
                 sha256,
             );
+        }
+        Some("--restore-tart-source-git-pack-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [mirror, revision, sha256, offset, size, policy] = args.as_slice() else {
+                return Err(
+                    "--restore-tart-source-git-pack-v1 requires MIRROR REVISION SHA256 OFFSET SIZE POLICY_JSON".into(),
+                );
+            };
+            let parse_range =
+                |value: &OsStr| value.to_str().and_then(|value| value.parse::<u64>().ok());
+            let offset = parse_range(offset).ok_or("Invalid Tart source Git pack offset")?;
+            let size = parse_range(size).ok_or("Invalid Tart source Git pack size")?;
+            let revision = revision.to_str().ok_or("Invalid source pack revision")?;
+            let sha256 = sha256
+                .to_str()
+                .ok_or("Invalid source pack SHA-256 digest")?;
+            let policy = policy.to_str().ok_or("Invalid source tree policy")?;
+            let input = File::from(rustix::io::fcntl_dupfd_cloexec(io::stdin(), 0)?);
+            let paths = archive::sources::restore_tart_git_pack(
+                Path::new(mirror),
+                &input,
+                offset,
+                size,
+                revision,
+                sha256,
+                policy.as_bytes(),
+            )?;
+            let mut output = BufWriter::new(io::stdout().lock());
+            serde_json::to_writer(&mut output, &paths)?;
+            output.flush()?;
+            return Ok(());
         }
         Some("--prepare-source-git-pack-v1") => {
             use archive::sources::guest::{Destination, prepare};

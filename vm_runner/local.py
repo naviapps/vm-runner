@@ -357,6 +357,35 @@ def restore_source_git_pack(pack, mirror, revision, sha256, size):
     )
 
 
+def restore_tart_source_git_pack(archive, member, mirror, revision, sha256, *, policy):
+    """Restore a verified TAR member and admit its commit under the supplied tree policy."""
+    metadata = os.fstat(archive.fileno())
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or not _valid_tart_member(member, metadata.st_size)
+        or member["kind"] != "file"
+        or member["size"] == 0
+    ):
+        raise ValueError("Expected an ordinary Tart source archive with a bounded Git pack range")
+    if not isinstance(revision, str) or not isinstance(sha256, str):
+        raise ValueError("Source pack requires a full SHA-1 commit and lowercase SHA-256 digest")
+    restored = _archive_tool().run(
+        [
+            "--restore-tart-source-git-pack-v1",
+            os.fspath(mirror),
+            revision,
+            sha256,
+            str(member["offset"]),
+            str(member["size"]),
+            json.dumps(policy, ensure_ascii=False),
+        ],
+        stdin=archive,
+        timeout=240,
+        failure="Cannot restore Tart source Git pack",
+    )
+    return json.loads(restored.stdout)
+
+
 def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=(), include_members=False):
     """Write trees and named files, returning the exact archive and member identities."""
     output.flush()

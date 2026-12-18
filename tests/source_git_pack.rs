@@ -580,6 +580,94 @@ fn restores_an_exact_shallow_pack() {
 }
 
 #[test]
+fn restores_a_bounded_archive_pack_only_after_committed_tree_validation() {
+    let mut fixture = Fixture::new();
+    let mirror = fixture.staging.join("fixture.git");
+    fs::create_dir(fixture.repository.join("docs")).unwrap();
+    let mut state = 17u32;
+    let data: Vec<_> = (0..256 * 1024)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+        .collect();
+    fs::write(fixture.repository.join("docs/data"), data).unwrap();
+    fs::write(
+        fixture.repository.join("source.txt"),
+        b"new pinned source\n",
+    )
+    .unwrap();
+    fixture.commit();
+    let pack = fixture.pack("");
+    assert!(pack.len() > 65536);
+    let digest = sha256(&pack);
+    let prefix = b"previous TAR contents";
+    let archive = [prefix, pack.as_slice(), b"next TAR contents"].concat();
+    let mut input = fixture.stage(&archive);
+    let start = prefix.len() as u64;
+    let size = pack.len() as u64;
+    input.seek(SeekFrom::Start(5)).unwrap();
+    let policy = r#"{"label":"Fixture"}"#;
+    let restore = |start: u64, size: u64, revision: &str, digest: &str, policy: &str| {
+        Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
+            .arg("--restore-tart-source-git-pack-v1")
+            .arg(&mirror)
+            .args([
+                revision,
+                digest,
+                &start.to_string(),
+                &size.to_string(),
+                policy,
+            ])
+            .stdin(input.try_clone().unwrap())
+            .output()
+            .unwrap()
+    };
+    for (offset, size) in [(start, 0), (u64::MAX, 1), (start, archive.len() as u64)] {
+        rejected(
+            restore(offset, size, &fixture.revision, &digest, policy),
+            "bounded Git pack range",
+        );
+    }
+    rejected(
+        restore(start, size, &fixture.revision, &"0".repeat(64), policy),
+        "checksum changed",
+    );
+    rejected(
+        restore(start, size, &"a".repeat(40), &digest, policy),
+        "verification failed",
+    );
+    rejected(
+        restore(
+            start,
+            size,
+            &fixture.revision,
+            &digest,
+            r#"{"label":"Fixture","reservedRoots":["docs"]}"#,
+        ),
+        "Unsafe captured Fixture source path: docs/data",
+    );
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 0);
+
+    let output = restore(start, size, &fixture.revision, &digest, policy);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"docs": true, "docs/data": false, "source.txt": false}),
+    );
+    rejected(
+        restore(start, size, &fixture.revision, &digest, policy),
+        "exist",
+    );
+    assert_eq!(input.stream_position().unwrap(), 5);
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 1);
+    assert_eq!(
+        git(&mirror, &["rev-list", "HEAD"], b""),
+        format!("{}\n", fixture.revision).as_bytes()
+    );
+}
+
+#[test]
 fn rejects_wrong_or_invalid_pack_bytes_and_cleans_staging() {
     let fixture = Fixture::new();
     let pack = fixture.pack("");

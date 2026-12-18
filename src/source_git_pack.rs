@@ -41,15 +41,20 @@ pub(crate) fn check_input(
     revision: &str,
     sha256: &str,
 ) -> Check<Metadata> {
-    // Git interprets the null object ID as a request to delete the branch.
-    if !lower_hex(revision, 40) || revision == NULL_SHA1 || !lower_hex(sha256, 64) {
-        return Err("Source pack requires a full SHA-1 commit and lowercase SHA-256 digest".into());
-    }
+    check_pin(revision, sha256)?;
     let metadata = input.metadata()?;
     if size == 0 || !metadata.is_file() || metadata.len() != size || input.stream_position()? != 0 {
         return Err("Expected an unread ordinary source pack of the declared size".into());
     }
     Ok(metadata)
+}
+
+pub(crate) fn check_pin(revision: &str, sha256: &str) -> Check<()> {
+    // Git interprets the null object ID as a request to delete the branch.
+    if !lower_hex(revision, 40) || revision == NULL_SHA1 || !lower_hex(sha256, 64) {
+        return Err("Source pack requires a full SHA-1 commit and lowercase SHA-256 digest".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_digest(file: &File, size: u64, expected: &str) -> Check<()> {
@@ -59,7 +64,7 @@ pub(crate) fn verify_digest(file: &File, size: u64, expected: &str) -> Check<()>
     Ok(())
 }
 
-pub(crate) fn init(mut git: impl FnMut(&[&str], Option<File>) -> Check<Vec<u8>>) -> Check<()> {
+pub(crate) fn init<I>(mut git: impl FnMut(&[&str], Option<I>) -> Check<Vec<u8>>) -> Check<()> {
     git(
         &[
             "init",
@@ -74,8 +79,8 @@ pub(crate) fn init(mut git: impl FnMut(&[&str], Option<File>) -> Check<Vec<u8>>)
     Ok(())
 }
 
-pub(crate) fn check_objects(
-    mut git: impl FnMut(&[&str], Option<File>) -> Check<Vec<u8>>,
+pub(crate) fn check_objects<I>(
+    mut git: impl FnMut(&[&str], Option<I>) -> Check<Vec<u8>>,
 ) -> Check<()> {
     if !git(
         &[
@@ -94,12 +99,12 @@ pub(crate) fn check_objects(
     Ok(())
 }
 
-pub(crate) fn install(
-    input: File,
+pub(crate) fn install<I>(
+    input: I,
     size: u64,
     revision: &str,
     sha256: Option<&str>,
-    mut git: impl FnMut(&[&str], Option<File>) -> Check<Vec<u8>>,
+    mut git: impl FnMut(&[&str], Option<I>) -> Check<Vec<u8>>,
     create_shallow: impl FnOnce() -> io::Result<File>,
     open_installed: impl FnOnce(&str) -> io::Result<File>,
 ) -> Check<()> {
