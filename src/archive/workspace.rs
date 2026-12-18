@@ -78,7 +78,7 @@ struct Capture {
 
 enum ArchiveMembers<'a> {
     Tar(BTreeSet<&'a str>),
-    Zip(&'a [&'a str]),
+    Zip,
 }
 
 enum WorkspaceArchive<W: Write> {
@@ -489,7 +489,7 @@ fn parents(name: &str) -> impl Iterator<Item = &str> {
 fn check_links(files: &BTreeMap<String, CaptureRecord>) -> Result<BTreeSet<&str>> {
     let mut directories = BTreeSet::new();
     let mut links = BTreeMap::new();
-    let mut entries = 1; // The archive root.
+    let mut entries = 1; // The TAR root or the ZIP selection manifest.
     for (name, record) in files {
         entries += 1;
         for parent in parents(name) {
@@ -741,7 +741,7 @@ fn prepare_observed(
     let root = checked_root(source, request.root)?;
     let members = match kind {
         Kind::Tar => ArchiveMembers::Tar(directories),
-        Kind::Zip => ArchiveMembers::Zip(&omitted),
+        Kind::Zip => ArchiveMembers::Zip,
     };
     let (bytes, sha256, pin_bytes) = write(
         &root,
@@ -786,16 +786,16 @@ fn write(
     output: impl Write,
     limit: u64,
 ) -> Result<(u64, String, Vec<u8>)> {
-    let (kind, omitted): (Kind, &[&str]) = match &members {
-        ArchiveMembers::Tar(_) => (Kind::Tar, &[]),
-        ArchiveMembers::Zip(omitted) => (Kind::Zip, omitted),
+    let kind = match &members {
+        ArchiveMembers::Tar(_) => Kind::Tar,
+        ArchiveMembers::Zip => Kind::Zip,
     };
     let files = &capture.files;
     let mut paths = Paths::default();
     paths.add(SELECTION_NAME, false, kind)?;
     let mut expanded = selection.len() as u64;
     for (name, record) in files {
-        if omitted.binary_search(&name.as_str()).is_ok() {
+        if kind == Kind::Zip && record.member.link.is_some() {
             continue;
         }
         let mut parts = source_parts(name)?;
@@ -811,9 +811,6 @@ fn write(
             return Err("Source archive collides with a workspace ownership record".into());
         }
     }
-    if kind == Kind::Zip && files.len() - omitted.len() >= MAXIMUM_ZIP_ENTRIES {
-        return Err("Source archive has too many entries".into());
-    }
     if expanded > limit {
         return Err("Expanded source archive exceeds size limit".into());
     }
@@ -827,7 +824,7 @@ fn write(
             }
             WorkspaceArchive::Tar(archive)
         }
-        ArchiveMembers::Zip(_) => WorkspaceArchive::Zip(Box::new(ZipWriter::new(
+        ArchiveMembers::Zip => WorkspaceArchive::Zip(Box::new(ZipWriter::new(
             output,
             limit,
             "Source archive exceeds size limit",

@@ -43,11 +43,11 @@ fn workspace_rejects_same_bytes_replacement_during_streaming() {
             ..Capture::default()
         };
         let mut selection = Vec::new();
-        let (_, omitted) = select(&capture.files, kind, &mut selection).unwrap();
+        select(&capture.files, kind, &mut selection).unwrap();
         let directories = check_links(&capture.files).unwrap();
         let members = match kind {
             Kind::Tar => ArchiveMembers::Tar(directories),
-            Kind::Zip => ArchiveMembers::Zip(&omitted),
+            Kind::Zip => ArchiveMembers::Zip,
         };
         let error = write(
             &source,
