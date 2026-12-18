@@ -20,6 +20,7 @@ from tests._parallels_fixtures import (
 )
 from tests._receipt_fixture import receipt_binary
 from vm_runner import windows_input_desktop, windows_local_guest, windows_runner_guest
+from vm_runner.archive_tool import _archive_tool
 from vm_runner.local_windows import (
     SOURCE_CHUNK_BYTES,
     _source_guard,
@@ -1946,16 +1947,17 @@ class ParallelsTests(unittest.TestCase):
         root = Path(self.temporary.name).resolve()
         destination = root / "artifacts.zip"
         old_helper = root / "old-vm-runner-receipt"
-        old_helper.write_text("#!/bin/sh\nprintf '34\\n'\n")
-        old_helper.chmod(0o700)
         directory, _ = self.native_artifact_transfer()
         metadata = json.dumps({"bytes": 1, "sha256": "a" * 64}).encode()
         self.vm.powershell = Mock(return_value=Mock(stdout=metadata))
-        with (
-            patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(old_helper)),
-            self.assertRaisesRegex(ValueError, "incompatible archive protocol"),
-        ):
-            self.vm.collect_artifacts(directory, destination)
+        old_helper.write_text("#!/bin/sh\nprintf '37\\n'\n")
+        old_helper.chmod(0o700)
+        with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(old_helper)):
+            cache = set()
+            _archive_tool(protocol_cache=cache)
+            old_helper.write_text("#!/bin/sh\nprintf '34\\n'\n")
+            with self.assertRaisesRegex(ValueError, "incompatible archive protocol"):
+                self.vm.collect_artifacts(directory, destination, protocol_cache=cache)
         self.vm.powershell.assert_called_once()
         self.assertFalse(destination.exists())
         self.assertFalse(list(root.glob(".artifact-*")))
@@ -1974,7 +1976,13 @@ class ParallelsTests(unittest.TestCase):
             ]
         )
         output = Path(self.temporary.name) / "artifacts.zip"
-        self.vm.collect_artifacts(directory, output)
+        cache = set()
+        _archive_tool(protocol_cache=cache)
+        with patch("subprocess.run", wraps=subprocess.run) as run:
+            self.vm.collect_artifacts(directory, output, protocol_cache=cache)
+        self.assertEqual(
+            [call.args[0][1] for call in run.call_args_list], ["--verify-artifact-transfer-v1"]
+        )
         self.assertEqual(output.read_bytes(), data)
         output.unlink()
         self.vm.powershell = Mock(

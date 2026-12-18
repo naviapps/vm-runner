@@ -232,8 +232,9 @@ class WorkspaceTests(unittest.TestCase):
                             raise test.failure
                 return subprocess.CompletedProcess([], 0)
 
-            def collect_artifacts(self, work, path, *, deadline):
+            def collect_artifacts(self, work, path, *, deadline, protocol_cache):
                 test.events.append("collect")
+                test.artifact_protocol_cache = protocol_cache
                 test.assertEqual(work, self.receipt["workspaceAttempted"]["work"])
                 test.assertEqual(self.receipt["windowsHelper"]["lease"], self.receipt["lease"])
                 path.write_bytes(b"opaque fixture artifacts")
@@ -1306,6 +1307,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((directory / "artifacts.zip").read_bytes(), b"opaque fixture artifacts")
         payload = build_payload.call_args.args[1]
         build_payload.assert_called_once()
+        self.assertEqual(self.artifact_protocol_cache, {build_payload.call_args.args[-1]})
         self.assertFalse(any(call.args[0] is payload for call in file_digest.call_args_list))
         spec, options = self.argv[0]
         self.assertEqual(spec["argv"][0], r"C:\Tools\python\python.exe")

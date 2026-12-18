@@ -568,7 +568,7 @@ class WindowsSession:
         # Caller PowerShell has its own explicit environment/cwd/exit policy.
         return self._transport(script, timeout=timeout, **options)
 
-    def collect_artifacts(self, *, timeout=300):
+    def collect_artifacts(self, *, timeout=300, protocol_cache=None):
         if type(timeout) is not int or not 1 <= timeout <= 86400:
             raise ValueError("Windows artifact collection timeout must be 1..86400 seconds")
         destination = self.directory / "artifacts.zip"
@@ -577,7 +577,8 @@ class WindowsSession:
         if not self.vm.is_running():
             raise RuntimeError("Windows VM process ownership changed; refusing artifact collection")
         deadline = time.monotonic() + timeout
-        result = self.vm.collect_artifacts(self.work, destination, deadline=deadline)
+        options = {} if protocol_cache is None else {"protocol_cache": protocol_cache}
+        result = self.vm.collect_artifacts(self.work, destination, deadline=deadline, **options)
         if result is None:
             return None
         self.receipt["artifactArchive"] = {

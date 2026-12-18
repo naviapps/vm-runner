@@ -235,7 +235,8 @@ def verify_workspace(
         ExitStack() as resources,
     ):
         staging = Path(temporary)
-        companion = _archive_tool()
+        protocol_cache = set() if windows else None
+        companion = _archive_tool(protocol_cache=protocol_cache)
         input_file = staging / "command.stdin"
         command_input = (
             local._capture_file(
@@ -405,7 +406,7 @@ def verify_workspace(
 
         def collect(session):
             if windows:
-                session.collect_artifacts()
+                session.collect_artifacts(protocol_cache=protocol_cache)
             else:
                 local.collect_tart_directory(session, "artifacts", maximum_bytes=MAXIMUM_BYTES)
 

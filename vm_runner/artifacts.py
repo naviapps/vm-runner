@@ -38,7 +38,7 @@ def synced_artifact_output(path, *, permissions=0o666, readback=False):
         os.fsync(output.fileno())
 
 
-def store_chunks(path, chunks, *, size, digest, deadline=None):
+def store_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=None):
     """Keep a bounded, opaque transfer private until its full digest is verified."""
     timeout = "Windows artifact collection exceeded its deadline"
 
@@ -53,7 +53,7 @@ def store_chunks(path, chunks, *, size, digest, deadline=None):
     path = Path(path)
     mismatch = "Guest artifact size or checksum differs"
     try:
-        companion = _archive_tool(timeout=remaining())
+        companion = _archive_tool(timeout=remaining(), protocol_cache=protocol_cache)
     except subprocess.TimeoutExpired as error:
         raise TimeoutError(timeout) from error
     with staged_output(

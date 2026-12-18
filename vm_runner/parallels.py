@@ -1236,7 +1236,7 @@ class Parallels:
             directory, destination, deadline=time.monotonic() + ARTIFACT_RECOVERY_SECONDS
         )
 
-    def collect_artifacts(self, directory, destination, *, deadline=None):
+    def collect_artifacts(self, directory, destination, *, deadline=None, protocol_cache=None):
         job, lease, helper_digest = self._windows_helper_args(directory)
         archive = job / "artifacts.zip"
         script = _windows_helper_script(
@@ -1302,6 +1302,7 @@ class Parallels:
             size=size,
             digest=digest,
             deadline=deadline,
+            protocol_cache=protocol_cache,
         )
 
     def _observe_stopped(self, process):
