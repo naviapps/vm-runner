@@ -20,6 +20,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
 
+const MAX_CHUNKS_PER_REQUEST: u64 = 4;
+
 #[derive(Serialize)]
 pub(super) struct Archive {
     bytes: u64,
@@ -377,10 +379,18 @@ pub(super) fn archive(root: &Path, output: &Path, limit: u64) -> Check<Option<Ar
     Ok(Some(result))
 }
 
-pub(super) fn read_chunk(job: &Path, size: u64, offset: u64, mut output: impl Write) -> Check<()> {
+pub(super) fn read_chunks(
+    job: &Path,
+    size: u64,
+    mut offset: u64,
+    count: u64,
+    mut output: impl Write,
+) -> Check<()> {
     if !(1..=MAXIMUM_BYTES).contains(&size)
         || offset >= size
         || !offset.is_multiple_of(WINDOWS_ARTIFACT_CHUNK_BYTES)
+        || !(1..=MAX_CHUNKS_PER_REQUEST).contains(&count)
+        || count > (size - offset).div_ceil(WINDOWS_ARTIFACT_CHUNK_BYTES)
     {
         return Err("Invalid guest artifact chunk range".into());
     }
@@ -394,13 +404,21 @@ pub(super) fn read_chunk(job: &Path, size: u64, offset: u64, mut output: impl Wr
         return Err("Guest artifact archive size changed".into());
     }
     archive.seek(SeekFrom::Start(offset))?;
-    let count = (size - offset).min(WINDOWS_ARTIFACT_CHUNK_BYTES);
-    let mut data = vec![0; usize::try_from(count)?];
-    archive.read_exact(&mut data)?;
+    let chunk_bytes = usize::try_from((size - offset).min(WINDOWS_ARTIFACT_CHUNK_BYTES))?;
+    let mut buffer = vec![0; chunk_bytes + chunk_bytes.div_ceil(3) * 4 + 1];
+    let (data, encoded) = buffer.split_at_mut(chunk_bytes);
+    for _ in 0..count {
+        let bytes = (size - offset).min(WINDOWS_ARTIFACT_CHUNK_BYTES);
+        let data = &mut data[..usize::try_from(bytes)?];
+        archive.read_exact(data)?;
+        let length = STANDARD.encode_slice(data, encoded)?;
+        encoded[length] = b'\n';
+        output.write_all(&encoded[..=length])?;
+        offset += bytes;
+    }
     if Identity::read(&archive)? != before {
         return Err("Guest artifact archive changed during chunk read".into());
     }
-    output.write_all(STANDARD.encode(data).as_bytes())?;
     Ok(())
 }
 
@@ -409,38 +427,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_exact_base64_for_full_and_final_chunks() {
+    fn reads_bounded_batches_with_exact_base64_framing() {
         let job = tempfile::tempdir().unwrap();
         let archive = job.path().join("artifacts.zip");
         let chunk_bytes = WINDOWS_ARTIFACT_CHUNK_BYTES as usize;
-        let mut data = vec![0xa5; chunk_bytes];
+        let mut data: Vec<_> = (0..4)
+            .flat_map(|byte| std::iter::repeat_n(byte, chunk_bytes))
+            .collect();
         let tail = [0x00, 0xff, b'\n', 0x17];
         data.extend_from_slice(&tail);
         fs::write(&archive, &data).unwrap();
 
-        for offset in [0, chunk_bytes] {
+        for (offset, count) in [(0, 4), (3 * chunk_bytes, 2), (4 * chunk_bytes, 1)] {
             let mut reply = Vec::new();
-            read_chunk(job.path(), data.len() as u64, offset as u64, &mut reply).unwrap();
-            let raw = &data[offset..(offset + chunk_bytes).min(data.len())];
-            assert_eq!(reply, STANDARD.encode(raw).as_bytes());
+            read_chunks(
+                job.path(),
+                data.len() as u64,
+                offset as u64,
+                count as u64,
+                &mut reply,
+            )
+            .unwrap();
+            let mut expected = Vec::new();
+            for chunk in
+                data[offset..(offset + count * chunk_bytes).min(data.len())].chunks(chunk_bytes)
+            {
+                writeln!(expected, "{}", STANDARD.encode(chunk)).unwrap();
+            }
+            assert_eq!(reply, expected);
         }
 
-        for (size, offset) in [
-            (0, 0),
-            (MAXIMUM_BYTES + 1, 0),
-            (data.len() as u64, 1),
-            (data.len() as u64, 2 * WINDOWS_ARTIFACT_CHUNK_BYTES),
-            (data.len() as u64, u64::MAX),
+        let size = data.len() as u64;
+        for (size, offset, count) in [
+            (0, 0, 1),
+            (MAXIMUM_BYTES + 1, 0, 1),
+            (size, 0, 0),
+            (size, 0, 5),
+            (size, 0, u64::MAX),
+            (size, 1, 1),
+            (size, 4 * WINDOWS_ARTIFACT_CHUNK_BYTES, 2),
+            (size, 5 * WINDOWS_ARTIFACT_CHUNK_BYTES, 1),
+            (size, u64::MAX, 1),
         ] {
             let mut reply = Vec::new();
-            let error = read_chunk(job.path(), size, offset, &mut reply).unwrap_err();
+            let error = read_chunks(job.path(), size, offset, count, &mut reply).unwrap_err();
             assert_eq!(error.to_string(), "Invalid guest artifact chunk range");
             assert!(reply.is_empty());
         }
 
         fs::write(archive, &data[..chunk_bytes]).unwrap();
         let mut reply = Vec::new();
-        let error = read_chunk(job.path(), data.len() as u64, 0, &mut reply).unwrap_err();
+        let error = read_chunks(job.path(), size, 0, 1, &mut reply).unwrap_err();
         assert_eq!(error.to_string(), "Guest artifact archive size changed");
         assert!(reply.is_empty());
     }
@@ -472,7 +509,7 @@ mod tests {
         let alias = root.path().join("alias.zip");
         fs::hard_link(&archive, &alias).unwrap();
         let mut reply = Vec::new();
-        let error = read_chunk(&job, 1, 0, &mut reply).unwrap_err();
+        let error = read_chunks(&job, 1, 0, 1, &mut reply).unwrap_err();
         assert_eq!(
             error.to_string(),
             "Expected an ordinary guest artifact archive without links"
@@ -481,10 +518,13 @@ mod tests {
         fs::remove_file(alias).unwrap();
 
         let replacement = root.path().join("replacement");
-        read_chunk(
+        let data = vec![b'a'; WINDOWS_ARTIFACT_CHUNK_BYTES as usize + 1];
+        fs::write(&archive, &data).unwrap();
+        read_chunks(
             &job,
-            1,
+            data.len() as u64,
             0,
+            2,
             RenameDuringWrite {
                 directory: &directory,
                 replacement: &replacement,
@@ -494,7 +534,7 @@ mod tests {
         fs::rename(directory, &replacement).unwrap();
         assert_eq!(
             fs::read(replacement.join("job/artifacts.zip")).unwrap(),
-            b"a"
+            data
         );
     }
 
@@ -514,8 +554,8 @@ mod tests {
         assert_eq!(first.bytes, bytes.len() as u64);
         assert_eq!(first.sha256, hex_digest(&Sha256::digest(&bytes)));
         let mut reply = Vec::new();
-        read_chunk(job.path(), first.bytes, 0, &mut reply).unwrap();
-        assert_eq!(reply, STANDARD.encode(&bytes).as_bytes());
+        read_chunks(job.path(), first.bytes, 0, 1, &mut reply).unwrap();
+        assert_eq!(reply, format!("{}\n", STANDARD.encode(&bytes)).as_bytes());
         let mut zip = zip::ZipArchive::new(io::Cursor::new(&bytes)).unwrap();
         let mut contents = Vec::new();
         zip.by_name("result.txt")

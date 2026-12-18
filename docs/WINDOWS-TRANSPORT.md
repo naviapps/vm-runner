@@ -128,7 +128,7 @@ fails closed and the existing VM cleanup discards the transfer directories.
 VM Runner captures the pinned ARM64 executable on the host and installs those
 exact bytes in a private `.windows-helper` directory under the job's work root. The
 `windowsHelper` receipt records the job lease and executable SHA-256. It records
-protocol 9 only after the uploaded executable answers the native probe.
+protocol 10 only after the uploaded executable answers the native probe.
 A lost upload response permits inspection of the same files and lease. A partial
 or foreign installation requires baseline restoration.
 
@@ -137,10 +137,10 @@ operation. Local jobs with source upload alone capture the helper on first
 upload and install it after workspace initialization, within the upload
 deadline. Each Parallels helper request checks the exact job lease and pins the
 executable against writes and deletion while checking its SHA-256 and running
-the commands. One request can read up to four artifact ranges with the same
-verified helper. For each range, the helper pins the archive and its
-parent directories, checks the archive's size, and reads at most 1 MiB from
-the requested offset. The host checks the complete batch's Base64 line framing
+the command. One helper invocation reads up to four consecutive artifact ranges
+from an aligned offset and holds the archive and its parent directories open
+for the whole batch. The helper checks the archive's size and reads at most
+1 MiB per range. The host checks the complete batch's Base64 line framing
 before passing the individual lines to its matching Rust companion. The
 companion checks each chunk's exact length and the complete ZIP's size and
 digest as it stages the decoded bytes. A transport retry repeats the same batch.

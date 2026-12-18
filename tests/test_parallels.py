@@ -33,6 +33,7 @@ from vm_runner.parallels import (
     STOP_OBSERVATION_SECONDS,
     STOP_PROBE_SECONDS,
     WINDOWS_HELPER_DIRECTORY,
+    WINDOWS_HELPER_PROTOCOL,
     Parallels,
     WindowsRunner,
     WindowsSourceHelperError,
@@ -683,7 +684,7 @@ class ParallelsTests(unittest.TestCase):
         self.source_calls = []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
-        self.helper_protocol = b"9\r\n"
+        self.helper_protocol = f"{WINDOWS_HELPER_PROTOCOL}\r\n".encode()
         helper_path = Path(self.temporary.name) / SOURCE_PACK_HELPER
         self.vm.host.update(windows_source_helper_fixture(helper_path))
         self.helper = prepare_windows_source_helper(self.vm.host)
@@ -714,7 +715,7 @@ class ParallelsTests(unittest.TestCase):
             value = json.loads(options["input"])
             if WINDOWS_SOURCE_SETUP in script:
                 self.source_calls.append(("setup", value, options))
-                self.assertEqual(self.receipt["windowsHelper"]["protocol"], 9)
+                self.assertEqual(self.receipt["windowsHelper"]["protocol"], WINDOWS_HELPER_PROTOCOL)
                 self.assertIn("Get-FileHash -InputStream $f", script)
                 self.assertIn(self.helper.sha256, script)
                 self.assertIn(lease, script)
@@ -860,7 +861,7 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(transfer["setupTransportRetries"], 1)
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 9)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], WINDOWS_HELPER_PROTOCOL)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
         actions = [call[0] for call in self.source_calls]
         self.assertEqual(actions.count("initialize"), 1)
@@ -920,13 +921,13 @@ class ParallelsTests(unittest.TestCase):
         transfer = self.receipt["sourceTransfer"]
         self.assertTrue(self.receipt["windowsHelperAcknowledgmentRecovered"])
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 9)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], WINDOWS_HELPER_PROTOCOL)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
 
     def test_old_source_helper_protocol_does_not_start_source_setup(self):
         self.source_archive(install_helper=False)
-        self.helper_protocol = b"8\r\n"
-        with self.assertRaisesRegex(ValueError, "must support protocol 9"):
+        self.helper_protocol = b"9\r\n"
+        with self.assertRaisesRegex(ValueError, f"must support protocol {WINDOWS_HELPER_PROTOCOL}"):
             self.vm.install_windows_helper(self.runner_directory, self.helper)
         self.assertNotIn("sourceTransfer", self.receipt)
         self.assertNotIn("protocol", self.receipt["windowsHelper"])
@@ -1823,7 +1824,11 @@ class ParallelsTests(unittest.TestCase):
         self.profile["work_root"] = r"C:\CI worker's jobs"
         directory, lease = self.bind_windows_job()
         digest = self.vm.host["windows_source_helper_sha256"] = "a" * 64
-        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 9}
+        helper = self.receipt["windowsHelper"] = {
+            "lease": lease,
+            "sha256": digest,
+            "protocol": WINDOWS_HELPER_PROTOCOL,
+        }
         return directory, helper
 
     def test_artifact_only_recovery_retries_the_same_verified_native_collection(self):
@@ -1858,8 +1863,8 @@ class ParallelsTests(unittest.TestCase):
             script,
         )
         self.assertIn(
-            rf"'--read-artifact-chunk-windows-v1' 'C:\CI worker''s jobs\{self.vm.name}'"
-            f" '{len(data)}' '0'",
+            rf"'--read-artifact-chunks-windows-v1' 'C:\CI worker''s jobs\{self.vm.name}'"
+            f" '{len(data)}' '0' '1'",
             chunk.args[0],
         )
         self.assertIn(helper["lease"], chunk.args[0])
@@ -1896,6 +1901,7 @@ class ParallelsTests(unittest.TestCase):
             {"protocol": 3},
             {"protocol": 4},
             {"protocol": 8},
+            {"protocol": 9},
             {"protocol": None},
         ):
             with (
@@ -1990,12 +1996,12 @@ class ParallelsTests(unittest.TestCase):
             job = directory.replace("'", "''")
             script = call.args[0]
             self.assertEqual(script.count("Get-FileHash -InputStream $f"), 1)
-            self.assertEqual(script.count("'--read-artifact-chunk-windows-v1'"), len(offsets))
-            for offset in offsets:
-                self.assertIn(
-                    f"'--read-artifact-chunk-windows-v1' '{job}' '{len(data)}' '{offset * TRANSFER_BYTES}'",
-                    script,
-                )
+            self.assertEqual(script.count("'--read-artifact-chunks-windows-v1'"), 1)
+            self.assertIn(
+                f"'--read-artifact-chunks-windows-v1' '{job}' '{len(data)}'"
+                f" '{offsets[0] * TRANSFER_BYTES}' '{len(offsets)}'",
+                script,
+            )
         output.unlink()
         # Reject a missing terminator, extra data, or misplaced delimiter before another request.
         for invalid in (batch[:-1], batch + b"\n", batch.replace(b"\n", b"", 1) + b"\n"):
@@ -2086,7 +2092,10 @@ class ParallelsTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), data)
         calls = self.vm.powershell.call_args_list
         self.assertEqual(calls[1].args, calls[2].args)
-        self.assertEqual(calls[1].args[0].count("'--read-artifact-chunk-windows-v1'"), 2)
+        command = "'--read-artifact-chunks-windows-v1'"
+        script = calls[1].args[0]
+        self.assertEqual(script.count(command), 1)
+        self.assertIn(f"'{len(data)}' '0' '2'", script)
         self.assertNotIn(first_frame, self.vm.log.getvalue())
 
     def test_artifact_failure_logs_diagnostics_without_encoded_contents(self):

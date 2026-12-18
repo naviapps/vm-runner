@@ -33,7 +33,7 @@ from vm_runner import (
 from vm_runner.artifacts import TRANSFER_BYTES, store_windows_chunks
 from vm_runner.config import load
 from vm_runner.local_windows import WindowsSession
-from vm_runner.parallels import Parallels
+from vm_runner.parallels import WINDOWS_HELPER_PROTOCOL, Parallels
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease
 
 VM_ID = "12345678-1234-1234-1234-123456789abc"
@@ -1336,7 +1336,7 @@ class WindowsJobTests(unittest.TestCase):
             receipt["windowsHelper"] = {
                 "lease": receipt["lease"],
                 "sha256": helper.sha256,
-                "protocol": 9,
+                "protocol": WINDOWS_HELPER_PROTOCOL,
             }
 
         self.vm.install_windows_helper.side_effect = install_windows_helper
@@ -1461,7 +1461,7 @@ class WindowsJobTests(unittest.TestCase):
         def powershell(script, **options):
             if "--source-pack-protocol" in script:
                 self.events.append("handshake")
-                return subprocess.CompletedProcess([], 0, stdout=b"8")
+                return subprocess.CompletedProcess([], 0, stdout=b"9")
             return subprocess.CompletedProcess([], 0)
 
         self.use_parallels_transport(powershell)
@@ -1496,7 +1496,9 @@ class WindowsJobTests(unittest.TestCase):
                     base64.b64decode(options["input"], validate=True),
                     Path(self.host["windows_source_helper"]).read_bytes(),
                 )
-                return subprocess.CompletedProcess([], 0, stdout=b"9")
+                return subprocess.CompletedProcess(
+                    [], 0, stdout=str(WINDOWS_HELPER_PROTOCOL).encode()
+                )
             if "--archive-artifacts-windows-v1" in script:
                 self.events.append("transfer")
                 self.assertEqual(options["deadline"], 15)
@@ -1505,7 +1507,7 @@ class WindowsJobTests(unittest.TestCase):
                 return subprocess.CompletedProcess(
                     [], 0, stdout=json.dumps({"bytes": len(data), "sha256": digest}).encode()
                 )
-            if "--read-artifact-chunk-windows-v1" in script:
+            if "--read-artifact-chunks-windows-v1" in script:
                 return subprocess.CompletedProcess([], 0, stdout=base64.b64encode(data) + b"\n")
             return subprocess.CompletedProcess([], 0)
 

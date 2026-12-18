@@ -44,7 +44,7 @@ STOP_PROBE_SECONDS = 15
 SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
 SOURCE_PACK_HELPER = "vm-runner-source-pack.exe"
 WINDOWS_HELPER_DIRECTORY = ".windows-helper"
-WINDOWS_HELPER_PROTOCOL = 9
+WINDOWS_HELPER_PROTOCOL = 10
 
 
 class WindowsSourceHelperError(ValueError):
@@ -1279,14 +1279,13 @@ class Parallels:
 
         def chunks():
             for offsets in batched(range(0, size, TRANSFER_BYTES), ARTIFACT_CHUNKS_PER_REQUEST):
-                commands = (
-                    _windows_helper_command("--read-artifact-chunk-windows-v1", job, size, offset)
-                    for offset in offsets
+                command = _windows_helper_command(
+                    "--read-artifact-chunks-windows-v1", job, size, offsets[0], len(offsets)
                 )
-                # Reuse one verified helper handle and return one LF-terminated line per range.
-                script = ";".join(
-                    f"$chunk=$({command});[Console]::Out.Write($chunk);[Console]::Out.Write([char]10)"
-                    for command in commands
+                # PowerShell reads native output as strings. Preserve LF framing on the wire.
+                script = (
+                    f"$chunks=@({command});foreach($chunk in $chunks)"
+                    "{[Console]::Out.Write($chunk);[Console]::Out.Write([char]10)}"
                 )
                 response = execute(_windows_helper_script(job, lease, helper_digest, script))
                 lengths = [

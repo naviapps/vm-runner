@@ -24,7 +24,7 @@ from tests._git_fixtures import git as fixture_git
 from tests._parallels_fixtures import windows_source_helper_fixture
 from tests._receipt_fixture import receipt_binary
 from vm_runner import local, workspace
-from vm_runner.parallels import Parallels
+from vm_runner.parallels import WINDOWS_HELPER_PROTOCOL, Parallels
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, LeaseBusy
 
 
@@ -145,7 +145,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.receipt["windowsHelper"] = {
                     "lease": self.receipt["lease"],
                     "sha256": helper.sha256,
-                    "protocol": 9,
+                    "protocol": WINDOWS_HELPER_PROTOCOL,
                 }
 
             def install_sources(
@@ -1336,7 +1336,7 @@ class WorkspaceTests(unittest.TestCase):
             {
                 "lease": receipt["lease"],
                 "sha256": self.config["host"]["windows_source_helper_sha256"],
-                "protocol": 9,
+                "protocol": WINDOWS_HELPER_PROTOCOL,
             },
         )
         self.assertEqual((directory / "artifacts.zip").read_bytes(), b"opaque fixture artifacts")
