@@ -44,7 +44,7 @@ type Digests = HashMap<String, (u64, String)>;
 
 const INVALID_INPUT: &str = "Input capture requires a readable regular file, without a symlink";
 const CHANGED_INPUT: &str = "Input capture changed while reading";
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+pub(super) const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
@@ -96,7 +96,7 @@ pub(super) fn file_identity(metadata: &Metadata) -> FileIdentity {
     )
 }
 
-fn stat_identity(stat: &Stat) -> impl PartialEq {
+pub(super) fn stat_identity(stat: &Stat) -> impl PartialEq {
     (
         stat.st_dev,
         stat.st_ino,

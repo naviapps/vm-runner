@@ -18,7 +18,7 @@ Install only the host tools for the jobs you will run:
 | Checkout and checks                          | Git and `mise` for Python and check tools.   |
 | Actions management and private source export | Authenticated `gh`.                          |
 | macOS workers                                | Native Tart on Apple Silicon.                |
-| Local workspace runs and artifact collection | [`vm-runner-receipt`](../README.md#install). |
+| Receipt discovery and transfers              | [`vm-runner-receipt`](../README.md#install). |
 | Windows workers                              | Parallels Desktop and `prlctl`.              |
 
 Set `host.tart` to the native [Tart executable](https://github.com/openai/tart/releases/tag/2.41.1).
@@ -218,9 +218,9 @@ Recovered jobs are failures. A live owner retains its lease, and a pending
 Actions receipt requires the CI service. If a prior version left a
 `local-job.json` entry, finish its recovery with that version before upgrading.
 Recovery checks disk identity and PID/start-time/command identity before stopping
-anything. Recovery and queue diagnostics read receipts from the private jobs
-directory and reject linked, replaced or conflicting records. Actions recovery
-checks all pending receipts before it begins cleanup.
+anything. The matching host `vm-runner-receipt` reads the private jobs directory for
+recovery and queue diagnostics and rejects linked, replaced or conflicting records.
+Actions recovery checks all pending receipts before it begins cleanup.
 An unverified partial clone or changed identity needs inspection. Keep one state
 directory per host.
 If GitHub identity verification fails, recovery still cleans up its verified
@@ -251,7 +251,8 @@ automatically.
 ### Diagnose a queued run
 
 For a run that appears stuck in the queue, use the read-only diagnostic from the
-reviewed VM Runner checkout root, with that checkout's Python environment:
+reviewed VM Runner checkout root, with that checkout's Python environment and
+[matching host companion](../README.md#install).
 
 ```sh
 python3 -B -m tools.queue_status --config local.toml OWNER/REPO RUN_ID

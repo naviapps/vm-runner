@@ -3,12 +3,15 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from tests._receipt_fixture import receipt_binary
 from vm_runner.state import unfinished_action_receipts, write_json
 
 
 class ActionInventoryTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary())))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
@@ -30,6 +33,14 @@ class ActionInventoryTests(unittest.TestCase):
     def test_fresh_state_has_no_jobs(self):
         self.assertEqual(list(unfinished_action_receipts(self.root)), [])
         self.assertFalse((self.root / "jobs").exists())
+
+    def test_final_state_component_must_be_a_directory(self):
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        alias = self.root / "state-alias"
+        alias.symlink_to(state, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "ordinary local host state directory"):
+            unfinished_action_receipts(alias)
 
     def test_large_receipts_are_recoverable_in_job_order(self):
         last = self.receipt(self.root, 3)

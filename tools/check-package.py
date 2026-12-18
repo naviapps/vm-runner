@@ -170,6 +170,15 @@ print(json.dumps(str(root)))
     )
     assert json.loads(checked) == {"repositories": [], "profiles": []}
     assert not (work / "state").exists(), "Config-only preflight wrote host state"
+    job = work / "state/jobs/fixture-job"
+    job.mkdir(mode=0o700, parents=True)
+    finished = job / "receipt.json"
+    finished.write_text('{"name":"fixture-job","state":"finished"}\n', encoding="utf-8")
+    finished.chmod(0o600)
+    run(
+        command, "--config", config, "recover", cwd=first_use, run_environment=first_use_environment
+    )
+    assert json.loads(finished.read_bytes())["state"] == "finished"
     agent = plistlib.loads(run(command, "--config", config, "launch-agent", cwd=work, capture=True))
     assert agent["Label"] == "com.example.vm-runner"
     assert agent["ProgramArguments"][0] == str(python)

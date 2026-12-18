@@ -54,15 +54,19 @@ fn canonical_uuid(value: &str) -> bool {
         .eq([8, 4, 4, 4, 12])
 }
 
-fn local_job_lease(name: &str) -> Option<&str> {
+pub(crate) fn valid_vm_name(name: &str) -> bool {
     let bytes = name.as_bytes();
-    if !(36..=128).contains(&bytes.len())
-        || !bytes[0].is_ascii_alphanumeric()
-        || name.contains("..")
-        || !bytes
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && !name.contains("..")
+        && bytes
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-    {
+}
+
+pub(crate) fn local_job_lease(name: &str) -> Option<&str> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 36 || !valid_vm_name(name) {
         return None;
     }
     let suffix = &name[bytes.len() - 36..];

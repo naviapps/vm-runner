@@ -5,13 +5,11 @@ import subprocess
 import tempfile
 import unittest
 import uuid
-from contextlib import contextmanager
-from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
+from tests._receipt_fixture import receipt_binary
 from tools import _queue_state as state
-from vm_runner import state as runtime_state
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT
 
 REPO = "sample/private"
@@ -25,6 +23,7 @@ def write_json(path, value):
 
 class QueueStateTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary())))
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
@@ -151,16 +150,22 @@ class QueueStateTests(unittest.TestCase):
 
     def test_unreadable_process_is_unknown_and_not_stale(self):
         self.action(state="running", outcome=None)
+        run = subprocess.run
         for status, stdout in ((1, ""), (0, OWNER["identity"])):
             response = subprocess.CompletedProcess(["ps"], status, stdout, "denied")
-            with (
-                self.subTest(status=status),
-                patch("vm_runner.state.subprocess.run", return_value=response) as probe,
-            ):
+            probes = []
+
+            def deny_probe(command, **options):
+                if command[0] == "/bin/ps":
+                    probes.append(options["timeout"])
+                    return response
+                return run(command, **options)
+
+            with self.subTest(status=status), patch("subprocess.run", side_effect=deny_probe):
                 result = self.observe()
                 self.assertEqual(result["status"], "unknown")
                 self.assertEqual(result["active"][0]["owner"], "unknown")
-                self.assertEqual(probe.call_args.kwargs["timeout"], 2)
+                self.assertEqual(probes, [2])
                 self.assertNotIn("denied", json.dumps(result))
 
     def test_registered_tart_owner_digest_preserves_busy_and_recovery_classification(self):
@@ -250,23 +255,13 @@ class QueueStateTests(unittest.TestCase):
         broken.parent.rename(self.jobs / ("000-broken-" + broken.parent.name))
         self.action("action-first", state="running", outcome=None)
         self.local()
-        jobs = self.jobs.stat()
-        scans = 0
-
-        def listing(operation, path="."):
-            nonlocal scans
-            if os.path.samestat(os.stat(path), jobs):
-                scans += 1
-            return operation(path)
-
         with (
-            patch("os.listdir", side_effect=partial(listing, os.listdir)),
-            patch("os.scandir", side_effect=partial(listing, os.scandir)),
+            patch.object(state, "read_job_inventory", wraps=state.read_job_inventory) as snapshot,
             patch.object(state, "_observed_process", return_value=OWNER["identity"]) as probe,
         ):
             result = self.observe()
         summary = {"job_id": 76, "state": "running", "outcome": None}
-        self.assertEqual(scans, 1)
+        snapshot.assert_called_once()
         self.assertEqual(result["status"], "unknown")
         self.assertEqual(result["target_receipts"], [summary])
         self.assertEqual(
@@ -278,33 +273,17 @@ class QueueStateTests(unittest.TestCase):
         )
         probe.assert_called_once_with(OWNER["pid"])
 
-    def test_oversized_inventory_stops_after_the_first_extra_directory(self):
+    def test_oversized_inventory_yields_no_partial_diagnosis(self):
         for index in range(5):
             self.action(f"job-{index}")
-        jobs = self.jobs.stat()
-        scandir = os.scandir
-        names = []
-
-        def record(entries):
-            for entry in entries:
-                names.append(entry.name)
-                yield entry
-
-        @contextmanager
-        def counted_scandir(path):
-            with scandir(path) as entries:
-                yield record(entries) if os.path.samestat(os.stat(path), jobs) else entries
-
         with (
             patch.object(state, "MAX_JOB_DIRECTORIES", 2),
-            patch("os.scandir", side_effect=counted_scandir),
             patch.object(state, "_observed_process") as probe,
         ):
             self.assertEqual(
                 self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
             )
             probe.assert_not_called()
-        self.assertEqual(len(names), 3)
 
     def test_mixed_local_and_actions_markers_are_unknown_without_an_owner_probe(self):
         local = self.local()
@@ -325,23 +304,6 @@ class QueueStateTests(unittest.TestCase):
                 result = self.observe()
                 self.assertEqual(result, {"status": "unknown", "target_receipts": [], "active": []})
                 path.unlink()
-
-    def test_atomic_receipt_replacement_is_not_reported_as_stable(self):
-        path = self.action()
-        original = runtime_state.read_state_json
-
-        def replace_after_read(directory, name, **options):
-            result = original(directory, name, **options)
-            if name == "receipt.json":
-                replacement = path.with_name("next.json")
-                write_json(replacement, dict(result, state="running"))
-                replacement.replace(path)
-            return result
-
-        with patch.object(runtime_state, "read_state_json", side_effect=replace_after_read):
-            self.assertEqual(
-                self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
-            )
 
     def test_incomplete_actions_identity_never_masquerades_as_legacy_attempt(self):
         path = self.action()

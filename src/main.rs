@@ -5,6 +5,7 @@ mod digest;
 mod receipt;
 mod source_git_pack;
 mod source_manifest;
+mod state_inventory;
 #[cfg(test)]
 mod windows_source_upload;
 
@@ -238,6 +239,13 @@ fn run() -> Check<()> {
                 println!("{SNAPSHOT_USAGE}");
             }
             return Ok(());
+        }
+        Some("--read-job-inventory-v1") => {
+            return state_inventory::command(
+                arguments.skip(1),
+                io::stdin().lock(),
+                BufWriter::new(io::stdout().lock()),
+            );
         }
         Some("capture-gzip") => {
             let args: Vec<_> = arguments.skip(1).collect();

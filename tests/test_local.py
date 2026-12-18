@@ -1471,6 +1471,7 @@ class LocalTests(unittest.TestCase):
 
 class LocalRecoveryTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary())))
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
@@ -1610,6 +1611,14 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertFalse((self.root / "new-results").exists())
         self.assertTrue(self.path.exists())
 
+    def observed_owner(self, observed):
+        run = subprocess.run
+
+        def process(command, **options):
+            return observed if command[0] == "/bin/ps" else run(command, **options)
+
+        return patch.object(subprocess, "run", side_effect=process)
+
     def test_digest_owner_requires_exact_or_observably_different_process_identity(self):
         owner = self.receipt["owner"]
         raw = owner["identity"]
@@ -1634,7 +1643,7 @@ class LocalRecoveryTests(unittest.TestCase):
             observed = subprocess.CompletedProcess(["ps"], returncode, stdout, stderr)
             with (
                 Lease(self.host["state"]),
-                patch.object(subprocess, "run", return_value=observed) as probe,
+                self.observed_owner(observed) as probe,
                 self.assertRaisesRegex(RuntimeError, message),
             ):
                 local.recover_local(self.host)
@@ -1644,7 +1653,7 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertFalse(self.events)
 
         observed = subprocess.CompletedProcess(["ps"], 0, raw + " (reused PID)", "")
-        with Lease(self.host["state"]), patch.object(subprocess, "run", return_value=observed):
+        with Lease(self.host["state"]), self.observed_owner(observed):
             local.recover_local(self.host)
         self.assertIn(("delete", self.name), self.events)
         self.assertFalse(self.path.exists())
@@ -1655,7 +1664,7 @@ class LocalRecoveryTests(unittest.TestCase):
         observed = subprocess.CompletedProcess(["ps"], 1, "", "permission denied")
         with (
             Lease(self.host["state"]),
-            patch.object(subprocess, "run", return_value=observed),
+            self.observed_owner(observed),
             self.assertRaisesRegex(RuntimeError, "could not be observed"),
         ):
             local.recover_local(self.host)
@@ -1826,16 +1835,16 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertFalse(self.events)
         self.assertTrue(self.path.exists())
 
-    def test_registered_receipt_replaced_after_read_blocks_recovery(self):
-        original = state.read_state_json
+    def test_registered_receipt_replaced_during_decode_blocks_recovery(self):
+        decode = state._decode_job_receipt
 
-        def replace_after_read(directory, name, **options):
-            result = original(directory, name, **options)
-            write_json(self.path, dict(result, state="finished"))
-            return result
+        def replace_after_decode(path, data, **options):
+            receipt = decode(path, data, **options)
+            write_json(self.path, dict(receipt, state="finished"))
+            return receipt
 
         with (
-            patch.object(state, "read_state_json", side_effect=replace_after_read),
+            patch.object(state, "_decode_job_receipt", side_effect=replace_after_decode),
             self.assertRaisesRegex(RuntimeError, "Cannot read canonical"),
         ):
             self.recover()
@@ -1848,7 +1857,7 @@ class LocalRecoveryTests(unittest.TestCase):
         alias = self.root / "host-alias"
         alias.symlink_to(self.root, target_is_directory=True)
         self.host["state"] = str(alias / "state")
-        context = {"inventory": "x" * 1024**2}
+        context = {"inventory": "x" * 1024**2, "largeNumber": 2**128}
         write_json(self.path, dict(self.receipt, host=self.host, context=context))
 
         self.recover()

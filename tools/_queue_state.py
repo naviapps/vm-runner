@@ -5,10 +5,9 @@ import subprocess
 from vm_runner.state import (
     ACTIVE_LOCAL_RECEIPT,
     MAX_RECEIPT_BYTES,
-    job_inventory,
     process_identity,
     process_matches_identity,
-    read_job_receipt,
+    read_job_inventory,
     valid_process_identity,
     validate_local_receipt,
 )
@@ -110,7 +109,15 @@ def _action_summary(receipt):
     return summary
 
 
-_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
+_READ_ERRORS = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    RecursionError,
+    subprocess.SubprocessError,
+)
 
 
 def observe_host(config, repository, run_id, attempt):
@@ -120,36 +127,35 @@ def observe_host(config, repository, run_id, attempt):
     uncertain = False
     try:
         host = config["host"]
-        with job_inventory(host["state"], maximum_jobs=MAX_JOB_DIRECTORIES) as (_, jobs, names):
-            for name in names:
-                try:
-                    row = read_job_receipt(jobs, name, maximum_bytes=MAX_RECEIPT_BYTES)
-                    if row is None:
-                        continue
-                    filename, receipt = row
-                    if filename == ACTIVE_LOCAL_RECEIPT:
-                        validate_local_receipt(host, name, receipt)
-                        local.append(
-                            (
-                                _summary(receipt) | {"kind": "local"},
-                                receipt["owner"],
-                                receipt["backend"] == "tart",
-                            )
+        for row in read_job_inventory(
+            host["state"], "diagnostic", MAX_JOB_DIRECTORIES, MAX_RECEIPT_BYTES
+        ):
+            if row is None:
+                uncertain = True
+                continue
+            try:
+                path, receipt = row
+                if path.name == ACTIVE_LOCAL_RECEIPT:
+                    validate_local_receipt(host, path.parent.name, receipt)
+                    local.append(
+                        (
+                            _summary(receipt) | {"kind": "local"},
+                            receipt["owner"],
+                            receipt["backend"] == "tart",
                         )
-                    else:
-                        summary = _action_summary(receipt)
-                        if (
-                            receipt.get("repository"),
-                            receipt.get("runID"),
-                            receipt.get("attempt"),
-                        ) == (repository, run_id, attempt):
-                            target_receipts.append(summary)
-                        if summary["state"] != "finished":
-                            actions.append(
-                                (summary | {"kind": "actions"}, receipt.get("owner"), False)
-                            )
-                except _READ_ERRORS:
-                    uncertain = True
+                    )
+                else:
+                    summary = _action_summary(receipt)
+                    if (
+                        receipt.get("repository"),
+                        receipt.get("runID"),
+                        receipt.get("attempt"),
+                    ) == (repository, run_id, attempt):
+                        target_receipts.append(summary)
+                    if summary["state"] != "finished":
+                        actions.append((summary | {"kind": "actions"}, receipt.get("owner"), False))
+            except _READ_ERRORS:
+                uncertain = True
     except _READ_ERRORS:
         uncertain = True
 

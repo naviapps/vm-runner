@@ -10,11 +10,11 @@ import stat
 import subprocess
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager, suppress
-from itertools import islice
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from .job_identity import local_job_lease, valid_vm_name
+from .archive_tool import _archive_tool
+from .job_identity import local_job_lease
 
 MAX_RECEIPT_BYTES = 1024 * 1024
 ACTIVE_LOCAL_RECEIPT = "active-lease.json"
@@ -89,10 +89,6 @@ def _identity(info):
     return info.st_dev, info.st_ino
 
 
-def _version(info):
-    return _identity(info), info.st_ctime_ns, info.st_mtime_ns, info.st_size
-
-
 @contextmanager
 def state_directory(parent, name, *, owned=False, private=False):
     descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -108,27 +104,6 @@ def state_directory(parent, name, *, owned=False, private=False):
         os.close(descriptor)
 
 
-@contextmanager
-def absolute_state_directory(path, *, private):
-    if path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts:
-        raise ValueError("Expected a canonical absolute state path")
-    with ExitStack() as stack:
-        descriptor, _ = stack.enter_context(state_directory(None, "/"))
-        for part in path.parts[1:-1]:
-            descriptor, _ = stack.enter_context(state_directory(descriptor, part))
-        yield stack.enter_context(
-            state_directory(descriptor, path.name, owned=True, private=private)
-        )
-
-
-def _exists(directory, name):
-    try:
-        os.stat(name, dir_fd=directory, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return True
-
-
 def _private_file(info):
     return (
         stat.S_ISREG(info.st_mode)
@@ -136,40 +111,6 @@ def _private_file(info):
         and not info.st_mode & 0o077
         and info.st_nlink == 1
     )
-
-
-def read_state_json(directory, name, *, maximum_bytes=MAX_RECEIPT_BYTES):
-    """Read one private JSON file through its directory and verify its identity."""
-    initial = os.stat(name, dir_fd=directory, follow_symlinks=False)
-    if (
-        not _private_file(initial)
-        or initial.st_size <= 0
-        or maximum_bytes is not None
-        and initial.st_size > maximum_bytes
-    ):
-        raise ValueError("Unsafe state file")
-    # O_NONBLOCK also prevents hanging if a regular file is replaced with a FIFO.
-    version = _version(initial)
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    with os.fdopen(fd, "rb") as stream:
-        if _version(os.fstat(stream.fileno())) != version:
-            raise ValueError("State file changed before reading")
-        data = stream.read(initial.st_size + 1)
-        if (
-            len(data) != initial.st_size
-            or _version(os.fstat(stream.fileno())) != version
-            or _version(os.stat(name, dir_fd=directory, follow_symlinks=False)) != version
-        ):
-            raise ValueError("State file changed while reading")
-    value = json.loads(data)
-    if not isinstance(value, dict):
-        raise ValueError("Invalid state document")
-    return value
-
-
-def require_stable_directory(descriptor, initial):
-    if _version(os.fstat(descriptor)) != _version(initial):
-        raise ValueError("State directory entries changed while reading")
 
 
 def validate_local_receipt(host, name, receipt):
@@ -191,83 +132,76 @@ def validate_local_receipt(host, name, receipt):
         raise ValueError("Invalid canonical local job receipt")
 
 
-@contextmanager
-def job_inventory(state_path, *, maximum_jobs=None):
-    """Hold the jobs directory stable while collecting a bounded diagnosis or full recovery snapshot."""
-    configured = Path(state_path)
-    if not configured.is_absolute() or ".." in configured.parts or configured.is_symlink():
-        raise ValueError("Expected an absolute, ordinary local host state directory")
-    path = configured.resolve(strict=True)
-    with absolute_state_directory(path, private=maximum_jobs is not None) as (state, initial):
-        if _exists(state, "local-job.json"):
-            raise ValueError("Recover the legacy local job with its previous VM Runner version")
-        with ExitStack() as opened:
-            try:
-                jobs, before = opened.enter_context(state_directory(state, "jobs", owned=True))
-            except FileNotFoundError:
-                if maximum_jobs is not None:
-                    raise
-                yield path / "jobs", None, []
-            else:
-                with os.scandir(jobs) as entries:
-                    if maximum_jobs is None:
-                        names = sorted(
-                            entry.name
-                            for entry in entries
-                            if not entry.is_file(follow_symlinks=False)
-                            or local_job_lease(entry.name) is not None
-                        )
-                    else:
-                        names = sorted(entry.name for entry in islice(entries, maximum_jobs + 1))
-                if maximum_jobs is not None and len(names) > maximum_jobs:
-                    raise ValueError("Too many job directories for bounded diagnosis")
-                yield path / "jobs", jobs, names
-                require_stable_directory(jobs, before)
-        require_stable_directory(state, initial)
-        if _identity(os.stat(configured, follow_symlinks=False)) != _identity(initial):
-            raise ValueError("Configured state directory changed")
-
-
-def read_job_receipt(jobs, name, *, filename=None, maximum_bytes=None):
-    """Select one journal without following paths or treating mixed ownership as terminal."""
-    result = None
-    with state_directory(jobs, name, owned=True, private=filename is None) as (job, initial):
-        found = [
-            entry
-            for entry in (ACTIVE_LOCAL_RECEIPT, "receipt.json", "lease.json")
-            if _exists(job, entry)
-        ]
-        if (found or filename is None) and not valid_vm_name(name):
-            raise ValueError("Invalid job directory name")
-        if len(found) > 1:
-            raise ValueError("Job directory contains conflicting recovery receipts")
-        selected = found[0] if found else None
-        if filename is None and selected == "lease.json":
-            if not _private_file(os.stat(selected, dir_fd=job, follow_symlinks=False)):
-                raise ValueError("Invalid terminal local job receipt")
-        elif filename is None and selected is None:
-            raise ValueError("Job directory has no receipt")
-        elif selected is not None and (filename is None or filename == selected):
-            if selected == ACTIVE_LOCAL_RECEIPT and (
-                local_job_lease(name) is None or initial.st_mode & 0o077
+def read_job_inventory(state_path, selection, *bounds):
+    """Stream receipt snapshots from the companion without acquiring the execution lease."""
+    companion = _archive_tool()
+    diagnostic = selection == "diagnostic"
+    with subprocess.Popen(
+        [companion.path, "--read-job-inventory-v1", Path(state_path), selection, *map(str, bounds)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            header = process.stdout.readline()
+            if header:
+                jobs = Path(os.fsdecode(bytes(json.loads(header))))
+                for line in process.stdout:
+                    row = json.loads(line)
+                    if row is None:
+                        yield None
+                        continue
+                    name, filename, size = row
+                    data = process.stdout.read(size)
+                    if len(data) != size:
+                        raise ValueError("Incomplete job receipt inventory")
+                    path = jobs / name / filename
+                    try:
+                        receipt = _decode_job_receipt(path, data, diagnostic=diagnostic)
+                    except ValueError, RecursionError:
+                        if not diagnostic:
+                            raise
+                        receipt = None
+                    process.stdin.write(b"\n")
+                    process.stdin.flush()
+                    stable = json.loads(process.stdout.readline())
+                    if stable and receipt is not None:
+                        yield path, receipt
+                    elif diagnostic:
+                        yield None
+            stderr = process.stderr.read()
+            status = process.wait()
+            if (
+                status
+                and stderr.strip()
+                == b"vm-runner-receipt: Unrecognized argument --read-job-inventory-v1"
             ):
-                raise ValueError("Active local receipt requires its private job directory")
-            receipt = read_state_json(job, selected, maximum_bytes=maximum_bytes)
-            if (filename is None or "name" in receipt) and receipt.get("name") != name:
-                raise ValueError("Receipt directory identity differs")
-            result = selected, receipt
-        require_stable_directory(job, initial)
-    return result
+                raise ValueError("Install the matching host vm-runner-receipt to read job receipts")
+            companion.require_success(
+                status, stderr, failure="Could not read job receipt inventory"
+            )
+            if not header:
+                raise ValueError("Missing job receipt inventory")
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def _decode_job_receipt(path, data, *, diagnostic=False):
+    receipt = json.loads(data)
+    if not isinstance(receipt, dict):
+        raise ValueError("Invalid state document")
+    if (diagnostic or "name" in receipt) and receipt.get("name") != path.parent.name:
+        raise ValueError("Receipt directory identity differs")
+    return receipt
 
 
 def unfinished_action_receipts(directory):
     """Read all unfinished receipts under the lease before starting any recovery effects."""
     pending = []
-    with job_inventory(directory) as (_, jobs, names):
-        for name in names:
-            row = read_job_receipt(jobs, name, filename="receipt.json")
-            if row is not None and row[1]["state"] != "finished":
-                pending.append((Path(directory) / "jobs" / name / row[0], row[1]))
+    for path, receipt in read_job_inventory(directory, "actions"):
+        if receipt["state"] != "finished":
+            pending.append((Path(directory) / "jobs" / path.parent.name / path.name, receipt))
     return pending
 
 
@@ -279,14 +213,10 @@ def require_finished_actions(directory):
 def unfinished_local_receipts(host, *, maximum_bytes=None):
     """Read active local receipts confined to the private host state tree."""
     pending = []
-    with job_inventory(host["state"]) as (root, jobs, names):
-        for name in names:
-            row = read_job_receipt(
-                jobs, name, filename=ACTIVE_LOCAL_RECEIPT, maximum_bytes=maximum_bytes
-            )
-            if row is not None:
-                validate_local_receipt(host, name, row[1])
-                pending.append((root / name / row[0], row[1]))
+    bounds = () if maximum_bytes is None else (maximum_bytes,)
+    for path, receipt in read_job_inventory(host["state"], "local", *bounds):
+        validate_local_receipt(host, path.parent.name, receipt)
+        pending.append((path, receipt))
     return pending
 
 
