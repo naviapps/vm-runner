@@ -79,7 +79,7 @@ For a direct Tart run, preview the exact source identity with the
 [matching host companion](../README.md#install) installed:
 
 ```sh
-python3 -B -m vm_runner.workspace_snapshot /absolute/path/to/sdk
+vm-runner-receipt snapshot-workspace /absolute/path/to/sdk
 ```
 
 The report contains `snapshotSha256`, which binds the commit, dirty flag,

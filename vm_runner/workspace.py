@@ -66,20 +66,6 @@ def _require_workspace_root(root):
         raise WorkspacePathError(error.errno, error.strerror, error.filename) from error
 
 
-def snapshot_workspace(workspace, *, maximum_bytes=MAXIMUM_BYTES):
-    """Read the source identity that direct Tart verification would capture."""
-    if type(maximum_bytes) is not int or not 1 <= maximum_bytes <= MAXIMUM_BYTES:
-        raise ValueError("An explicit bounded source size is required")
-    root = Path(workspace).resolve(strict=True)
-    _require_workspace_root(root)
-    result = _archive_tool().run(
-        ["--snapshot-workspace-v3", root, str(maximum_bytes)],
-        input=json.dumps({"root": _root_identity(root.lstat())}).encode(),
-        failure="Workspace source capture failed",
-    )
-    return json.loads(result.stdout)
-
-
 def _payload(root, archive_file, maximum_bytes, request, archive_format, companion):
     result = companion.run(
         ["--prepare-workspace-v4", root, str(maximum_bytes), archive_format],

@@ -30,6 +30,7 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --prepare-source-git-pack-v1 mirror MIRROR REVISION SHA256 SIZE POLICY_JSON
        vm-runner-receipt --prepare-source-git-pack-v1 checkout CHECKOUT REVISION SHA256 SIZE POLICY_JSON [PROTECTED_DIRECTORY ...]
        vm-runner-receipt --validate-committed-git-tree-v1 REPOSITORY REVISION
+       vm-runner-receipt snapshot-workspace WORKSPACE [--maximum-bytes BYTES]
        vm-runner-receipt capture-gzip INPUT OUTPUT MAXIMUM_BYTES IDENTITY_JSON
        vm-runner-receipt restore-gzip INPUT OUTPUT SIZE SHA256
 
@@ -177,9 +178,52 @@ fn workspace_limit(limit: &OsStr) -> Check<u64> {
         .ok_or("Invalid workspace size limit")?)
 }
 
+const SNAPSHOT_USAGE: &str =
+    "Usage: vm-runner-receipt snapshot-workspace WORKSPACE [--maximum-bytes BYTES]";
+
+fn snapshot_arguments(
+    mut arguments: impl Iterator<Item = OsString>,
+) -> Check<Option<(PathBuf, u64)>> {
+    let mut source = None;
+    let mut limit = archive::MAXIMUM_BYTES;
+    let mut positional_only = false;
+    while let Some(argument) = arguments.next() {
+        let option = argument.to_str().filter(|_| !positional_only);
+        match option {
+            Some("-h" | "--help") => return Ok(None),
+            Some("--") => positional_only = true,
+            Some("--maximum-bytes") => {
+                let value = arguments.next().ok_or("--maximum-bytes requires a value")?;
+                limit = workspace_limit(&value)?;
+            }
+            Some(value) if value.starts_with("--maximum-bytes=") => {
+                limit = workspace_limit(OsStr::new(&value["--maximum-bytes=".len()..]))?;
+            }
+            Some(option) if option.starts_with('-') => {
+                return Err(format!("Unrecognized argument {option}").into());
+            }
+            _ if source.is_none() => source = Some(PathBuf::from(argument)),
+            _ => return Err(SNAPSHOT_USAGE.into()),
+        }
+    }
+    Ok(Some((source.ok_or(SNAPSHOT_USAGE)?, limit)))
+}
+
 fn run() -> Check<()> {
     let mut arguments = std::env::args_os().skip(1).peekable();
     match arguments.peek().and_then(|argument| argument.to_str()) {
+        Some("snapshot-workspace") => {
+            if let Some((source, limit)) = snapshot_arguments(arguments.skip(1))? {
+                let snapshot = archive::workspace::snapshot(&source, limit)?;
+                let mut output = BufWriter::new(io::stdout().lock());
+                serde_json::to_writer_pretty(&mut output, &snapshot)?;
+                writeln!(output)?;
+                output.flush()?;
+            } else {
+                println!("{SNAPSHOT_USAGE}");
+            }
+            return Ok(());
+        }
         Some("capture-gzip") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [input, output, limit, identity] = args.as_slice() else {
@@ -334,7 +378,7 @@ fn run() -> Check<()> {
             let [source, limit] = args.as_slice() else {
                 return Err("--snapshot-workspace-v3 requires SOURCE MAXIMUM_BYTES".into());
             };
-            let captured = archive::workspace::snapshot(
+            let captured = archive::workspace::snapshot_requested(
                 Path::new(source),
                 io::stdin().lock(),
                 workspace_limit(limit)?,

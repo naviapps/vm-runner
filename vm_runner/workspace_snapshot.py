@@ -1,24 +1,22 @@
-"""Read the current source identity for a direct Tart verification."""
+"""Forward the Python module invocation to the native workspace preview."""
 
-import argparse
-import json
-from pathlib import Path
+import sys
 
-from .artifacts import MAXIMUM_BYTES
-from .workspace import snapshot_workspace
+from .archive_tool import _archive_tool
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("workspace", type=Path, help="Git workspace root")
-    parser.add_argument("--maximum-bytes", type=int, default=MAXIMUM_BYTES)
-    args = parser.parse_args(argv)
     try:
-        result = snapshot_workspace(args.workspace, maximum_bytes=args.maximum_bytes)
+        result = _archive_tool().run(
+            ["snapshot-workspace", *(sys.argv[1:] if argv is None else argv)],
+            failure="Workspace source capture failed",
+        )
     except (OSError, ValueError) as error:
-        parser.error(str(error))
-    print(json.dumps(result, indent=2))
+        print(f"vm_runner.workspace_snapshot: error: {error}", file=sys.stderr)
+        return 2
+    sys.stdout.write(result.stdout.decode())
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

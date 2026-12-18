@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -22,7 +23,7 @@ from tests._git_fixtures import export_pack
 from tests._git_fixtures import git as fixture_git
 from tests._parallels_fixtures import windows_source_helper_fixture
 from tests._receipt_fixture import receipt_binary
-from vm_runner import local, workspace, workspace_snapshot
+from vm_runner import local, workspace
 from vm_runner.parallels import Parallels
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, LeaseBusy
 
@@ -261,6 +262,11 @@ class WorkspaceTests(unittest.TestCase):
     def git(self, *args):
         return fixture_git(self.source, *args)
 
+    def snapshot(self):
+        return json.loads(
+            subprocess.check_output([receipt_binary(), "snapshot-workspace", self.source])
+        )
+
     def verify(self, profile="macos", command=None, **kwargs):
         return workspace.verify_workspace(
             self.config,
@@ -316,15 +322,11 @@ class WorkspaceTests(unittest.TestCase):
         (self.source / ".env").write_text("ignored fixture")
         index = self.source / ".git/index"
         original_index = index.read_bytes()
-        with (
-            patch("sys.stdout", io.StringIO()) as output,
-            patch.object(workspace, "_payload") as payload,
-        ):
-            workspace_snapshot.main([str(self.source)])
-            payload.assert_not_called()
-        plan = json.loads(output.getvalue())
+        original_names = set(self.source.iterdir())
+        plan = self.snapshot()
         self.execution.assert_not_called()
         self.assertFalse(self.results.exists())
+        self.assertEqual(set(self.source.iterdir()), original_names)
         self.assertEqual(index.read_bytes(), original_index)
         self.assertTrue(plan["dirty"])
 
@@ -343,16 +345,48 @@ class WorkspaceTests(unittest.TestCase):
             },
         )
 
+    def test_snapshot_cli_resolves_a_workspace_alias_and_applies_the_byte_limit(self):
+        alias = self.root / "workspace alias"
+        alias.symlink_to(self.source, target_is_directory=True)
+        plan = self.snapshot()
+        command = [receipt_binary(), "snapshot-workspace"]
+        bounded = subprocess.check_output(
+            [*command, f"--maximum-bytes={plan['sourceBytes']}", "--", alias.name],
+            cwd=self.root,
+        )
+        self.assertEqual(json.loads(bounded), plan)
+        legacy = subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "vm_runner.workspace_snapshot",
+                alias,
+                "--maximum-bytes",
+                str(plan["sourceBytes"]),
+            ]
+        )
+        self.assertEqual(json.loads(legacy), plan)
+
+        limited = subprocess.run(
+            [*command, alias, "--maximum-bytes", str(plan["sourceBytes"] - 1)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(limited.returncode, 2)
+        self.assertIn("exceeds size limit", limited.stderr)
+        self.assertEqual(limited.stdout, "")
+
     def test_local_git_replacements_do_not_change_the_capture(self):
         (self.source / "tracked.txt").write_text("different source")
         self.git("commit", "-qam", "replacement fixture")
         replacement = self.git("rev-parse", "HEAD").decode().strip()
         self.git("update-ref", "HEAD", self.commit)
-        expected = workspace.snapshot_workspace(self.source)
+        expected = self.snapshot()
         self.assertTrue(expected["dirty"])
 
         self.git("replace", self.commit, replacement)
-        self.assertEqual(workspace.snapshot_workspace(self.source), expected)
+        self.assertEqual(self.snapshot(), expected)
         _, receipt = self.verify()
         source = receipt["workspace"]["source"]
         self.assertEqual(source["commit"], self.commit)
@@ -371,7 +405,7 @@ class WorkspaceTests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "SHA-256 fixture")
 
-        snapshot = workspace.snapshot_workspace(self.source)
+        snapshot = self.snapshot()
         _, receipt = self.verify(expect_snapshot_sha256=snapshot["snapshotSha256"])
         self.assertFalse(snapshot["dirty"])
         files = receipt["workspace"]["source"]["files"]
@@ -382,9 +416,9 @@ class WorkspaceTests(unittest.TestCase):
             )
 
     def test_snapshot_digest_binds_the_commit_but_content_digest_allows_an_empty_commit(self):
-        original = workspace.snapshot_workspace(self.source)
+        original = self.snapshot()
         self.git("commit", "--allow-empty", "-qm", "same source files")
-        current = workspace.snapshot_workspace(self.source)
+        current = self.snapshot()
         self.assertEqual(original["contentSha256"], current["contentSha256"])
         self.assertNotEqual(original["commit"], current["commit"])
         self.assertNotEqual(original["snapshotSha256"], current["snapshotSha256"])
@@ -404,10 +438,10 @@ class WorkspaceTests(unittest.TestCase):
         )
 
     def test_snapshot_digest_binds_staging_only_changes_before_packaging(self):
-        original = workspace.snapshot_workspace(self.source)
+        original = self.snapshot()
         self.assertFalse(original["dirty"])
         self.git("update-index", "--chmod=+x", "tracked.txt")
-        current = workspace.snapshot_workspace(self.source)
+        current = self.snapshot()
         self.assertEqual(original["commit"], current["commit"])
         self.assertEqual(original["contentSha256"], current["contentSha256"])
         self.assertTrue(current["dirty"])
@@ -422,7 +456,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.results.exists())
 
     def test_snapshot_digest_rejects_invalid_options_before_capture(self):
-        snapshot = workspace.snapshot_workspace(self.source)
+        snapshot = self.snapshot()
         with patch.object(workspace, "_payload") as capture:
             for invalid in ("a" * 63, "A" * 64):
                 with (
@@ -1170,7 +1204,7 @@ class WorkspaceTests(unittest.TestCase):
         data = b"stdin-only fixture\r\n\x00\xff{workspace}\n"
         input_file.write_bytes(data)
         command = ["/usr/bin/python3", "-", "", "$(literal); &", 'quoted "arg"', "{workspace}"]
-        snapshot = workspace.snapshot_workspace(self.source)
+        snapshot = self.snapshot()
         owner_identity = f"501 Tue Nov 8 20:30:00 2026 python --guest-stdin {input_file}"
         owner_digest = {"sha256": hashlib.sha256(owner_identity.encode()).hexdigest()}
 

@@ -9,7 +9,8 @@ use super::{
     Kind, MAXIMUM_ZIP_ENTRIES, Paths, Result, SourceMember, case_fold, exact_parts, hex_digest,
     open_root,
 };
-use rustix::fs::{Dir, FileType};
+use rustix::fs::{AtFlags, Dir, FileType, statat};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::ser::Formatter;
 use serde_json::{Value, json};
@@ -651,18 +652,28 @@ fn expect(expected: Option<&str>, actual: &str, kind: &str, field: &str) -> Resu
     Ok(())
 }
 
-pub(crate) fn snapshot(source: &Path, input: impl Read, limit: u64) -> Result<Value> {
+pub(crate) fn snapshot(source: &Path, limit: u64) -> Result<Value> {
+    let source = source.canonicalize()?;
+    let root = open_root(&source)?;
+    match statat(&root, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => {
+            return Err("Select the root of a Git worktree (the directory containing .git)".into());
+        }
+        result => result?,
+    };
+    let metadata = root.metadata()?;
+    snapshot_at(&source, &root, (metadata.dev(), metadata.ino()), limit)
+}
+
+pub(crate) fn snapshot_requested(source: &Path, input: impl Read, limit: u64) -> Result<Value> {
     let request = read_request(input)?;
     let root = checked_root(source, request.root)?;
-    let observation = capture(source, &root, request.root, limit)?;
-    let confirmation = observe(
-        source,
-        &root,
-        request.root,
-        &observation.boundary,
-        limit,
-        None,
-    )?;
+    snapshot_at(source, &root, request.root, limit)
+}
+
+fn snapshot_at(source: &Path, root: &File, identity: (u64, u64), limit: u64) -> Result<Value> {
+    let observation = capture(source, root, identity, limit)?;
+    let confirmation = observe(source, root, identity, &observation.boundary, limit, None)?;
     confirm(&observation.capture, &confirmation)?;
     let files = &observation.capture.files;
     check_links(files)?;
