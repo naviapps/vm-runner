@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1096,8 +1097,40 @@ class LocalTests(unittest.TestCase):
             self.assertEqual(archive.extractfile("private/manifest.json").read(), b"{}")
         payload = self.root / "payload.tar"
         payload.write_bytes(data)
-        with local.stage_tart_source_archive(payload, expect_sha256=receipt["sha256"]) as staged:
+        with (
+            patch("subprocess.Popen", wraps=subprocess.Popen) as spawn,
+            local.stage_tart_source_archive(payload, expect_sha256=receipt["sha256"]) as staged,
+        ):
             self.assertEqual(local.read_tart_source_members(staged), receipt["members"])
+        self.assertEqual(
+            [call.args[0][1] for call in spawn.call_args_list],
+            [
+                "--tart-extractor-protocol",
+                "--stage-tart-source-v1",
+                "--read-tart-source-members-v1",
+            ],
+        )
+
+    def test_staged_tart_archive_rejects_the_changed_companion_before_member_read(self):
+        payload = self.root / "payload.tar"
+        payload.write_bytes(archive_bytes())
+        helper = self.root / "vm-runner-receipt"
+        original = Path(os.environ["VM_RUNNER_RECEIPT_BIN"])
+        launcher = f'#!/bin/sh\nexec {shlex.quote(str(original))} "$@"\n'
+        helper.write_text(launcher + "# A\n")
+        helper.chmod(0o700)
+        with (
+            patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(helper)),
+            local.stage_tart_source_archive(payload) as staged,
+            patch("subprocess.Popen", wraps=subprocess.Popen) as spawn,
+        ):
+            before = helper.stat()
+            helper.write_text(launcher + "# B\n")
+            os.utime(helper, ns=(before.st_atime_ns, before.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, "changed after preflight"):
+                local.read_tart_source_members(staged)
+            spawn.assert_not_called()
+        self.assertFalse(staged.path.parent.exists())
 
     def test_source_pack_restore_rewinds_the_inherited_descriptor(self):
         source = self.root / "source.pack"

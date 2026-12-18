@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
+from .archive_tool import _ArchiveTool
 from .guest_environment import reject_reserved_environment
 from .job_identity import valid_vm_name
 from .state import process_identity
@@ -73,6 +74,7 @@ class TartSourceArchive:
     sha256: str
     size: int = field(init=False)
     _identity: tuple = field(init=False, repr=False)
+    _companion: _ArchiveTool | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     def __post_init__(self):
         path = Path(self.path)

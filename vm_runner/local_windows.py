@@ -16,7 +16,7 @@ from pathlib import Path, PureWindowsPath
 from typing import BinaryIO, Callable
 
 from .archive_paths import MAXIMUM_BYTES
-from .archive_tool import _archive_tool
+from .archive_tool import _archive_tool, _ArchiveTool
 from .artifacts import TRANSFER_BYTES
 from .guest_environment import (
     environment_values,
@@ -64,6 +64,7 @@ class _ValidatedSource:
     size: int
     sha256: str
     _check: Callable[[], None] | None = None
+    _companion: _ArchiveTool | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     def verify(self):
         if self._check is not None:
@@ -200,7 +201,7 @@ def _source_snapshot(payload, *, deadline):
             raise TimeoutError("Source archive preflight exceeded its deadline") from None
         _upload_remaining(deadline)
         snapshot.seek(0)
-        yield _ValidatedSource(snapshot, receipt["bytes"], receipt["sha256"])
+        yield _ValidatedSource(snapshot, receipt["bytes"], receipt["sha256"], _companion=companion)
 
 
 def _source_guard(path, stream):
@@ -223,7 +224,8 @@ def _source_guard(path, stream):
 
 def _prepare_source_zip(path, stream, read_members):
     try:
-        result = _archive_tool().run(
+        companion = _archive_tool()
+        result = companion.run(
             [
                 "--prepare-owned-source-zip-v1",
                 path,
@@ -272,7 +274,7 @@ def _prepare_source_zip(path, stream, read_members):
         path=path,
     )
     check()
-    return members, _ValidatedSource(stream, size, digest, check)
+    return members, _ValidatedSource(stream, size, digest, check, _companion=companion)
 
 
 @contextmanager
@@ -523,7 +525,7 @@ class WindowsSession:
         remaining()
         source.verify()
         try:
-            companion = _archive_tool(timeout=remaining())
+            companion = source._companion or _archive_tool(timeout=remaining())
         except subprocess.TimeoutExpired:
             raise TimeoutError("Source archive framing exceeded its deadline") from None
         helper = None

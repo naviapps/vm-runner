@@ -168,7 +168,8 @@ def stage_tart_source_archive(path, *, expect_sha256=None):
         arguments = ["--stage-tart-source-v1", os.fspath(path), staged]
         if expect_sha256 is not None:
             arguments.append(expect_sha256)
-        result = _archive_tool().run(arguments, failure="Cannot stage Tart source archive")
+        companion = _archive_tool()
+        result = companion.run(arguments, failure="Cannot stage Tart source archive")
         invalid = "Invalid staged Tart source archive receipt"
         try:
             receipt = json.loads(result.stdout)
@@ -183,7 +184,7 @@ def stage_tart_source_archive(path, *, expect_sha256=None):
             or any(type(value) is not int for value in identity)
         ):
             raise ValueError(invalid)
-        archive = TartSourceArchive(staged, digest)
+        archive = TartSourceArchive(staged, digest, _companion=companion)
         with archive.open_verified() as stream:
             if size != archive.size or identity != list(_identity(os.fstat(stream.fileno()))):
                 raise ValueError("Tart source archive changed after staging")
@@ -289,7 +290,8 @@ def read_tart_source_members(source: TartSourceArchive) -> dict:
     if not isinstance(source, TartSourceArchive):
         raise ValueError("Tart source member validation requires a sealed TartSourceArchive")
     with source.open_verified() as stream:
-        result = _archive_tool().run(
+        companion = source._companion or _archive_tool()
+        result = companion.run(
             ["--read-tart-source-members-v1"],
             stdin=stream,
             failure="Invalid Tart source archive",

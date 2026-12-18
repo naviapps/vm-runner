@@ -164,12 +164,10 @@ class WindowsSessionTests(unittest.TestCase):
         self.vm.powershell.side_effect = operation
         with patch("subprocess.Popen", wraps=subprocess.Popen) as spawn:
             self.session.upload_archive(link)
-        framing = [
-            call.args[0]
-            for call in spawn.call_args_list
-            if call.args[0][1] == "--frame-windows-source-chunks-v1"
-        ]
-        self.assertEqual(len(framing), 1)
+        self.assertEqual(
+            [call.args[0][1] for call in spawn.call_args_list],
+            ["--tart-extractor-protocol", "--capture-file-v1", "--frame-windows-source-chunks-v1"],
+        )
         specifications = [
             json.loads(options["input"]) for script, options in self.events if "input" in options
         ]
@@ -218,12 +216,21 @@ class WindowsSessionTests(unittest.TestCase):
         expected = self.payload.read_bytes()
         with (
             patch.object(local_windows.tempfile, "TemporaryFile", side_effect=AssertionError),
+            patch("subprocess.Popen", wraps=subprocess.Popen) as spawn,
             local_windows.prepare_owned_source_archive(self.payload) as (members, source),
         ):
             self.assertTrue(os.path.samestat(self.payload.stat(), os.fstat(source.stream.fileno())))
             self.assertEqual(members, {})
             self.session.upload_archive(source)
 
+        self.assertEqual(
+            [call.args[0][1] for call in spawn.call_args_list],
+            [
+                "--tart-extractor-protocol",
+                "--prepare-owned-source-zip-v1",
+                "--frame-windows-source-chunks-v1",
+            ],
+        )
         specifications = [
             json.loads(call.kwargs["input"])
             for call in self.vm.powershell.call_args_list

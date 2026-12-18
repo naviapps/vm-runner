@@ -306,7 +306,9 @@ def verify_workspace(
 
         def operation(session):
             if windows:
-                session._upload_snapshot(_ValidatedSource(archive, payload_size, payload_hash))
+                session._upload_snapshot(
+                    _ValidatedSource(archive, payload_size, payload_hash, _companion=companion)
+                )
             else:
                 session._prepare_workspace(archive)
             directory = session.work if windows else session.guest
