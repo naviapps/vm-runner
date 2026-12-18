@@ -526,8 +526,10 @@ non-root account, `/usr/bin/uname -m` returns `arm64`, and
 Profiles that install Git source archives need `/usr/bin/git` from the
 guest's selected Xcode or Command Line Tools. Build the reviewed controller
 companion for ARM64 and a macOS deployment target that the oldest selected
-guest supports. The controller binds the companion and archive bytes before
-boot, and the guest checks both before it publishes Git URL rewrites.
+guest supports. Before boot, the controller captures the companion and archive
+bytes. The host companion checks the captured executable's architecture and
+deployment target. The guest checks both transferred files before publishing
+Git URL rewrites.
 
 Set `path` and `environment` for tools required by both Actions and
 `verify-workspace`. For example, a guest with Homebrew tools and Xcode can use

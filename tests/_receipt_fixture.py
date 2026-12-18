@@ -4,12 +4,15 @@ import hashlib
 import io
 import json
 import os
+import platform
 import subprocess
+import sys
 import zipfile
 from collections import deque
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
+from unittest.mock import patch
 
 from vm_runner.workspace_source import _identity
 
@@ -32,6 +35,26 @@ def receipt_binary():
         and message["target"]["name"] == "vm-runner-receipt"
     ]
     return Path(binary)
+
+
+@contextmanager
+def allow_non_macos_tart_helper():
+    """Use the local executable in guest fixtures that run without a Tart VM."""
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        yield
+        return
+
+    from vm_runner.archive_tool import _ArchiveTool
+
+    run = _ArchiveTool.run
+
+    def capture(companion, arguments, **options):
+        if arguments[0] == "--capture-file-v1" and arguments[3:4] == ["--tart-helper"]:
+            arguments = arguments[:3]
+        return run(companion, arguments, **options)
+
+    with patch.object(_ArchiveTool, "run", capture):
+        yield
 
 
 @contextmanager

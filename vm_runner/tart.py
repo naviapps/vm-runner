@@ -2,7 +2,6 @@
 
 import re
 import shlex
-import struct
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -90,46 +89,6 @@ fi
 """
 
 
-def _require_mac_arm64_source_helper(stream, size, os_major):
-    invalid = "Expected an ARM64 macOS vm-runner-receipt executable for Tart sources"
-    mach_header = struct.Struct("<8I")
-    header = stream.read(mach_header.size)
-    if len(header) != mach_header.size:
-        raise ValueError(invalid)
-    magic, cpu, _, kind, command_count, command_bytes, _, _ = mach_header.unpack(header)
-    if (magic, cpu, kind) != (0xFEEDFACF, 0x0100000C, 2):  # MH_MAGIC_64, ARM64, MH_EXECUTE
-        raise ValueError(invalid)
-    end = mach_header.size + command_bytes
-    if end > size or command_count > command_bytes // 8:
-        raise ValueError(invalid)
-    minimum = None
-    for _ in range(command_count):
-        start = stream.tell()
-        if end - start < 8:
-            raise ValueError(invalid)
-        command, length = struct.unpack("<2I", stream.read(8))
-        if length < 8 or length % 8 or start + length > end:
-            raise ValueError(invalid)
-        if command == 0x32:  # LC_BUILD_VERSION
-            if length < 24 or minimum is not None:
-                raise ValueError(invalid)
-            platform, minimum = struct.unpack("<2I", stream.read(8))
-            if platform != 1:  # PLATFORM_MACOS
-                raise ValueError(invalid)
-        elif command == 0x24:  # LC_VERSION_MIN_MACOSX
-            if length != 16 or minimum is not None:
-                raise ValueError(invalid)
-            minimum = struct.unpack("<I", stream.read(4))[0]
-        stream.seek(start + length)
-    if stream.tell() != end or not minimum:
-        raise ValueError(invalid)
-    if minimum > os_major << 16:
-        version = f"{minimum >> 16}.{(minimum >> 8) & 0xFF}.{minimum & 0xFF}"
-        raise ValueError(
-            f"Tart source executable requires macOS {version}, beyond profile {os_major}"
-        )
-
-
 @dataclass(frozen=True)
 class _TartSourceInstall:
     source: VerifiedSourceArchive
@@ -169,11 +128,10 @@ def prepare_tart_source_install(
             companion.path.lstat().st_size,
             companion,
             label="Tart source executable",
+            options=["--tart-helper", str(os_major)],
         )
         if snapshot["sha256"] != companion.sha256:
             raise ValueError("VM Runner archive executable changed during Tart source preflight")
-        helper.seek(0)
-        _require_mac_arm64_source_helper(helper, snapshot["bytes"], os_major)
         captured.verify()
         yield _TartSourceInstall(captured, size, digest, helper, snapshot["sha256"])
 

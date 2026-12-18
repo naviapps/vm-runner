@@ -1,8 +1,6 @@
 import hashlib
-import io
 import json
 import os
-import platform
 import struct
 import subprocess
 import sys
@@ -13,13 +11,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tests._receipt_fixture import receipt_binary
+from tests._receipt_fixture import allow_non_macos_tart_helper, receipt_binary
+from vm_runner.archive_tool import _archive_tool
+from vm_runner.local import _capture_file_to
 from vm_runner.sources import _open_verified_source_archive, capture_pinned_archive
 from vm_runner.tart import (
     INSTALL_SOURCES,
     TRANSFER_SOURCE_HELPER,
     Tart,
-    _require_mac_arm64_source_helper,
     prepare_tart_source_install,
 )
 from vm_runner.workspace_source import _identity
@@ -102,8 +101,7 @@ class TartSourceTests(unittest.TestCase):
         )
         self.vm.execute = Mock(side_effect=self.run_guest)
         self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
-        if sys.platform != "darwin" or platform.machine() != "arm64":
-            self.enterContext(patch("vm_runner.tart._require_mac_arm64_source_helper"))
+        self.enterContext(allow_non_macos_tart_helper())
 
     def run_guest(self, *argv, **kwargs):
         return subprocess.run(argv, env=self.env, check=True, **kwargs)
@@ -296,21 +294,50 @@ class TartSourceTests(unittest.TestCase):
 
 
 class TartSourceExecutableTests(unittest.TestCase):
-    def test_arm64_macos_deployment_target_fits_the_guest_profile(self):
-        for cpu, build_platform, minor, diagnostic in (
-            (0x0100000C, 1, 0, None),
-            (0x01000007, 1, 0, "Expected an ARM64 macOS"),
-            (0x0100000C, 2, 0, "Expected an ARM64 macOS"),
-            (0x0100000C, 1, 1, "requires macOS 26.1.0, beyond profile 26"),
+    def test_capture_validates_the_deployment_target_on_the_staged_bytes(self):
+        fixture = Path(self.enterContext(tempfile.TemporaryDirectory())) / "helper"
+        self.enterContext(patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary())))
+        companion = _archive_tool()
+        build = struct.pack("<6I", 0x32, 24, 1, 26 << 16, 0, 0)
+        legacy = struct.pack("<4I", 0x24, 16, 26 << 16, 0)
+        newer = struct.pack("<6I", 0x32, 24, 1, (26 << 16) | (1 << 8), 0, 0)
+        ios = struct.pack("<6I", 0x32, 24, 2, 26 << 16, 0, 0)
+        invalid = "expected an ARM64 macOS"
+        for name, cpu, commands, diagnostic in (
+            ("current", 0x0100000C, [build], None),
+            ("legacy", 0x0100000C, [legacy], None),
+            ("wrong architecture", 0x01000007, [build], invalid),
+            ("wrong platform", 0x0100000C, [ios], invalid),
+            ("duplicate version", 0x0100000C, [build, legacy], invalid),
+            ("truncated command", 0x0100000C, [build[:-1]], invalid),
+            ("newer version", 0x0100000C, [newer], "requires macOS 26.1.0, beyond profile 26"),
         ):
-            with self.subTest(cpu=cpu, platform=build_platform, minor=minor):
-                header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 1, 24, 0, 0)
-                build = struct.pack(
-                    "<6I", 0x32, 24, build_platform, (26 << 16) | (minor << 8), 0, 0
-                )
-                stream = io.BytesIO(header + build)
-                if diagnostic:
+            with self.subTest(name=name), tempfile.TemporaryFile(buffering=0) as staged:
+                body = b"".join(commands)
+                header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, len(commands), len(body), 0, 0)
+                contents = header + body
+                fixture.write_bytes(contents)
+
+                def capture():
+                    return _capture_file_to(
+                        fixture,
+                        staged,
+                        len(contents),
+                        companion,
+                        label="Tart source executable",
+                        options=["--tart-helper", "26"],
+                    )
+
+                if diagnostic is not None:
                     with self.assertRaisesRegex(ValueError, diagnostic):
-                        _require_mac_arm64_source_helper(stream, len(header + build), 26)
+                        capture()
                 else:
-                    _require_mac_arm64_source_helper(stream, len(header + build), 26)
+                    self.assertEqual(
+                        capture(),
+                        {
+                            "bytes": len(contents),
+                            "sha256": hashlib.sha256(contents).hexdigest(),
+                        },
+                    )
+                    staged.seek(0)
+                    self.assertEqual(staged.read(), contents)

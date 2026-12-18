@@ -3,6 +3,7 @@
 pub(super) mod committed_git;
 pub(super) mod selected_zip;
 pub(super) mod sources;
+mod tart_helper;
 pub(super) mod tart_source;
 pub(super) mod trees;
 pub(super) mod workspace;
@@ -551,11 +552,34 @@ pub(super) fn capture_source_zip(
     path: &Path,
     maximum_bytes: u64,
     reserved: &[String],
+    file: File,
+) -> Result<Value> {
+    capture_verified_file(path, maximum_bytes, file, "source ZIP", |snapshot| {
+        validate_source_zip(snapshot, maximum_bytes, reserved)
+    })
+}
+
+pub(super) fn capture_tart_helper(
+    path: &Path,
+    maximum_bytes: u64,
+    os_major: u64,
+    file: File,
+) -> Result<Value> {
+    capture_verified_file(path, maximum_bytes, file, "Tart helper", |snapshot| {
+        tart_helper::validate(snapshot, os_major)
+    })
+}
+
+fn capture_verified_file(
+    path: &Path,
+    maximum_bytes: u64,
     mut file: File,
+    label: &str,
+    validate: impl FnOnce(File) -> Result<()>,
 ) -> Result<Value> {
     let info = file.metadata()?;
     if !info.is_file() || info.nlink() != 0 || info.len() != 0 || file.stream_position()? != 0 {
-        return Err("Input capture requires a new private source ZIP snapshot".into());
+        return Err(format!("Input capture requires a new private {label} snapshot").into());
     }
     let receipt = {
         let mut output = io::BufWriter::new(&mut file);
@@ -564,7 +588,7 @@ pub(super) fn capture_source_zip(
         receipt
     };
     file.rewind()?;
-    validate_source_zip(file, maximum_bytes, reserved)?;
+    validate(file)?;
     Ok(receipt)
 }
 

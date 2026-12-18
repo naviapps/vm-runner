@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import windows_source_helper_fixture
-from tests._receipt_fixture import hosted_source_zip, receipt_binary
+from tests._receipt_fixture import allow_non_macos_tart_helper, hosted_source_zip, receipt_binary
 from vm_runner.__main__ import launch_agent
 from vm_runner.config import load, match_profile, run_label
 from vm_runner.controller import (
@@ -1855,7 +1855,7 @@ macAddress = "00:00:00:00:00:01"
         with (
             patch("vm_runner.controller.prepare_sources", wraps=prepared),
             patch("vm_runner.sources._source_zip", hosted_source_zip),
-            patch("vm_runner.tart._require_mac_arm64_source_helper"),
+            allow_non_macos_tart_helper(),
             patch("subprocess.run", wraps=subprocess.run) as run,
         ):
             directory = run_job(*args)

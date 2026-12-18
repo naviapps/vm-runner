@@ -225,7 +225,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("36");
+            println!("37");
             return Ok(());
         }
         Some("--verify-artifact-transfer-v1") => {
@@ -352,6 +352,15 @@ fn run() -> Check<()> {
                         .collect::<Result<Vec<_>, _>>()?;
                     let snapshot = File::from(rustix::io::dup(io::stdout())?);
                     archive::capture_source_zip(Path::new(path), limit, &reserved, snapshot)?
+                }
+                [mode, os_major] if mode == "--tart-helper" => {
+                    let os_major = os_major
+                        .to_str()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .filter(|&value| value > 0)
+                        .ok_or("Invalid Tart profile macOS major version")?;
+                    let snapshot = File::from(rustix::io::dup(io::stdout())?);
+                    archive::capture_tart_helper(Path::new(path), limit, os_major, snapshot)?
                 }
                 _ => return Err("--capture-file-v1 requires PATH MAXIMUM_BYTES".into()),
             };
