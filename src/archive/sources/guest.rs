@@ -1,10 +1,14 @@
 //! Prepare a captured Git repository before exposing it to a guest command.
 
+pub(crate) mod batch;
+
 use super::{BRANCH_REF, private_directory, require_directory_identity, restore_pack_in};
 use crate::archive::workspace_git::offline_query;
 use crate::archive::{DIRECTORY_FLAGS, Kind, Paths, Result, committed_git, exact_parts, open_root};
 use crate::source_git_pack;
-use rustix::fs::{Dir, Mode, RenameFlags, fstat, mkdirat, openat, renameat_with};
+use rustix::fs::{
+    AtFlags, Dir, Mode, RenameFlags, Stat, fstat, mkdirat, openat, renameat_with, statat,
+};
 use rustix::io::Errno;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -99,22 +103,118 @@ fn install_checkout(staged: &File, checkout: &File) -> Result<()> {
     let mut moved = Vec::new();
     let result = (|| {
         for name in directory_names(staged)? {
-            renameat_with(staged, &name, checkout, &name, RenameFlags::NOREPLACE)?;
-            moved.push(name);
+            let identity = publish_entry(staged, checkout, &name)?;
+            moved.push((name, identity));
         }
         check_clean(checkout)
     })();
     if result.is_err() {
-        for name in moved.iter().rev() {
-            renameat_with(checkout, name, staged, name, RenameFlags::NOREPLACE)?;
-        }
+        rollback_entries(checkout, staged, moved)?;
     }
     result
 }
 
+fn publish_entry(from: &File, to: &File, name: &OsStr) -> Result<Stat> {
+    let identity = statat(from, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    renameat_with(from, name, to, name, RenameFlags::NOREPLACE)?;
+    Ok(identity)
+}
+
+fn rollback_entries(from: &File, to: &File, moved: Vec<(impl AsRef<OsStr>, Stat)>) -> Result<()> {
+    let mut error = None;
+    for (name, original) in moved.into_iter().rev() {
+        let name = name.as_ref();
+        let result: Result<()> = (|| {
+            let current = statat(from, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino) {
+                return Err("Published source changed before rollback".into());
+            }
+            renameat_with(from, name, to, name, RenameFlags::NOREPLACE)?;
+            Ok(())
+        })();
+        if let Err(failure) = result {
+            error.get_or_insert(failure);
+        }
+    }
+    error.map_or(Ok(()), Err)
+}
+
+fn owned_directory(path: &Path) -> Result<File> {
+    let directory = open_root(path)?;
+    let metadata = fstat(&directory)?;
+    if metadata.st_uid != rustix::process::geteuid().as_raw() || metadata.st_mode & 0o022 != 0 {
+        return Err("Expected an owned source staging directory".into());
+    }
+    Ok(directory)
+}
+
+fn protected_paths<'a>(
+    protected: impl IntoIterator<Item = &'a OsStr>,
+) -> Result<(Paths, BTreeSet<OsString>)> {
+    let mut roots = Paths::default();
+    roots.add(".git", true, Kind::Tar)?;
+    let mut expected = BTreeSet::new();
+    for entry in protected {
+        let name = entry.to_str().ok_or("Invalid protected source directory")?;
+        if exact_parts(name)?.count() != 1 || roots.add(name, true, Kind::Tar).is_err() {
+            return Err("Invalid protected source directory".into());
+        }
+        expected.insert(entry.to_owned());
+    }
+    Ok((roots, expected))
+}
+
+struct GitPack<'a> {
+    input: File,
+    size: u64,
+    revision: &'a str,
+    sha256: &'a str,
+    policy: &'a [u8],
+}
+
+fn restore_candidate(
+    candidate: &Path,
+    checkout: &File,
+    protected: Option<Paths>,
+    mut pack: GitPack<'_>,
+) -> Result<()> {
+    let (mirror, git_directory) = if protected.is_some() {
+        mkdirat(checkout, ".git", Mode::RWXU)?;
+        let git = openat(checkout, ".git", DIRECTORY_FLAGS, Mode::empty())?;
+        (candidate.join(".git"), Some(File::from(git)))
+    } else {
+        (candidate.to_owned(), None)
+    };
+    let repository = git_directory.as_ref().unwrap_or(checkout);
+    let before =
+        source_git_pack::check_input(&mut pack.input, pack.size, pack.revision, pack.sha256)?;
+    restore_pack_in(
+        repository,
+        &pack.input,
+        &before,
+        pack.size,
+        pack.revision,
+        pack.sha256,
+    )?;
+    require_directory_identity(&mirror, repository)?;
+    let paths = committed_git::validate(&mirror, pack.revision, pack.policy)?;
+
+    if let Some(mut roots) = protected {
+        for (name, is_directory) in paths.iter().filter(|(name, _)| !name.contains('/')) {
+            roots.add(name, *is_directory, Kind::Tar).map_err(|_| {
+                format!("Captured source path conflicts with a protected checkout path: {name}")
+            })?;
+        }
+        require_directory_identity(&mirror, repository)?;
+        checkout_revision(checkout, repository, pack.revision)?;
+        require_directory_identity(&mirror, repository)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(
     destination: Destination<'_>,
-    mut input: File,
+    input: File,
     size: u64,
     revision: &str,
     sha256: &str,
@@ -128,21 +228,13 @@ pub(crate) fn prepare(
     let name = path
         .file_name()
         .ok_or("Expected a source destination name")?;
-    let directory = open_root(parent)?;
-    let metadata = fstat(&directory)?;
-    if metadata.st_uid != rustix::process::geteuid().as_raw() || metadata.st_mode & 0o022 != 0 {
-        return Err("Expected an owned source staging directory".into());
-    }
-    let mut roots = Paths::default();
-    roots.add(".git", true, Kind::Tar)?;
-    let mut expected = BTreeSet::new();
-    for entry in protected.unwrap_or_default() {
-        let name = entry.to_str().ok_or("Invalid protected source directory")?;
-        if exact_parts(name)?.count() != 1 || roots.add(name, true, Kind::Tar).is_err() {
-            return Err("Invalid protected source directory".into());
-        }
-        expected.insert(entry.clone());
-    }
+    let directory = owned_directory(parent)?;
+    let (roots, expected) = protected_paths(
+        protected
+            .unwrap_or_default()
+            .iter()
+            .map(OsString::as_os_str),
+    )?;
     let existing = match openat(&directory, name, DIRECTORY_FLAGS, Mode::empty()) {
         Ok(_) if protected.is_none() => return Err("Source mirror already exists".into()),
         Ok(checkout) => {
@@ -161,34 +253,21 @@ pub(crate) fn prepare(
     mkdirat(&stage, "source", Mode::RWXU)?;
     let candidate = staging.path().join("source");
     let checkout = File::from(openat(&stage, "source", DIRECTORY_FLAGS, Mode::empty())?);
-    let (mirror, git_directory) = if protected.is_some() {
-        mkdirat(&checkout, ".git", Mode::RWXU)?;
-        let git = openat(&checkout, ".git", DIRECTORY_FLAGS, Mode::empty())?;
-        (candidate.join(".git"), Some(File::from(git)))
-    } else {
-        (candidate.clone(), None)
-    };
-    let repository = git_directory.as_ref().unwrap_or(&checkout);
-    let before = source_git_pack::check_input(&mut input, size, revision, sha256)?;
-    restore_pack_in(repository, &input, &before, size, revision, sha256)?;
-    require_directory_identity(&mirror, repository)?;
-    let paths = committed_git::validate(&mirror, revision, policy)?;
-
-    if protected.is_some() {
-        for (name, is_directory) in paths.iter().filter(|(name, _)| !name.contains('/')) {
-            roots.add(name, *is_directory, Kind::Tar).map_err(|_| {
-                format!("Captured source path conflicts with a protected checkout path: {name}")
-            })?;
-        }
-        require_directory_identity(&mirror, repository)?;
-        checkout_revision(&checkout, repository, revision)?;
-    }
+    restore_candidate(
+        &candidate,
+        &checkout,
+        protected.map(|_| roots),
+        GitPack {
+            input,
+            size,
+            revision,
+            sha256,
+            policy,
+        },
+    )?;
     require_directory_identity(parent, &directory)?;
     require_directory_identity(staging.path(), &stage)?;
     require_directory_identity(&candidate, &checkout)?;
-    if git_directory.is_some() {
-        require_directory_identity(&mirror, repository)?;
-    }
     if let Some(existing) = existing {
         require_directory_identity(path, &existing)?;
         check_protected(&existing, &expected)?;

@@ -797,6 +797,162 @@ const POLICY: &str = r#"{
     }
 }"#;
 
+fn prepare_guest_sources(fixture: &Fixture, root: &Path, plan: &Value) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
+        .arg("--prepare-guest-git-sources-v1")
+        .arg(root)
+        .env("GIT_DIR", fixture.repository.join(".git"))
+        .env("GIT_ALLOW_PROTOCOL", "https")
+        .stdin(fixture.stage(&serde_json::to_vec(plan).unwrap()))
+        .output()
+        .unwrap()
+}
+
+fn guest_source_fixture(fixture: &Fixture, root: &Path) -> Value {
+    DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("packs"))
+        .unwrap();
+    let source = |name: &str| {
+        let path = format!("packs/{name}.pack");
+        let output = fixture.export(&root.join(&path), &fixture.revision);
+        assert!(output.status.success(), "{output:?}");
+        json!({"path": path, "revision": fixture.revision, "sha256": sha256(&fs::read(root.join(&path)).unwrap())})
+    };
+    let policy: Value = serde_json::from_str(POLICY).unwrap();
+    json!({
+        "checkout": {
+            "directory": "app", "protected": ["Artifacts"], "source": source("app"), "policy": policy,
+        },
+        "mirrors": {
+            "directory": "repositories", "config": "gitconfig", "policy": policy,
+            "checkout": {"directory": "tools", "name": "runner"},
+            "packs": [
+                {"name": "runner", "url": "https://example.invalid/runner.git", "source": source("runner")},
+                {"name": "sdk", "url": "https://example.invalid/sdk.git", "source": source("sdk")},
+            ],
+        },
+    })
+}
+
+#[test]
+fn prepares_a_guest_checkout_mirrors_and_a_detached_tool_at_the_captured_commit() {
+    let mut fixture = Fixture::new();
+    fs::write(fixture.repository.join(".gitignore"), "/Artifacts/\n").unwrap();
+    fixture.commit();
+    let root = fixture.staging.join("guest # 日本語");
+    let artifacts = root.join("app/Artifacts");
+    fs::create_dir_all(&artifacts).unwrap();
+    fs::write(artifacts.join("receipt"), b"captured artifacts").unwrap();
+    let inode = artifacts.metadata().unwrap().ino();
+    let plan = guest_source_fixture(&fixture, &root);
+
+    let output = prepare_guest_sources(&fixture, &root, &plan);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(root.read_dir().unwrap().count(), 5);
+    assert_eq!(artifacts.metadata().unwrap().ino(), inode);
+    assert_eq!(
+        fs::read(artifacts.join("receipt")).unwrap(),
+        b"captured artifacts"
+    );
+    for name in ["runner", "sdk"] {
+        let output = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args([
+                "ls-remote",
+                &format!("https://example.invalid/{name}.git"),
+                "HEAD",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            format!("{}\tHEAD\n", fixture.revision).as_bytes()
+        );
+    }
+    for path in [root.join("app"), root.join("tools/runner")] {
+        assert_eq!(
+            git(&path, &["rev-parse", "--is-shallow-repository"], b""),
+            b"true\n"
+        );
+        assert_eq!(
+            fs::read(path.join(".git/HEAD")).unwrap(),
+            format!("{}\n", fixture.revision).as_bytes()
+        );
+        assert_eq!(
+            fs::read(path.join("source.txt")).unwrap(),
+            b"pinned source\n"
+        );
+    }
+    let app = root.join("app");
+    let runner = root.join("tools/runner");
+    let mirror = root.join("repositories/runner.git");
+    assert!(git(&app, &["for-each-ref"], b"").is_empty());
+    assert_eq!(
+        git(&runner, &["remote", "get-url", "origin"], b""),
+        format!("{}\n", mirror.display()).as_bytes()
+    );
+    fs::remove_dir_all(mirror).unwrap();
+    assert_eq!(
+        git(&runner, &["rev-list", "HEAD"], b""),
+        format!("{}\n", fixture.revision).as_bytes()
+    );
+}
+
+#[test]
+fn guest_source_failures_leave_protected_artifacts_and_existing_destinations_in_place() {
+    let fixture = Fixture::new();
+    let root = fixture.staging.join("guest");
+    let artifacts = root.join("app/Artifacts");
+    fs::create_dir_all(&artifacts).unwrap();
+    fs::write(artifacts.join("receipt"), b"keep in place").unwrap();
+    let inode = artifacts.metadata().unwrap().ino();
+    let plan = guest_source_fixture(&fixture, &root);
+    let assert_unmodified = || {
+        assert_eq!(root.read_dir().unwrap().count(), 2);
+        assert_eq!(root.join("app").read_dir().unwrap().count(), 1);
+        assert_eq!(artifacts.metadata().unwrap().ino(), inode);
+        assert_eq!(
+            fs::read(artifacts.join("receipt")).unwrap(),
+            b"keep in place"
+        );
+    };
+    let mut invalid = plan.clone();
+    invalid["mirrors"]["packs"][1]["source"]["sha256"] = json!("0".repeat(64));
+    rejected(
+        prepare_guest_sources(&fixture, &root, &invalid),
+        "Source pack checksum changed",
+    );
+    assert_unmodified();
+    // App checkout validation runs after the mirrors have been published.
+    rejected(
+        prepare_guest_sources(&fixture, &root, &plan),
+        "Captured source checkout must be clean",
+    );
+    assert_unmodified();
+    let config = root.join("gitconfig");
+    fs::write(&config, b"leave this alone").unwrap();
+    rejected(
+        prepare_guest_sources(&fixture, &root, &plan),
+        "Guest source destination already exists",
+    );
+    assert_eq!(fs::read(&config).unwrap(), b"leave this alone");
+    fs::remove_file(config).unwrap();
+    let pack = root.join("packs/sdk.pack");
+    fs::remove_file(&pack).unwrap();
+    symlink("runner.pack", pack).unwrap();
+    rejected(
+        prepare_guest_sources(&fixture, &root, &plan),
+        "Missing or unsafe captured Git source pack",
+    );
+    assert_unmodified();
+}
+
 #[test]
 fn prepares_a_clean_shallow_checkout_with_existing_artifacts_and_git_isolation() {
     let mut fixture = Fixture::new();

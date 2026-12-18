@@ -30,6 +30,7 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --restore-tart-source-git-pack-v1 MIRROR REVISION SHA256 OFFSET SIZE POLICY_JSON < SOURCE_TAR
        vm-runner-receipt --prepare-source-git-pack-v1 mirror MIRROR REVISION SHA256 SIZE POLICY_JSON
        vm-runner-receipt --prepare-source-git-pack-v1 checkout CHECKOUT REVISION SHA256 SIZE POLICY_JSON [PROTECTED_DIRECTORY ...]
+       vm-runner-receipt --prepare-guest-git-sources-v1 WORKSPACE < PLAN_JSON
        vm-runner-receipt --validate-committed-git-tree-v1 REPOSITORY REVISION
        vm-runner-receipt snapshot-workspace WORKSPACE [--maximum-bytes BYTES]
        vm-runner-receipt capture-gzip INPUT OUTPUT MAXIMUM_BYTES IDENTITY_JSON
@@ -730,6 +731,16 @@ fn run() -> Check<()> {
                 revision,
                 sha256,
                 policy.as_bytes(),
+            );
+        }
+        Some("--prepare-guest-git-sources-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [workspace] = args.as_slice() else {
+                return Err("--prepare-guest-git-sources-v1 requires WORKSPACE".into());
+            };
+            return archive::sources::guest::batch::prepare(
+                Path::new(workspace),
+                io::stdin().lock(),
             );
         }
         Some("--write-local-source-zip-v3") => {

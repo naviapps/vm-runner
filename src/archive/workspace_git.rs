@@ -195,6 +195,26 @@ pub(super) fn fetch_source(
     Ok(())
 }
 
+pub(super) fn clone_local_source(root: &File, source: &str, destination: &str) -> Result<()> {
+    let mut command = rooted_command(root)?;
+    command.env("GIT_ALLOW_PROTOCOL", "file");
+    run(
+        command,
+        &[
+            "clone",
+            "--no-checkout",
+            "--no-hardlinks",
+            "--",
+            source,
+            destination,
+        ],
+        None,
+        "Captured source clone",
+        300,
+    )?;
+    Ok(())
+}
+
 fn offline_command() -> Command {
     // Call only builtins that do not invoke project code, filters, hooks or fsmonitor.
     let mut command = Command::new("/usr/bin/git");
