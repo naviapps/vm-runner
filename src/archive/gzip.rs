@@ -7,9 +7,10 @@ use rustix::fs::{AtFlags, Mode, RenameFlags, fchmod, fstat, renameat_with, unlin
 use rustix::process::geteuid;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+const BUFFER_BYTES: usize = 128 * 1024;
 const SIZE_MISMATCH: &str = "Expanded gzip size differs from the expected size";
 
 fn file_path(path: &Path) -> Result<(&Path, &OsStr)> {
@@ -39,20 +40,27 @@ fn next_member(input: &mut impl BufRead) -> io::Result<bool> {
 }
 
 fn expand(mut input: impl BufRead, output: &mut File, size: u64, sha256: &str) -> Result<()> {
-    let mut output = ArchiveStream::new(output, size, SIZE_MISMATCH);
+    let mut output = BufWriter::with_capacity(
+        BUFFER_BYTES,
+        ArchiveStream::new(output, size, SIZE_MISMATCH),
+    );
     loop {
         let mut member = GzDecoder::new(&mut input);
-        let remaining = size - output.position();
+        let remaining = size - output.get_ref().position();
         io::copy(&mut member.by_ref().take(remaining), &mut output)?;
         // Reading after the declared size checks the trailer and detects any extra byte.
         if member.read(&mut [0])? != 0 {
             return Err(SIZE_MISMATCH.into());
         }
+        output.flush()?;
         if !next_member(&mut input)? {
             break;
         }
     }
-    let (actual_size, actual_sha256) = output.finish()?;
+    let (actual_size, actual_sha256) = output
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?
+        .finish()?;
     if size != actual_size {
         return Err(SIZE_MISMATCH.into());
     }
@@ -92,7 +100,12 @@ pub(crate) fn restore(input: &Path, output: &Path, size: u64, sha256: &str) -> R
         .expect("temporary filename")
         .to_owned();
     let result: Result<()> = (|| {
-        expand(BufReader::new(input), staged.as_file_mut(), size, sha256)?;
+        expand(
+            BufReader::with_capacity(BUFFER_BYTES, input),
+            staged.as_file_mut(),
+            size,
+            sha256,
+        )?;
         fchmod(staged.as_file(), Mode::RWXU)?;
         let current = fstat(open_root(output_parent)?)?;
         if (original.st_dev, original.st_ino) != (current.st_dev, current.st_ino) {
