@@ -2,6 +2,7 @@
 
 pub(super) mod committed_git;
 pub(super) mod gzip;
+pub(super) mod local_result;
 mod private_file;
 pub(super) mod selected_zip;
 pub(super) mod sources;

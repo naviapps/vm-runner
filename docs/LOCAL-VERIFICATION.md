@@ -305,9 +305,11 @@ never stops or restarts the controller and does not read `local.toml` or use Git
 authentication.
 
 Keep the results directory outside controller state. The executor stages result
-files privately beside the requested export and publishes them after cleanup.
-Recovery reads the canonical journal and log under controller state, including
-when the requested results directory is unavailable.
+files privately beside the requested export. After cleanup, the [Rust host
+companion](../README.md#install) copies the completed log and receipt, checks the
+staged result tree and publishes it with an atomic rename that preserves any
+existing destination. An export failure leaves the canonical receipt and log
+available under controller state.
 
 For a caller-validated archive, pass an `operation(session)` and optional
 `collect(session)` to `execute_job`. Pass literal guest argv to `session.execute`,
@@ -317,8 +319,8 @@ credentials. Clipboard, audio, USB and host directory shares are off by default.
 
 For Tart, `collect_tart_directory(session, root, exclude=())` collects one
 top-level guest directory. Use `session.collect_tar` when the caller supplies
-an uncompressed TAR command. Install the [Rust companion](../README.md#install)
-on the host before calling `execute_job` with a Tart collection callback.
+an uncompressed TAR command. Install the matching Rust host companion before
+calling `execute_job` with either provider.
 `VM_RUNNER_RECEIPT_BIN` selects an absolute executable path for wrappers that
 import VM Runner from a checkout. Set `profile["provider"] = "parallels"` for
 the Windows session methods described below.

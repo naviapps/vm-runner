@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
-const HOST_ARCHIVE_PROTOCOL: &str = "48";
+const HOST_ARCHIVE_PROTOCOL: &str = "49";
 
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
@@ -404,6 +404,13 @@ fn run() -> Check<()> {
             )?;
             writeln!(io::stdout().lock(), "{artifact}")?;
             return Ok(());
+        }
+        Some("--publish-local-result-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [job, staging] = args.as_slice() else {
+                return Err("--publish-local-result-v1 requires JOB STAGING".into());
+            };
+            return archive::local_result::publish(Path::new(job), Path::new(staging));
         }
         Some("--archive-tart-artifacts-v2") => {
             let args: Vec<_> = arguments.skip(1).collect();

@@ -400,14 +400,14 @@ def verify_workspace(
             else:
                 local.collect_tart_directory(session, "artifacts", maximum_bytes=MAXIMUM_BYTES)
 
-        options = {"provider_factory": Tart} if sources is not None and not windows else {}
+        options = {"_prepared_companion": companion}
+        if sources is not None and not windows:
+            options["provider_factory"] = Tart
         if guest_offline:
             options["guest_offline"] = True
         if command_input is not None:
             options["digest_owner_identity"] = True
-        if not windows:
-            options["_prepared_tart_extractor"] = companion
-        else:
+        if windows:
             options["windows_source_helper"] = helper
         return local.execute_job(
             config["host"],

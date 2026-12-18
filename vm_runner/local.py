@@ -4,10 +4,10 @@ Callers own payload validation, command selection and result acceptance. This mo
 never imports a product or treats a successful guest command as product acceptance.
 """
 
+import errno
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -730,36 +730,6 @@ def recover_local(host):
         raise RuntimeError("Local cleanup incomplete: " + receipt["cleanupError"])
 
 
-def _publish_local_result(job, result, destination):
-    """Publish only completed, private result files without replacing an existing export."""
-    for name in ("vm.log", "lease.json"):
-        with (job / name).open("rb") as source, (result / name).open("xb") as output:
-            shutil.copyfileobj(source, output)
-        (result / name).chmod(0o600)
-    for entry in result.rglob("*"):
-        info = entry.lstat()
-        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
-            raise ValueError("Unsafe local result entry: " + str(entry.relative_to(result)))
-    _publish_directory(result, destination)
-    sync_directory(destination.parent)
-
-
-def _publish_directory(result, destination):
-    """Move a staged directory into a new destination reserved by this process."""
-    destination.mkdir(mode=0o700)
-    reserved = destination.stat()
-    try:
-        result.rename(destination)
-    except BaseException:
-        try:
-            current = destination.lstat()
-            if (current.st_dev, current.st_ino) == (reserved.st_dev, reserved.st_ino):
-                destination.rmdir()
-        except OSError:
-            pass
-        raise
-
-
 def execute_job(
     host,
     profile,
@@ -775,7 +745,7 @@ def execute_job(
     digest_owner_identity=False,
     tart_source_archive=None,
     windows_source_helper=None,
-    _prepared_tart_extractor=None,
+    _prepared_companion=None,
 ):
     """Execute one caller-defined operation under the same lease used by Actions.
 
@@ -802,7 +772,6 @@ def execute_job(
     if windows_source_helper is not None and provider != "parallels":
         raise ValueError("A Windows source helper requires a Parallels profile")
     settings = local_host_settings(host, provider)
-    tart_extractor = None
     if provider == "parallels":
         from .local_windows import WindowsSession, validate
 
@@ -814,10 +783,9 @@ def execute_job(
     else:
         validate_tart_source(profile)
         validate_tart_resources(profile)
-        if collect is not None:
-            tart_extractor = _prepared_tart_extractor or _archive_tool()
-            if _prepared_tart_extractor is not None:
-                tart_extractor.verify()
+    companion = _prepared_companion or _archive_tool()
+    if _prepared_companion is not None:
+        companion.verify()
     with Lease(host["state"]), interruptible("VM execution"):
         recover_local(host)
         require_finished_actions(host["state"])
@@ -880,7 +848,7 @@ def execute_job(
                             save,
                             vm,
                             log,
-                            tart_extractor=tart_extractor,
+                            tart_extractor=companion,
                             tart_source_archive=tart_source_archive,
                         )
                     if prepare is None or prepare(session) is not False:
@@ -948,7 +916,17 @@ def execute_job(
             if receipt["state"] != "finished":
                 return directory, receipt
             destination = output / name
-            _publish_local_result(directory, result, destination)
+            with defer_termination():
+                try:
+                    companion.run(
+                        ["--publish-local-result-v1", directory, staging],
+                        failure="Cannot publish local result",
+                        start_new_session=True,
+                    )
+                except ValueError as error:
+                    if str(error) == "Local result path already exists":
+                        raise FileExistsError(errno.EEXIST, str(error), destination) from None
+                    raise
             return destination, receipt
 
 

@@ -156,6 +156,9 @@ class LocalTests(unittest.TestCase):
 
     def test_private_canonical_receipt_precedes_provider_construction_and_export(self):
         original = self.provider
+        results = self.root / "results"
+        results.mkdir()
+        results.chmod(0o775)
 
         def factory(host, profile, receipt, save, log, **options):
             path = Path(host["state"]) / "jobs" / receipt["name"] / ACTIVE_LOCAL_RECEIPT
@@ -165,12 +168,22 @@ class LocalTests(unittest.TestCase):
             return original(host, profile, receipt, save, log, **options)
 
         self.provider = factory
-        directory, receipt = self.run_job(Mock())
+
+        def operation(session):
+            report = session.directory / "report"
+            report.write_bytes(b"report contents")
+            report.chmod(0o644)
+
+        directory, receipt = self.run_job(operation)
         self.assertEqual(receipt["state"], "finished")
-        self.assertTrue((directory / "lease.json").exists())
-        self.assertFalse(
-            list((Path(self.host["state"]) / "jobs").glob("*/" + ACTIVE_LOCAL_RECEIPT))
-        )
+        canonical = Path(self.host["state"]) / "jobs" / receipt["name"]
+        self.assertEqual(results.stat().st_mode & 0o777, 0o775)
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((directory / "report").stat().st_mode & 0o777, 0o644)
+        for name in ("vm.log", "lease.json"):
+            self.assertEqual((directory / name).read_bytes(), (canonical / name).read_bytes())
+            self.assertEqual((directory / name).stat().st_mode & 0o777, 0o600)
+        self.assertFalse((canonical / ACTIVE_LOCAL_RECEIPT).exists())
 
     def test_failed_log_open_does_not_register_a_job_or_block_retry(self):
         open_path = Path.open
@@ -208,31 +221,73 @@ class LocalTests(unittest.TestCase):
 
     def test_existing_export_is_preserved_after_job_cleanup(self):
         destination = None
+        run = _ArchiveTool.run
 
         def operation(session):
             nonlocal destination
             destination = self.root / "results" / session.receipt["name"]
-            destination.mkdir(mode=0o700)
-            (destination / "existing").write_bytes(b"previous result")
 
-        with self.assertRaises(FileExistsError):
-            self.run_job(operation)
-        self.assertEqual((destination / "existing").read_bytes(), b"previous result")
-        self.assertFalse((destination / "lease.json").exists())
-        self.assertFalse(list((self.root / "results").glob(".vm-runner-*")))
-        self.assertEqual(self.events[-1], "cleanup")
+        def collide(tool, arguments, **options):
+            if arguments[0] == "--publish-local-result-v1":
+                self.assertEqual(self.events[-1], "cleanup")
+                destination.mkdir(mode=0o700)
+                if retained:
+                    (destination / "existing").write_bytes(retained)
+            return run(tool, arguments, **options)
+
+        for retained in (b"", b"previous result"):
+            with patch.object(_ArchiveTool, "run", collide), self.assertRaises(FileExistsError):
+                self.run_job(operation)
+            if retained:
+                self.assertEqual((destination / "existing").read_bytes(), retained)
+            else:
+                self.assertEqual(list(destination.iterdir()), [])
+            self.assertFalse((destination / "lease.json").exists())
+            self.assertFalse(list((self.root / "results").glob(".vm-runner-*")))
+            canonical = Path(self.host["state"]) / "jobs" / destination.name
+            self.assertEqual(
+                json.loads((canonical / "lease.json").read_text())["state"], "finished"
+            )
+            self.assertFalse((canonical / ACTIVE_LOCAL_RECEIPT).exists())
 
     def test_unsafe_result_entry_is_never_exported(self):
         protected = self.root / "existing.txt"
         protected.write_bytes(b"previous data")
 
         def operation(session):
-            (session.directory / "linked-artifact").symlink_to(protected)
+            nested = session.directory / "nested"
+            nested.mkdir()
+            make_unsafe(nested / "artifact")
 
-        with self.assertRaisesRegex(ValueError, "Unsafe local result entry"):
-            self.run_job(operation)
-        self.assertFalse(list((self.root / "results").iterdir()))
+        for make_unsafe in (
+            lambda path: path.symlink_to(protected),
+            lambda path: os.link(protected, path),
+            os.mkfifo,
+        ):
+            with self.assertRaisesRegex(ValueError, "Unsafe local result entry: nested/artifact"):
+                self.run_job(operation)
+            self.assertFalse(list((self.root / "results").iterdir()))
+            self.assertEqual(self.events[-1], "cleanup")
         self.assertEqual(protected.read_bytes(), b"previous data")
+
+    def test_result_publication_rejects_a_linked_staging_directory(self):
+        run = _ArchiveTool.run
+
+        def replace_stage(tool, arguments, **options):
+            if arguments[0] != "--publish-local-result-v1":
+                return run(tool, arguments, **options)
+            staging = Path(arguments[2])
+            original = staging.rename(staging.with_suffix(".original"))
+            staging.symlink_to(original, target_is_directory=True)
+            try:
+                return run(tool, arguments, **options)
+            finally:
+                staging.unlink()
+                original.rename(staging)
+
+        with patch.object(_ArchiveTool, "run", replace_stage), self.assertRaises(ValueError):
+            self.run_job(Mock())
+        self.assertEqual(list((self.root / "results").iterdir()), [])
         self.assertEqual(self.events[-1], "cleanup")
 
     def test_legacy_active_pointer_requires_recovery_with_previous_release(self):
@@ -1292,7 +1347,7 @@ class LocalTests(unittest.TestCase):
                 self.assertFalse(local._valid_tart_member(entry | {"mode": invalid}, 1024))
         self.assertTrue(local._valid_tart_member(entry | {"mode": 0o4700}, 1024))
 
-    def test_tart_collection_requires_the_host_companion_before_creating_the_vm(self):
+    def test_local_job_requires_the_host_companion_before_creating_the_vm(self):
         legacy = self.root / "legacy-helper"
         legacy.write_text('#!/bin/sh\nprintf "33\\n"\n')
         legacy.chmod(0o700)
@@ -1302,7 +1357,7 @@ class LocalTests(unittest.TestCase):
                 patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(helper)}),
                 self.assertRaisesRegex(ValueError, "VM_RUNNER_RECEIPT_BIN"),
             ):
-                self.run_job(Mock(), collect=Mock())
+                self.run_job(Mock())
         self.assertFalse(self.events)
         self.assertFalse((self.root / "results").exists())
 
@@ -1316,16 +1371,22 @@ class LocalTests(unittest.TestCase):
             with helper.open("ab") as stream:
                 stream.write(b"replaced fixture bytes")
 
-        with patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(helper)}):
-            directory, receipt = self.run_job(
+        with (
+            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(helper)}),
+            self.assertRaisesRegex(ValueError, "archive executable changed after preflight"),
+        ):
+            self.run_job(
                 operation, collect=lambda session: session.collect_tar(["/usr/bin/tar", "-cf", "-"])
             )
+        (directory,) = (Path(self.host["state"]) / "jobs").iterdir()
+        receipt = json.loads((directory / "lease.json").read_text())
+        self.assertEqual(receipt["state"], "finished")
         self.assertEqual(
             receipt["artifactError"], "VM Runner archive executable changed after preflight"
         )
         self.assertNotIn("artifactExtractorSHA256", receipt)
-        self.assertFalse((directory / "guest-results.tar").exists())
-        self.assertFalse((directory / "results").exists())
+        self.assertEqual(list((self.root / "results").iterdir()), [])
+        self.assertEqual(self.events[-1], "cleanup")
 
     def test_late_artifact_collisions_keep_existing_results_and_do_not_publish_partial_output(self):
         def operation(session):
