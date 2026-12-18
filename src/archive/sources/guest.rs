@@ -1,10 +1,9 @@
 //! Prepare a captured Git repository before exposing it to a guest command.
 
-use super::{BRANCH_REF, require_directory_identity, restore_git_pack};
+use super::{BRANCH_REF, private_directory, require_directory_identity, restore_pack_in};
 use crate::archive::workspace_git::offline_query;
-use crate::archive::{
-    DIRECTORY_FLAGS, Kind, Paths, Result, committed_git, exact_parts, open_directory, open_root,
-};
+use crate::archive::{DIRECTORY_FLAGS, Kind, Paths, Result, committed_git, exact_parts, open_root};
+use crate::source_git_pack;
 use rustix::fs::{Dir, Mode, RenameFlags, fstat, mkdirat, openat, renameat_with};
 use rustix::io::Errno;
 use std::collections::BTreeSet;
@@ -64,17 +63,15 @@ fn check_clean(checkout: &File) -> Result<()> {
     Ok(())
 }
 
-fn checkout_revision(path: &Path, revision: &str) -> Result<File> {
-    let repository = open_directory(&path.join(".git"))?;
+fn checkout_revision(checkout: &File, repository: &File, revision: &str) -> Result<()> {
     offline_query(
-        &repository,
+        repository,
         &["config", "--local", "core.bare", "false"],
         None,
         "Captured source checkout configuration",
     )?;
-    let checkout = open_directory(path)?;
     offline_query(
-        &checkout,
+        checkout,
         &[
             "-c",
             "core.attributesFile=/dev/null",
@@ -89,12 +86,12 @@ fn checkout_revision(path: &Path, revision: &str) -> Result<File> {
         "Captured source checkout",
     )?;
     offline_query(
-        &checkout,
+        checkout,
         &["update-ref", "-d", BRANCH_REF, revision],
         None,
         "Captured source ref removal",
     )?;
-    Ok(checkout)
+    Ok(())
 }
 
 fn install_checkout(staged: &File, checkout: &File) -> Result<()> {
@@ -117,7 +114,7 @@ fn install_checkout(staged: &File, checkout: &File) -> Result<()> {
 
 pub(crate) fn prepare(
     destination: Destination<'_>,
-    input: File,
+    mut input: File,
     size: u64,
     revision: &str,
     sha256: &str,
@@ -160,40 +157,47 @@ pub(crate) fn prepare(
         .prefix(".vm-runner-source-")
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
-    let stage = open_directory(staging.path())?;
+    let stage = private_directory(staging.path())?;
+    mkdirat(&stage, "source", Mode::RWXU)?;
     let candidate = staging.path().join("source");
-    let mirror = if protected.is_some() {
-        mkdirat(&stage, "source", Mode::RWXU)?;
-        candidate.join(".git")
+    let checkout = File::from(openat(&stage, "source", DIRECTORY_FLAGS, Mode::empty())?);
+    let (mirror, git_directory) = if protected.is_some() {
+        mkdirat(&checkout, ".git", Mode::RWXU)?;
+        let git = openat(&checkout, ".git", DIRECTORY_FLAGS, Mode::empty())?;
+        (candidate.join(".git"), Some(File::from(git)))
     } else {
-        candidate.clone()
+        (candidate.clone(), None)
     };
-    restore_git_pack(&mirror, input, size, revision, sha256)?;
+    let repository = git_directory.as_ref().unwrap_or(&checkout);
+    let before = source_git_pack::check_input(&mut input, size, revision, sha256)?;
+    restore_pack_in(repository, &input, &before, size, revision, sha256)?;
+    require_directory_identity(&mirror, repository)?;
     let paths = committed_git::validate(&mirror, revision, policy)?;
 
-    let staged_checkout = if protected.is_some() {
+    if protected.is_some() {
         for (name, is_directory) in paths.iter().filter(|(name, _)| !name.contains('/')) {
             roots.add(name, *is_directory, Kind::Tar).map_err(|_| {
                 format!("Captured source path conflicts with a protected checkout path: {name}")
             })?;
         }
-        Some(checkout_revision(&candidate, revision)?)
-    } else {
-        None
-    };
+        require_directory_identity(&mirror, repository)?;
+        checkout_revision(&checkout, repository, revision)?;
+    }
     require_directory_identity(parent, &directory)?;
-    match (existing, staged_checkout) {
-        (Some(existing), Some(checkout)) => {
-            require_directory_identity(path, &existing)?;
-            check_protected(&existing, &expected)?;
-            install_checkout(&checkout, &existing)?;
+    require_directory_identity(staging.path(), &stage)?;
+    require_directory_identity(&candidate, &checkout)?;
+    if git_directory.is_some() {
+        require_directory_identity(&mirror, repository)?;
+    }
+    if let Some(existing) = existing {
+        require_directory_identity(path, &existing)?;
+        check_protected(&existing, &expected)?;
+        install_checkout(&checkout, &existing)?;
+    } else {
+        if protected.is_some() {
+            check_clean(&checkout)?;
         }
-        (_, checkout) => {
-            if let Some(checkout) = checkout {
-                check_clean(&checkout)?;
-            }
-            renameat_with(&stage, "source", &directory, name, RenameFlags::NOREPLACE)?;
-        }
+        renameat_with(&stage, "source", &directory, name, RenameFlags::NOREPLACE)?;
     }
     staging.close()?;
     Ok(())

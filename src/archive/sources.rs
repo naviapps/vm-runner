@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -759,16 +759,7 @@ pub(crate) fn restore_git_pack(
             Mode::empty(),
         )?
         .into();
-        install_pack(
-            &staged_directory,
-            input.try_clone()?,
-            size,
-            revision,
-            Some(sha256),
-        )?;
-        if file_identity(&input.metadata()?) != file_identity(&before) {
-            return Err("Source pack changed during Git verification".into());
-        }
+        restore_pack_in(&staged_directory, &input, &before, size, revision, sha256)?;
         require_parent()?;
         renameat_with(
             &directory,
@@ -783,6 +774,21 @@ pub(crate) fn restore_git_pack(
         fs::remove_dir_all(&staged)?;
     }
     result
+}
+
+fn restore_pack_in(
+    mirror: &File,
+    input: &File,
+    before: &Metadata,
+    size: u64,
+    revision: &str,
+    sha256: &str,
+) -> Result<()> {
+    install_pack(mirror, input.try_clone()?, size, revision, Some(sha256))?;
+    if file_identity(&input.metadata()?) != file_identity(before) {
+        return Err("Source pack changed during Git verification".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_offline(

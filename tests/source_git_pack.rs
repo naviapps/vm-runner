@@ -819,6 +819,34 @@ fn rejects_dirty_destinations_and_rolls_back_a_checkout_when_artifacts_are_unign
 }
 
 #[test]
+fn discards_prepared_checkout_with_a_mismatched_pack_digest() {
+    let fixture = Fixture::new();
+    let pack = fixture.pack("");
+    let checkout = fixture.staging.join("checkout");
+    let artifacts = checkout.join("Artifacts");
+    fs::create_dir_all(&artifacts).unwrap();
+    fs::write(artifacts.join("retained"), b"protected").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
+        .args(["--prepare-source-git-pack-v1", "checkout"])
+        .arg(&checkout)
+        .args([
+            &fixture.revision,
+            &"0".repeat(64),
+            &pack.len().to_string(),
+            POLICY,
+            "Artifacts",
+        ])
+        .stdin(fixture.stage(&pack))
+        .output()
+        .unwrap();
+    rejected(output, "Source pack checksum changed");
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 1);
+    assert_eq!(checkout.read_dir().unwrap().count(), 1);
+    assert_eq!(fs::read(artifacts.join("retained")).unwrap(), b"protected");
+}
+
+#[test]
 fn admits_bare_mirrors_and_rejects_a_policy_violation_before_installing() {
     let mut fixture = Fixture::new();
     let mirror = fixture.staging.join("verified.git");
