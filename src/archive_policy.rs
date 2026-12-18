@@ -8,6 +8,7 @@ use unicode_normalization::UnicodeNormalization;
 use zip::{CompressionMethod, ZipArchive};
 
 pub(crate) const MAXIMUM_ZIP_ENTRIES: usize = 100_000;
+pub(crate) const WINDOWS_SOURCE_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const LEASE_NAME: &str = "lease.json";
 pub(crate) const UPLOAD_RECORD: &str = ".source-upload.json";
 pub(crate) const UPLOAD_PENDING: &str = ".source-upload.json.pending";

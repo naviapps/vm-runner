@@ -568,6 +568,33 @@ fn run() -> Check<()> {
             writeln!(io::stderr().lock(), "{receipt}")?;
             return Ok(());
         }
+        Some("--frame-windows-source-chunk-v1") => {
+            let args: Vec<_> = arguments
+                .skip(1)
+                .map(|value| {
+                    value
+                        .into_string()
+                        .map_err(|_| "Invalid Windows upload frame")
+                })
+                .collect::<Result<_, _>>()?;
+            let [work, lease, offset, size] = args.as_slice() else {
+                return Err(
+                    "--frame-windows-source-chunk-v1 requires WORK LEASE OFFSET SIZE".into(),
+                );
+            };
+            let file = File::from(rustix::io::dup(io::stdin())?);
+            let mut output = BufWriter::new(io::stdout().lock());
+            archive::windows_source::upload_chunk(
+                &file,
+                work,
+                lease,
+                offset.parse()?,
+                size.parse()?,
+                &mut output,
+            )?;
+            output.flush()?;
+            return Ok(());
+        }
         Some("--verify-offline-source-zip-v3") => {
             use archive::sources::OfflinePins;
 

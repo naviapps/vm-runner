@@ -1,18 +1,23 @@
-//! Admit source ZIPs for the local Windows transport before guest ownership is acquired.
+//! Admit and frame captured source ZIPs for the Windows transport.
 
 use super::{
     Result, SourceMember, capture_verified_file, open_directory, staged_identity, stat_identity,
 };
 use crate::archive_policy::{
-    exact_parts, invalid_source_zip, regular_zip_member, visit_source_zip,
+    WINDOWS_SOURCE_CHUNK_BYTES, exact_parts, invalid_source_zip, regular_zip_member,
+    visit_source_zip,
 };
-use crate::digest::DigestReader;
+use crate::archive_writer::MAXIMUM_BYTES;
+use crate::digest::{DigestReader, hex_digest};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rustix::fs::fstat;
 use rustix::process::getuid;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{BufReader, Read, Seek, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use zip::ZipArchive;
 
@@ -35,6 +40,44 @@ fn check_source_zip_size(metadata: &Metadata, maximum_bytes: u64) -> Result<()> 
     if metadata.len() > maximum_bytes {
         return Err("Source archive exceeds size limit".into());
     }
+    Ok(())
+}
+
+pub(crate) fn upload_chunk(
+    file: &File,
+    work: &str,
+    lease: &str,
+    offset: u64,
+    size: u64,
+    output: impl Write,
+) -> Result<()> {
+    let before = fstat(file)?;
+    check_source_zip_size(&file.metadata()?, MAXIMUM_BYTES)?;
+    if before.st_size as u64 != size {
+        return Err("Windows source archive size changed during upload".into());
+    }
+    if !offset.is_multiple_of(WINDOWS_SOURCE_CHUNK_BYTES) || offset >= size {
+        return Err("Invalid Windows source upload offset".into());
+    }
+    let bytes = (size - offset).min(WINDOWS_SOURCE_CHUNK_BYTES);
+    let mut chunk = vec![0; usize::try_from(bytes)?];
+    // The controller keeps this descriptor for guards and recovery. A positional
+    // read allows the companion to leave its position unchanged.
+    file.read_exact_at(&mut chunk, offset)?;
+    if stat_identity(&fstat(file)?) != stat_identity(&before) {
+        return Err("Windows source archive changed during upload".into());
+    }
+    serde_json::to_writer(
+        output,
+        &json!({
+            "action": "chunk",
+            "work": work,
+            "lease": lease,
+            "offset": offset,
+            "sha256": hex_digest(&Sha256::digest(&chunk)),
+            "data": BASE64_STANDARD.encode(&chunk),
+        }),
+    )?;
     Ok(())
 }
 

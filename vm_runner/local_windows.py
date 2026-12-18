@@ -1,7 +1,6 @@
 """Local sessions composed with the designated Parallels provider, without a runner."""
 
 import base64
-import hashlib
 import json
 import os
 import re
@@ -435,12 +434,42 @@ class WindowsSession:
 
         remaining()
         source.verify()
+        try:
+            companion = _archive_tool(timeout=remaining())
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("Source archive framing exceeded its deadline") from None
         helper = None
         if helper_args is None:
             if "windowsHelper" in self.receipt:
                 helper_args = self.vm._windows_helper_args(self.work)
             else:
-                helper = prepare_windows_source_helper(self.vm.host, timeout=min(30, remaining()))
+                helper = prepare_windows_source_helper(
+                    self.vm.host, companion=companion, timeout=min(30, remaining())
+                )
+
+        def chunk_frame(offset):
+            source.verify()
+            command = "--frame-windows-source-chunk-v1"
+            try:
+                frame = companion.run(
+                    [command, self.work, self.lease, str(offset), str(size)],
+                    stdin=snapshot,
+                    timeout=min(60, remaining()),
+                    failure="Cannot frame Windows source upload",
+                ).stdout
+            except subprocess.TimeoutExpired:
+                raise TimeoutError("Source archive framing exceeded its deadline") from None
+            except ValueError as error:
+                if str(error) != f"Unrecognized argument {command}":
+                    raise
+                raise ValueError(
+                    "Install the matching host vm-runner-receipt or set VM_RUNNER_RECEIPT_BIN "
+                    "for Windows source upload"
+                ) from None
+            source.verify()
+            return frame
+
+        frame = chunk_frame(0)
         remaining()
         self.receipt["sourceArchive"] = {"bytes": size, "sha256": digest, "complete": False}
         self.save()
@@ -452,23 +481,10 @@ class WindowsSession:
         script = _windows_helper_script(
             *helper_args, _windows_helper_stdin("--windows-source-upload-v2")
         )
-        snapshot.seek(0)
-        offset = 0
-        while offset < size:
-            chunk = snapshot.read(min(SOURCE_CHUNK_BYTES, size - offset))
-            if not chunk:
-                raise ValueError("Windows source archive was truncated during upload")
+        for offset in range(0, size, SOURCE_CHUNK_BYTES):
+            if offset:
+                frame = chunk_frame(offset)
             source.verify()
-            frame = json.dumps(
-                {
-                    "action": "chunk",
-                    "work": self.work,
-                    "lease": self.lease,
-                    "offset": offset,
-                    "data": base64.b64encode(chunk).decode(),
-                    "sha256": hashlib.sha256(chunk).hexdigest(),
-                }
-            ).encode()
             for attempt in range(3):
                 try:
                     self._transport(
@@ -487,9 +503,8 @@ class WindowsSession:
                     )
                     self.save()
                     time.sleep(min(1, remaining()))
-            offset += len(chunk)
-        if snapshot.read(1):
-            raise ValueError("Windows source archive grew during upload")
+        if os.fstat(snapshot.fileno()).st_size != size:
+            raise ValueError("Windows source archive size changed during upload")
         source.verify()
         self._extract(
             script,

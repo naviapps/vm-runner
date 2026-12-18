@@ -1,7 +1,9 @@
 //! Store and acknowledge a leased Windows source upload.
 
 use crate::Check;
-use crate::archive_policy::{LEASE_NAME, UPLOAD_PENDING, UPLOAD_RECORD};
+use crate::archive_policy::{
+    LEASE_NAME, UPLOAD_PENDING, UPLOAD_RECORD, WINDOWS_SOURCE_CHUNK_BYTES,
+};
 use crate::archive_writer::MAXIMUM_BYTES;
 use crate::digest::{DigestReader, hex_digest};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -11,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+const CHUNK_BYTES: u64 = WINDOWS_SOURCE_CHUNK_BYTES;
 const ENCODED_CHUNK_BYTES: u64 = CHUNK_BYTES.div_ceil(3) * 4;
 // Permit two long Windows paths even when every UTF-16 code unit is escaped in JSON.
 const REQUEST_METADATA_BYTES: u64 = 512 * 1024;

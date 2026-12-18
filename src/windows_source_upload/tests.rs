@@ -43,6 +43,32 @@ fn digest(data: &[u8]) -> String {
     hex_digest(&Sha256::digest(data))
 }
 
+#[cfg(not(windows))]
+#[test]
+fn host_frames_use_the_open_archive_and_match_the_guest_receiver() {
+    use crate::archive::windows_source::upload_chunk;
+
+    let fixture = Fixture::new();
+    let mut input = tempfile::tempfile().unwrap();
+    let data = b"\0source\n\xff";
+    input.write_all(data).unwrap();
+    let work = fixture.work.to_str().unwrap();
+    let size = data.len() as u64;
+    let mut frame = Vec::new();
+    upload_chunk(&input, work, "fixture", 0, size, &mut frame).unwrap();
+    assert_eq!(input.stream_position().unwrap(), size);
+    assert_eq!(
+        receive(frame.as_slice(), |_, _| unreachable!()).unwrap(),
+        COMPLETE
+    );
+    assert_eq!(fs::read(fixture.work.join(ARCHIVE_NAME)).unwrap(), data);
+
+    frame.clear();
+    assert!(upload_chunk(&input, work, "fixture", 1, size, &mut frame).is_err());
+    assert!(upload_chunk(&input, work, "fixture", 0, size + 1, &mut frame).is_err());
+    assert!(frame.is_empty());
+}
+
 #[test]
 fn native_frames_preserve_binary_ranges_and_extraction_recovery_status() {
     let fixture = Fixture::new();

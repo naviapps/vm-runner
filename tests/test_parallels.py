@@ -42,6 +42,7 @@ from vm_runner.parallels import (
     script_frame,
     validate_machine,
 )
+from vm_runner.workspace_source import _identity
 
 WINDOWS_SOURCE_SETUP = "--setup-source-git-packs-windows-v1"
 WINDOWS_SOURCE_UPLOAD = "--windows-source-upload-v2"
@@ -792,12 +793,14 @@ class ParallelsTests(unittest.TestCase):
 
     def install_sources(self, directory, archive, digest, log):
         data = archive.read_bytes()
-        with io.BytesIO(data) as stream:
-            source = _VerifiedGitSources(
+        with tempfile.TemporaryFile(buffering=0) as stream:
+            stream.write(data)
+            source = _VerifiedGitSources.detached(
                 stream,
                 len(data),
                 hashlib.sha256(data).hexdigest(),
-                manifest_sha256=self.manifest_digest,
+                _identity(os.fstat(stream.fileno())),
+                self.manifest_digest,
             )
             self.vm.install_sources(
                 directory, archive, digest, log, source_helper=self.helper, verified_archive=source

@@ -635,7 +635,13 @@ class WindowsSessionTests(unittest.TestCase):
                 patch.object(self.session, "_initialize") as initialize,
             ):
                 self.session.upload_archive(self.payload, timeout=10)
-        self.assertEqual(preflight, [("--capture-file-v1", "--source-zip", 10)])
+        self.assertEqual(
+            preflight,
+            [
+                ("--capture-file-v1", "--source-zip", 10),
+                ("--frame-windows-source-chunk-v1", "0", 3),
+            ],
+        )
         initialize.assert_called_once_with(deadline=10)
         self.assertEqual(
             [call.kwargs["timeout"] for call in self.vm.powershell.call_args_list], [3, 3]
@@ -644,6 +650,22 @@ class WindowsSessionTests(unittest.TestCase):
             [call.kwargs.get("deadline") for call in self.vm.powershell.call_args_list], [10, 10]
         )
         self.assertTrue(self.receipt["sourceArchive"]["complete"])
+
+    def test_stale_host_companion_fails_before_guest_upload(self):
+        original_run = local._ArchiveTool.run
+
+        def run(tool, arguments, **options):
+            if arguments[0] == "--frame-windows-source-chunk-v1":
+                raise ValueError(f"Unrecognized argument {arguments[0]}")
+            return original_run(tool, arguments, **options)
+
+        with (
+            patch.object(local._ArchiveTool, "run", run),
+            self.assertRaisesRegex(ValueError, "Install the matching host vm-runner-receipt"),
+        ):
+            self.session.upload_archive(self.payload)
+        self.vm.powershell.assert_not_called()
+        self.assertNotIn("sourceArchive", self.receipt)
 
     def test_late_extraction_acknowledgment_leaves_the_source_receipt_incomplete(self):
         self.session.uploaded = True

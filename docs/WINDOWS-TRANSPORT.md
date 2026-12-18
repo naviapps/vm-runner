@@ -63,10 +63,13 @@ unlinked upload file. The host binds both files to the writer's receipt.
 The archive and declared expanded contents each have a 64 MiB limit. The transport accepts
 Stored or Deflated regular files and directories, rejecting path escapes, links, duplicates,
 reserved ownership names and Windows aliases,
-including conflicting implicit directory names. The host sends chunks of up to
-8 MiB within one upload deadline. The protected Parallels transport pipes bounded
-JSON frames directly to the pinned Rust helper. The helper decodes the base64
-chunk bytes, exclusively claims each range, writes it to the guest ZIP and
+including conflicting implicit directory names. The matching host companion
+reads up to 8 MiB at a time from the captured ZIP descriptor, checks its identity
+and size, and encodes the chunk with its digest in a bounded JSON frame. The
+controller retains that frame for any retry within the upload deadline. The
+protected Parallels transport passes it directly to the pinned Rust guest helper.
+The guest helper decodes the base64 chunk bytes, exclusively claims each range,
+writes it to the guest ZIP and
 publishes its marker after syncing the bytes. A retry sends the identical frame
 and checks the recorded range against the same bytes. The helper
 claims extraction once and requires every range to be complete. It checks the
