@@ -25,10 +25,9 @@ from .guest_environment import (
     windows_tool_path,
 )
 from .parallels import (
-    SOURCE_PACK_HELPER,
     WINDOWS_GUEST_FILES,
-    WINDOWS_HELPER_DIRECTORY,
     _windows_helper_script,
+    _windows_helper_stdin,
     prepare_windows_source_helper,
     private_directory_acl,
     python_stdin_script,
@@ -290,17 +289,14 @@ class WindowsSession:
             options.setdefault("stderr", self.log)
         return self.vm.powershell(script, require_running=True, **options)
 
-    def _python(self, action, value, *, timeout, helper_args=None, **options):
+    def _python(self, action, value, *, timeout, **options):
         # All retries in this lease must use the same guest helper program.
         if self._python_script is None:
             self._python_script = python_stdin_script(
                 self.vm.profile, local_guest_source(), isolated=False
             )
-        script = self._python_script
-        if helper_args is not None:
-            script = _windows_helper_script(*helper_args, script)
         return self._transport(
-            script,
+            self._python_script,
             input=json.dumps(dict(value, action=action)).encode(),
             timeout=timeout,
             **options,
@@ -381,17 +377,16 @@ class WindowsSession:
         self.uploaded = True
         self.save()
 
-    def _extract(self, value, *, deadline, helper_args):
+    def _extract(self, script, value, *, deadline):
         def request(action):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Source extraction exceeded its deadline")
-            self._python(
-                action,
-                value,
+            self._transport(
+                script,
+                input=json.dumps(dict(value, action=action)).encode(),
                 timeout=remaining,
                 deadline=deadline,
-                helper_args=helper_args,
             )
 
         receipt = self.receipt["sourceArchive"]
@@ -454,8 +449,9 @@ class WindowsSession:
             remaining()
             self.vm.install_windows_helper(self.work, helper, deadline=deadline)
             helper_args = self.vm._windows_helper_args(self.work)
-        job, _, _ = helper_args
-        executable = str(job / WINDOWS_HELPER_DIRECTORY / SOURCE_PACK_HELPER)
+        script = _windows_helper_script(
+            *helper_args, _windows_helper_stdin("--windows-source-upload-v2")
+        )
         snapshot.seek(0)
         offset = 0
         while offset < size:
@@ -463,22 +459,20 @@ class WindowsSession:
             if not chunk:
                 raise ValueError("Windows source archive was truncated during upload")
             source.verify()
-            value = {
-                "work": self.work,
-                "helper": executable,
-                "lease": self.lease,
-                "offset": offset,
-                "data": base64.b64encode(chunk).decode(),
-                "sha256": hashlib.sha256(chunk).hexdigest(),
-            }
+            frame = json.dumps(
+                {
+                    "action": "chunk",
+                    "work": self.work,
+                    "lease": self.lease,
+                    "offset": offset,
+                    "data": base64.b64encode(chunk).decode(),
+                    "sha256": hashlib.sha256(chunk).hexdigest(),
+                }
+            ).encode()
             for attempt in range(3):
                 try:
-                    self._python(
-                        "chunk",
-                        value,
-                        timeout=min(60, remaining()),
-                        deadline=deadline,
-                        helper_args=helper_args,
+                    self._transport(
+                        script, input=frame, timeout=min(60, remaining()), deadline=deadline
                     )
                     break
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
@@ -498,18 +492,18 @@ class WindowsSession:
             raise ValueError("Windows source archive grew during upload")
         source.verify()
         self._extract(
+            script,
             {
                 "work": self.work,
                 "workspace": self.guest,
-                "helper": executable,
                 "lease": self.lease,
                 "bytes": size,
                 "sha256": digest,
             },
             deadline=deadline,
-            helper_args=helper_args,
         )
         source.verify()
+        remaining()
         self.receipt["sourceArchive"]["complete"] = True
         self.save()
 

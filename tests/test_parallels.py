@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path, PureWindowsPath
@@ -43,6 +44,7 @@ from vm_runner.parallels import (
 )
 
 WINDOWS_SOURCE_SETUP = "--setup-source-git-packs-windows-v1"
+WINDOWS_SOURCE_UPLOAD = "--windows-source-upload-v2"
 
 
 class InputDesktopTests(unittest.TestCase):
@@ -680,7 +682,7 @@ class ParallelsTests(unittest.TestCase):
         self.source_calls = []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
-        self.helper_protocol = b"7\r\n"
+        self.helper_protocol = b"8\r\n"
         helper_path = Path(self.temporary.name) / SOURCE_PACK_HELPER
         self.vm.host.update(windows_source_helper_fixture(helper_path))
         self.helper = prepare_windows_source_helper(self.vm.host)
@@ -711,7 +713,7 @@ class ParallelsTests(unittest.TestCase):
             value = json.loads(options["input"])
             if WINDOWS_SOURCE_SETUP in script:
                 self.source_calls.append(("setup", value, options))
-                self.assertEqual(self.receipt["windowsHelper"]["protocol"], 7)
+                self.assertEqual(self.receipt["windowsHelper"]["protocol"], 8)
                 self.assertIn("Get-FileHash -InputStream $f", script)
                 self.assertIn(self.helper.sha256, script)
                 self.assertIn(lease, script)
@@ -747,7 +749,17 @@ class ParallelsTests(unittest.TestCase):
                 return Mock(stdout=b'{"complete":true}')
             action = value["action"]
             self.source_calls.append((action, value.copy(), options))
-            for key in ("directory", "work", "workspace", "archive", "helper"):
+            if action in ("chunk", "extract"):
+                self.assertNotEqual(value["lease"], lease)
+                self.assertNotIn("helper", value)
+                helper = PureWindowsPath(self.runner_directory) / WINDOWS_HELPER_DIRECTORY
+                self.assertIn(f"$p='{helper / SOURCE_PACK_HELPER}'", script)
+                self.assertIn("Get-FileHash -InputStream $f", script)
+                self.assertIn(self.helper.sha256, script)
+                self.assertIn(lease, script)
+                self.assertIn(f"$data | & $p '{WINDOWS_SOURCE_UPLOAD}'", script)
+                self.assertIn("exit $LASTEXITCODE", script)
+            for key in ("directory", "work", "workspace", "archive"):
                 if key in value:
                     value[key] = str(self.guest_path(value[key]))
             if action == "initialize":
@@ -757,10 +769,6 @@ class ParallelsTests(unittest.TestCase):
                 windows_local_guest.source_owned(value)
                 return Mock(stdout=b"")
             if action == "chunk":
-                self.assertNotEqual(value["lease"], lease)
-                self.assertEqual(Path(value["helper"]), self.guest_helper)
-                self.assertIn("Get-FileHash -InputStream $f", script)
-                self.assertIn(lease, script)
                 data = base64.b64decode(value["data"], validate=True)
                 self.assertEqual(hashlib.sha256(data).hexdigest(), value["sha256"])
                 with (Path(value["work"]) / "payload.zip").open("r+b") as output:
@@ -771,10 +779,6 @@ class ParallelsTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(255, ["lost-chunk-ack"])
                 return Mock(stdout=b"")
             if action == "extract":
-                self.assertNotEqual(value["lease"], lease)
-                self.assertEqual(Path(value["helper"]), self.guest_helper)
-                self.assertIn("Get-FileHash -InputStream $f", script)
-                self.assertIn(lease, script)
                 complete_source_upload_fixture(value)
                 return Mock(stdout=b"")
             self.fail(f"Unexpected guest action {action}")
@@ -852,7 +856,7 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(transfer["setupTransportRetries"], 1)
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 7)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 8)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
         actions = [call[0] for call in self.source_calls]
         self.assertEqual(actions.count("initialize"), 1)
@@ -912,13 +916,13 @@ class ParallelsTests(unittest.TestCase):
         transfer = self.receipt["sourceTransfer"]
         self.assertTrue(self.receipt["windowsHelperAcknowledgmentRecovered"])
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 7)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 8)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
 
     def test_old_source_helper_protocol_does_not_start_source_setup(self):
         self.source_archive(install_helper=False)
-        self.helper_protocol = b"6\r\n"
-        with self.assertRaisesRegex(ValueError, "must support protocol 7"):
+        self.helper_protocol = b"7\r\n"
+        with self.assertRaisesRegex(ValueError, "must support protocol 8"):
             self.vm.install_windows_helper(self.runner_directory, self.helper)
         self.assertNotIn("sourceTransfer", self.receipt)
         self.assertNotIn("protocol", self.receipt["windowsHelper"])
@@ -1829,7 +1833,7 @@ class ParallelsTests(unittest.TestCase):
         self.profile["work_root"] = r"C:\CI worker's jobs"
         directory, lease = self.bind_windows_job()
         digest = self.vm.host["windows_source_helper_sha256"] = "a" * 64
-        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 7}
+        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 8}
         return directory, helper
 
     def test_artifact_only_recovery_retries_the_same_verified_native_collection(self):
@@ -1894,6 +1898,7 @@ class ParallelsTests(unittest.TestCase):
             {"protocol": 2},
             {"protocol": 3},
             {"protocol": 4},
+            {"protocol": 7},
             {"protocol": None},
         ):
             with (
@@ -2058,9 +2063,9 @@ class ParallelsTests(unittest.TestCase):
             ]
         )
         output = Path(self.temporary.name) / "artifact.zip"
-        with patch("vm_runner.parallels.time.sleep") as sleep:
+        with patch("vm_runner.parallels.time", Mock(monotonic=time.monotonic)) as clock:
             self.vm.collect_artifacts(directory, output)
-            sleep.assert_called_once_with(3)
+            clock.sleep.assert_called_once_with(3)
         self.assertEqual(output.read_bytes(), data)
         calls = self.vm.powershell.call_args_list
         self.assertEqual(calls[1].args, calls[2].args)

@@ -64,9 +64,11 @@ The archive and declared expanded contents each have a 64 MiB limit. The transpo
 Stored or Deflated regular files and directories, rejecting path escapes, links, duplicates,
 reserved ownership names and Windows aliases,
 including conflicting implicit directory names. The host sends chunks of up to
-8 MiB in one upload deadline. The pinned Rust helper exclusively claims each
-range, writes it to the guest ZIP and publishes its marker after syncing the
-bytes. A retry checks the recorded range against the same bytes. The helper
+8 MiB within one upload deadline. The protected Parallels transport pipes bounded
+JSON frames directly to the pinned Rust helper. The helper decodes the base64
+chunk bytes, exclusively claims each range, writes it to the guest ZIP and
+publishes its marker after syncing the bytes. A retry sends the identical frame
+and checks the recorded range against the same bytes. The helper
 claims extraction once and requires every range to be complete. It checks the
 SHA-256, byte count and ZIP members on the same protected file before writing
 to the workspace, then publishes completion for read-only recovery.
@@ -120,7 +122,7 @@ fails closed and the existing VM cleanup discards the transfer directories.
 VM Runner captures the pinned ARM64 executable on the host and installs those
 exact bytes in a private `.windows-helper` directory under the job's work root. The
 `windowsHelper` receipt records the job lease and executable SHA-256. It records
-protocol 7 only after the uploaded executable answers the native probe.
+protocol 8 only after the uploaded executable answers the native probe.
 A lost upload response permits inspection of the same files and lease. A partial
 or foreign installation requires baseline restoration.
 

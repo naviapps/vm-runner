@@ -42,7 +42,7 @@ STOP_PROBE_SECONDS = 15
 SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
 SOURCE_PACK_HELPER = "vm-runner-source-pack.exe"
 WINDOWS_HELPER_DIRECTORY = ".windows-helper"
-WINDOWS_HELPER_PROTOCOL = 7
+WINDOWS_HELPER_PROTOCOL = 8
 
 
 class WindowsSourceHelperError(ValueError):
@@ -424,6 +424,10 @@ def _windows_helper_command(*arguments):
     return f"& $p {command};if($LASTEXITCODE -ne 0){{throw 'Windows helper command failed'}}"
 
 
+def _windows_helper_stdin(*arguments):
+    return _pipe_stdin("& $p " + " ".join(map(quote, arguments)))
+
+
 def transport_python(profile):
     return PureWindowsPath(profile["python"])
 
@@ -448,14 +452,16 @@ def desktop_probe(profile):
 
 def python_stdin_script(profile, source, *, isolated):
     flags = " -I -c " if isolated else " -c "
+    return _pipe_stdin(
+        "& " + quote(transport_python(profile)) + flags + quote(python_bootstrap(source))
+    )
+
+
+def _pipe_stdin(command):
     # Reuse the first frame's reader, which may already hold the remaining input.
     return (
         "$OutputEncoding=[Text.UTF8Encoding]::new($false);$data=[Console]::In.ReadToEnd();"
-        "$data | & "
-        + quote(transport_python(profile))
-        + flags
-        + quote(python_bootstrap(source))
-        + ";exit $LASTEXITCODE"
+        f"$data | {command};exit $LASTEXITCODE"
     )
 
 
@@ -1146,9 +1152,7 @@ class Parallels:
             job,
             helper_lease,
             helper_digest,
-            "$OutputEncoding=[Text.UTF8Encoding]::new($false);"
-            "$data=[Console]::In.ReadToEnd();"
-            "$data | & $p '--setup-source-git-packs-windows-v1';exit $LASTEXITCODE",
+            _windows_helper_stdin("--setup-source-git-packs-windows-v1"),
         )
         deadline, failures = time.monotonic() + 120, 0
         while time.monotonic() < deadline:

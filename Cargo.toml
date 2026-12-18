@@ -9,7 +9,7 @@ rust-version = "1.99.1"
 description = "Verify retained VM Runner receipts and artifacts"
 
 [features]
-windows-source-pack = ["dep:windows-sys"]
+windows-source-pack = ["dep:base64", "dep:windows-sys"]
 
 [[bin]]
 name = "vm-runner-source-pack"
@@ -29,7 +29,11 @@ tempfile = "3.27.0"
 unicode-normalization = "0.1.26"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[dev-dependencies]
+base64 = "0.23.1"
+
 [target.'cfg(windows)'.dependencies]
+base64 = { version = "0.23.1", optional = true }
 windows-sys = { version = "0.61.2", optional = true, features = [
   "Win32_Security",
   "Win32_Storage_FileSystem",

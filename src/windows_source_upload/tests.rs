@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 
 struct Fixture {
     _temporary: tempfile::TempDir,
@@ -40,6 +41,93 @@ impl Fixture {
 
 fn digest(data: &[u8]) -> String {
     hex_digest(&Sha256::digest(data))
+}
+
+#[test]
+fn native_frames_preserve_binary_ranges_and_extraction_recovery_status() {
+    let fixture = Fixture::new();
+    let data = b"source\0\r\n\xff\x1a";
+    let chunk = json!({
+        "action": "chunk",
+        "work": fixture.work,
+        "lease": "fixture",
+        "offset": 0,
+        "data": BASE64_STANDARD.encode(data),
+        "sha256": digest(data),
+    });
+    let mut frame = serde_json::to_vec(&chunk).unwrap();
+    // Windows PowerShell appends a line ending when it pipes the JSON string.
+    frame.extend_from_slice(b"\r\n");
+    let pending = fixture.work.join("chunks/0.pending");
+    File::create(&pending).unwrap();
+    let receive_chunk = || receive(frame.as_slice(), |_, _| unreachable!()).unwrap();
+    assert_eq!(receive_chunk(), NOT_STARTED);
+    fs::remove_file(&pending).unwrap();
+    assert_eq!(receive_chunk(), COMPLETE);
+    assert_eq!(receive_chunk(), COMPLETE);
+
+    let mut extraction = json!({
+        "action": "extracted",
+        "work": fixture.work,
+        "workspace": fixture.workspace,
+        "lease": "fixture",
+        "bytes": data.len(),
+        "sha256": digest(data),
+    });
+    let inspect = |frame: &serde_json::Value| {
+        receive(
+            serde_json::to_vec(frame).unwrap().as_slice(),
+            |_, _| unreachable!(),
+        )
+        .unwrap()
+    };
+    assert_eq!(inspect(&extraction), NOT_STARTED);
+    extraction["action"] = json!("extract");
+    let result = receive(
+        serde_json::to_vec(&extraction).unwrap().as_slice(),
+        |mut archive, workspace| {
+            let mut output = Vec::new();
+            archive.read_to_end(&mut output)?;
+            assert_eq!(output, data);
+            assert_eq!(workspace, native_path(&fixture.workspace)?);
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap(), COMPLETE);
+    extraction["action"] = json!("extracted");
+    assert_eq!(inspect(&extraction), COMPLETE);
+}
+
+#[test]
+fn invalid_native_frames_leave_the_upload_unclaimed() {
+    let fixture = Fixture::new();
+    let data = b"source";
+    let mut chunk = json!({
+        "action": "chunk",
+        "work": fixture.work,
+        "lease": "fixture",
+        "offset": 0,
+        "data": "!malformed!",
+        "sha256": digest(data),
+    });
+    let invalid = |frame: &serde_json::Value| {
+        receive(
+            serde_json::to_vec(frame).unwrap().as_slice(),
+            |_, _| unreachable!(),
+        )
+        .is_err()
+    };
+    assert!(invalid(&chunk));
+    chunk["data"] = json!(BASE64_STANDARD.encode(data));
+    chunk["helper"] = json!("unexpected");
+    assert!(invalid(&chunk));
+    let over_limit = io::repeat(b' ').take(ENCODED_CHUNK_BYTES + REQUEST_METADATA_BYTES + 1);
+    assert!(receive(over_limit, |_, _| unreachable!()).is_err());
+    assert_eq!(
+        fs::metadata(fixture.work.join(ARCHIVE_NAME)).unwrap().len(),
+        0
+    );
+    assert_eq!(fixture.work.join("chunks").read_dir().unwrap().count(), 0);
 }
 
 #[test]

@@ -15,7 +15,7 @@ import unittest
 import uuid
 import zipfile
 from contextlib import contextmanager
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -145,7 +145,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.receipt["windowsHelper"] = {
                     "lease": self.receipt["lease"],
                     "sha256": helper.sha256,
-                    "protocol": 7,
+                    "protocol": 8,
                 }
 
             def install_sources(
@@ -210,17 +210,18 @@ class WorkspaceTests(unittest.TestCase):
             def powershell(self, script, **options):
                 if "input" in options:
                     spec = json.loads(options["input"])
+                    if spec["action"] in ("chunk", "extract"):
+                        test.assertNotIn("helper", spec)
+                        test.assertEqual(spec["work"], self.receipt["workspaceAttempted"]["work"])
+                        test.assertEqual(spec["lease"], self.receipt["lease"])
+                        test.assertIn(self.windows_helper.sha256, script)
+                        test.assertIn("$data | & $p '--windows-source-upload-v2'", script)
                     if spec["action"] == "chunk":
                         chunk = base64.b64decode(spec["data"], validate=True)
                         test.assertEqual(spec["offset"], len(self.source_bytes))
                         test.assertEqual(spec["sha256"], hashlib.sha256(chunk).hexdigest())
                         self.source_bytes.extend(chunk)
                     elif spec["action"] == "extract":
-                        test.assertEqual(
-                            PureWindowsPath(spec["helper"]).parent.parent,
-                            PureWindowsPath(self.receipt["workspaceAttempted"]["work"]),
-                        )
-                        test.assertIn(self.windows_helper.sha256, script)
                         test.assertEqual(spec["bytes"], len(self.source_bytes))
                         test.assertEqual(
                             spec["sha256"], hashlib.sha256(self.source_bytes).hexdigest()
@@ -1335,7 +1336,7 @@ class WorkspaceTests(unittest.TestCase):
             {
                 "lease": receipt["lease"],
                 "sha256": self.config["host"]["windows_source_helper_sha256"],
-                "protocol": 7,
+                "protocol": 8,
             },
         )
         self.assertEqual((directory / "artifacts.zip").read_bytes(), b"opaque fixture artifacts")

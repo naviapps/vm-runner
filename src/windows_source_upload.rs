@@ -4,6 +4,7 @@ use crate::Check;
 use crate::archive_policy::{LEASE_NAME, UPLOAD_PENDING, UPLOAD_RECORD};
 use crate::archive_writer::MAXIMUM_BYTES;
 use crate::digest::{DigestReader, hex_digest};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -11,6 +12,9 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+const ENCODED_CHUNK_BYTES: u64 = CHUNK_BYTES.div_ceil(3) * 4;
+// Permit two long Windows paths even when every UTF-16 code unit is escaped in JSON.
+const REQUEST_METADATA_BYTES: u64 = 512 * 1024;
 const RECORD_BYTES: u64 = 16 * 1024;
 const ARCHIVE_NAME: &str = "payload.zip";
 const EXTRACTION_CLAIM: &str = ".source-extract.json";
@@ -23,6 +27,72 @@ pub(super) const INCOMPLETE: u8 = 76;
 #[serde(deny_unknown_fields)]
 struct Lease {
     lease: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum Request<'a> {
+    Chunk {
+        work: PathBuf,
+        lease: String,
+        offset: u64,
+        sha256: String,
+        data: &'a str,
+    },
+    Extract(Extraction),
+    Extracted(Extraction),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Extraction {
+    work: PathBuf,
+    workspace: PathBuf,
+    lease: String,
+    bytes: u64,
+    sha256: String,
+}
+
+pub(super) fn receive(
+    input: impl Read,
+    materialize: impl FnOnce(File, &Path) -> Check<()>,
+) -> Check<u8> {
+    let limit = ENCODED_CHUNK_BYTES + REQUEST_METADATA_BYTES;
+    let mut frame = Vec::new();
+    input.take(limit + 1).read_to_end(&mut frame)?;
+    if frame.len() as u64 > limit {
+        return Err("Windows source upload request exceeds limit".into());
+    }
+    let request = serde_json::from_slice(&frame)?;
+    match request {
+        Request::Chunk {
+            work,
+            lease,
+            offset,
+            sha256,
+            data,
+        } => {
+            if data.len() as u64 > ENCODED_CHUNK_BYTES {
+                return Err("Invalid source chunk bounds".into());
+            }
+            let data = BASE64_STANDARD.decode(data)?;
+            store_chunk(&work, &lease, offset, &sha256, &data)
+        }
+        Request::Extract(ref action) | Request::Extracted(ref action) => {
+            let upload = Upload::open(
+                &action.work,
+                &action.workspace,
+                &action.lease,
+                action.bytes,
+                &action.sha256,
+            )?;
+            if matches!(request, Request::Extracted(_)) {
+                upload.state()
+            } else {
+                upload.extract(materialize)
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]
@@ -85,21 +155,13 @@ fn confirmed_chunk(complete: &Path, archive: &Path, offset: u64, data: &[u8]) ->
     Ok(true)
 }
 
-pub(super) fn store_chunk(
-    work: &Path,
-    lease: &str,
-    offset: u64,
-    digest: &str,
-    input: impl Read,
-) -> Check<u8> {
-    let mut data = Vec::new();
-    input.take(CHUNK_BYTES + 1).read_to_end(&mut data)?;
+fn store_chunk(work: &Path, lease: &str, offset: u64, digest: &str, data: &[u8]) -> Check<u8> {
     let size = data.len() as u64;
     if offset >= MAXIMUM_BYTES
         || !offset.is_multiple_of(CHUNK_BYTES)
         || !(1..=CHUNK_BYTES).contains(&size)
         || offset + size > MAXIMUM_BYTES
-        || hex_digest(&Sha256::digest(&data)) != digest
+        || hex_digest(&Sha256::digest(data)) != digest
     {
         return Err("Invalid source chunk identity or bounds".into());
     }
@@ -110,7 +172,7 @@ pub(super) fn store_chunk(
     let _chunks = pin_directory(&directory)?;
     let archive = work.join(ARCHIVE_NAME);
     let complete = directory.join(offset.to_string());
-    if confirmed_chunk(&complete, &archive, offset, &data)? {
+    if confirmed_chunk(&complete, &archive, offset, data)? {
         return Ok(COMPLETE);
     }
     let claim = work.join(EXTRACTION_CLAIM);
@@ -124,7 +186,7 @@ pub(super) fn store_chunk(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(NOT_STARTED),
         Err(error) => return Err(error.into()),
     };
-    if confirmed_chunk(&complete, &archive, offset, &data)? {
+    if confirmed_chunk(&complete, &archive, offset, data)? {
         drop(marker);
         fs::remove_file(pending)?;
         return Ok(COMPLETE);
@@ -135,7 +197,7 @@ pub(super) fn store_chunk(
     {
         let mut payload = open_regular(&archive, true, true)?;
         payload.seek(SeekFrom::Start(offset))?;
-        payload.write_all(&data)?;
+        payload.write_all(data)?;
         payload.sync_all()?;
     }
     write_record(marker, &size)?;
@@ -154,7 +216,7 @@ fn verify_archive(mut input: File, size: u64, digest: &str) -> Check<File> {
     Ok(input)
 }
 
-pub(super) struct Upload {
+struct Upload {
     work: PathBuf,
     workspace: PathBuf,
     record: UploadRecord,
@@ -165,13 +227,7 @@ pub(super) struct Upload {
 }
 
 impl Upload {
-    pub(super) fn open(
-        work: &Path,
-        workspace: &Path,
-        lease: &str,
-        bytes: u64,
-        sha256: &str,
-    ) -> Check<Self> {
+    fn open(work: &Path, workspace: &Path, lease: &str, bytes: u64, sha256: &str) -> Check<Self> {
         if !(1..=MAXIMUM_BYTES).contains(&bytes) {
             return Err("Source assembly requires a bounded archive".into());
         }
@@ -196,7 +252,7 @@ impl Upload {
         })
     }
 
-    pub(super) fn state(&self) -> Check<u8> {
+    fn state(&self) -> Check<u8> {
         let archive = open_regular(&self.work.join(ARCHIVE_NAME), false, true)?;
         let claim = self.work.join(EXTRACTION_CLAIM);
         let completed = self.workspace.join(UPLOAD_RECORD);
@@ -231,7 +287,7 @@ impl Upload {
         Ok(NOT_STARTED)
     }
 
-    pub(super) fn extract(&self, materialize: impl FnOnce(File, &Path) -> Check<()>) -> Check<u8> {
+    fn extract(&self, materialize: impl FnOnce(File, &Path) -> Check<()>) -> Check<u8> {
         let state = self.state()?;
         if state != NOT_STARTED {
             return Ok(state);

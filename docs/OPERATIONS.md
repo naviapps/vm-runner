@@ -607,7 +607,7 @@ Copy the reviewed executable to the controller. Set
 `vm-runner-receipt` validates the native ARM64 executable and digest while
 capturing the exact bytes for transfer. This happens before Windows jobs with
 artifacts or offline sources acquire the worker, and before a source-only local
-job starts its upload. The guest requires protocol 7 before using the helper.
+job starts its upload. The guest requires protocol 8 before using the helper.
 With the example profile, create empty work and workspace directories and verify
 native Python.
 

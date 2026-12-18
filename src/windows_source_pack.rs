@@ -75,7 +75,7 @@ mod windows {
     pub(super) fn run() -> Check<u8> {
         let arguments: Vec<_> = env::args_os().skip(1).collect();
         if arguments == [OsStr::new("--source-pack-protocol")] {
-            println!("7");
+            println!("8");
             return Ok(0);
         }
         if arguments == [OsStr::new("--setup-source-git-packs-windows-v1")] {
@@ -83,39 +83,11 @@ mod windows {
             writeln!(io::stdout().lock(), "{}", serde_json::to_string(&result)?)?;
             return Ok(0);
         }
-        if let [command, action, work, lease, digest, number, remaining @ ..] = arguments.as_slice()
-            && command == "--windows-source-upload-v1"
-        {
-            let work = Path::new(work);
-            let lease = lease.to_str().ok_or("Expected a source lease")?;
-            let digest = digest.to_str().ok_or("Expected a source checksum")?;
-            let number = number
-                .to_str()
-                .ok_or("Expected a source byte count or offset")?
-                .parse()?;
-            return match (action.to_str(), remaining) {
-                (Some("chunk"), []) => windows_source_upload::store_chunk(
-                    work,
-                    lease,
-                    number,
-                    digest,
-                    io::stdin().lock(),
-                ),
-                (Some(action @ ("extract" | "extracted")), [workspace]) => {
-                    let upload = windows_source_upload::Upload::open(
-                        work,
-                        Path::new(workspace),
-                        lease,
-                        number,
-                        digest,
-                    )?;
-                    if action == "extracted" {
-                        return upload.state();
-                    }
-                    upload.extract(windows_source_zip::extract_members)
-                }
-                _ => Err("Unknown source upload action".into()),
-            };
+        if arguments == [OsStr::new("--windows-source-upload-v2")] {
+            return windows_source_upload::receive(
+                io::stdin().lock(),
+                windows_source_zip::extract_members,
+            );
         }
         if let [command, root, output, limit] = arguments.as_slice()
             && command == "--archive-artifacts-windows-v1"

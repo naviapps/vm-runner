@@ -194,7 +194,15 @@ class WindowsSessionTests(unittest.TestCase):
         self.assertTrue(self.session.uploaded)
         self.assertFalse(any("JITCONFIG" in script for script, _ in self.events))
         self.vm.install_windows_helper.assert_not_called()
-        self.assertIn("Get-FileHash -InputStream $f", self.events[-1][0])
+        source_calls = self.events[-3:]
+        for (script, options), request in zip(source_calls, specifications[-3:], strict=True):
+            self.assertIn("$data | & $p '--windows-source-upload-v2';exit $LASTEXITCODE", script)
+            self.assertIn("Get-FileHash -InputStream $f", script)
+            self.assertIn(self.vm.host["windows_source_helper_sha256"], script)
+            self.assertNotIn(self.vm.profile["python"], script)
+            self.assertNotIn("helper", request)
+            self.assertTrue(options["require_running"])
+            self.assertEqual(options["deadline"], source_calls[0][1]["deadline"])
 
     def test_owned_source_archive_reuses_the_checked_file_and_digest(self):
         self.payload.chmod(0o600)
@@ -636,6 +644,20 @@ class WindowsSessionTests(unittest.TestCase):
             [call.kwargs.get("deadline") for call in self.vm.powershell.call_args_list], [10, 10]
         )
         self.assertTrue(self.receipt["sourceArchive"]["complete"])
+
+    def test_late_extraction_acknowledgment_leaves_the_source_receipt_incomplete(self):
+        self.session.uploaded = True
+        with patch.object(local_windows.time, "monotonic", return_value=5) as clock:
+
+            def operation(script, **options):
+                if json.loads(options["input"])["action"] == "extract":
+                    clock.return_value = options["deadline"]
+                return subprocess.CompletedProcess([], 0)
+
+            self.vm.powershell.side_effect = operation
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                self.session.upload_archive(self.payload, timeout=10)
+        self.assertFalse(self.receipt["sourceArchive"]["complete"])
 
     def test_source_chunk_transport_retry_budget_does_not_extract(self):
         chunks = []
@@ -1215,7 +1237,7 @@ class WindowsJobTests(unittest.TestCase):
             receipt["windowsHelper"] = {
                 "lease": receipt["lease"],
                 "sha256": helper.sha256,
-                "protocol": 7,
+                "protocol": 8,
             }
 
         self.vm.install_windows_helper.side_effect = install_windows_helper
@@ -1375,7 +1397,7 @@ class WindowsJobTests(unittest.TestCase):
                     base64.b64decode(options["input"], validate=True),
                     Path(self.host["windows_source_helper"]).read_bytes(),
                 )
-                return subprocess.CompletedProcess([], 0, stdout=b"7")
+                return subprocess.CompletedProcess([], 0, stdout=b"8")
             if "--archive-artifacts-windows-v1" in script:
                 self.events.append("transfer")
                 self.assertEqual(options["deadline"], 15)
@@ -1703,54 +1725,6 @@ class GuestTransportTests(unittest.TestCase):
         self.assertEqual(
             json.loads(result.stdout), ["inherited", None, r"C:\Pinned Tools;D:\Existing Tools"]
         )
-
-    def test_guest_source_upload_passes_exact_binary_and_retry_status(self):
-        values = {
-            "work": r"C:\jobs\日本語",
-            "helper": r"C:\jobs\helper lease\vm-runner-source-pack.exe",
-            "lease": "separate-upload-lease",
-            "sha256": "a" * 64,
-        }
-        native = [
-            values["helper"],
-            "--windows-source-upload-v1",
-            "chunk",
-            values["work"],
-            values["lease"],
-            values["sha256"],
-            "0",
-        ]
-        data = b"fixture\0\xff"
-        with patch.object(guest.subprocess, "run", return_value=Mock(returncode=75)) as run:
-            self.assertEqual(
-                guest.source_upload(
-                    values
-                    | {
-                        "action": "chunk",
-                        "offset": 0,
-                        "data": base64.b64encode(data).decode(),
-                    }
-                ),
-                75,
-            )
-        run.assert_called_once_with(native, input=data, check=False)
-        for action, status in (("extract", 0), ("extracted", 76)):
-            workspace = r"C:\workspace\日本語"
-            with (
-                self.subTest(action=action),
-                patch.object(guest.subprocess, "run", return_value=Mock(returncode=status)) as run,
-            ):
-                self.assertEqual(
-                    guest.source_upload(
-                        values | {"action": action, "bytes": 13, "workspace": workspace}
-                    ),
-                    status,
-                )
-            run.assert_called_once_with(
-                native[:2] + [action, *native[3:6], "13", workspace],
-                input=None,
-                check=False,
-            )
 
     def test_native_child_receives_exact_argv_and_timeout_without_a_shell(self):
         spec = {

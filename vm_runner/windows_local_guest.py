@@ -75,25 +75,6 @@ def confirm_initialized(spec):
         raise ValueError("Initialization archive is no longer empty")
 
 
-def source_upload(spec):
-    action = spec["action"]
-    arguments = [
-        spec["helper"],
-        "--windows-source-upload-v1",
-        action,
-        spec["work"],
-        spec["lease"],
-        spec["sha256"],
-    ]
-    if action == "chunk":
-        arguments.append(str(spec["offset"]))
-        data = base64.b64decode(spec["data"], validate=True)
-    else:
-        arguments.extend((str(spec["bytes"]), spec["workspace"]))
-        data = None
-    return subprocess.run(arguments, input=data, check=False).returncode
-
-
 def execute(spec):
     environment = command_environment(spec["environment"], spec["path"])
     options = {"cwd": spec["cwd"], "env": environment, "timeout": spec["timeout"], "check": False}
@@ -115,9 +96,6 @@ def main():
     operation = {
         "initialize": initialize,
         "initialized": confirm_initialized,
-        "chunk": source_upload,
-        "extract": source_upload,
-        "extracted": source_upload,
         "execute": execute,
     }[action]
     return operation(spec) or 0
