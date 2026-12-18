@@ -545,6 +545,53 @@ class LocalTests(unittest.TestCase):
                     with local.stage_tart_source_archive(path, expect_sha256=digest):
                         self.fail("Invalid input was offered to the caller")
 
+    def test_stage_tart_source_companion_publishes_exclusively_after_verification(self):
+        source = self.root / "input.tar"
+        source.write_bytes(b"sealed source")
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        directory = self.root.resolve() / "staging"
+        directory.mkdir(mode=0o700)
+        destination = directory / "source.tar"
+        companion = local._archive_tool()
+        command = ["--stage-tart-source-v1", source, destination]
+
+        with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+            companion.run([*command, "0" * 64], failure="Cannot stage input")
+        self.assertEqual(list(directory.iterdir()), [])
+
+        companion.run([*command, digest], failure="Cannot stage input")
+        self.assertEqual(list(directory.iterdir()), [destination])
+        original = destination.stat()
+        self.assertEqual(original.st_mode & 0o777, 0o400)
+        self.assertEqual(original.st_nlink, 1)
+        source.write_bytes(b"different data")
+        with self.assertRaisesRegex(ValueError, "File exists"):
+            companion.run(command, failure="Cannot stage input")
+        self.assertTrue(os.path.samestat(original, destination.stat()))
+        self.assertEqual(destination.read_bytes(), b"sealed source")
+        self.assertEqual(list(directory.iterdir()), [destination])
+
+    def test_stage_tart_source_rejects_replacement_after_companion_capture(self):
+        source = self.root / "input.tar"
+        source.write_bytes(b"sealed source")
+        run = local._ArchiveTool.run
+
+        def substitute(companion, arguments, **options):
+            result = run(companion, arguments, **options)
+            staged = arguments[2]
+            replacement = staged.with_name("replacement")
+            replacement.write_bytes(b"sealed source")
+            replacement.chmod(0o400)
+            replacement.replace(staged)
+            return result
+
+        with (
+            patch.object(local._ArchiveTool, "run", substitute),
+            self.assertRaisesRegex(ValueError, "changed after staging"),
+            local.stage_tart_source_archive(source),
+        ):
+            self.fail("Replacement was offered to the caller")
+
     def test_archive_upload_rejects_invalid_timeout_before_guest_commands(self):
         session = local.Session(self.root, {"name": "fixture"}, Mock(), Mock(), io.BytesIO())
         for timeout in (True, 1.5, "120", 0, -1, local.MAXIMUM_UPLOAD_TIMEOUT + 1):

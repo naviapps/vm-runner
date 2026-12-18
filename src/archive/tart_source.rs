@@ -1,14 +1,57 @@
-//! Inspect the raw TAR used for a sealed Tart source upload.
+//! Stage and inspect the raw TAR used for a sealed Tart source upload.
 
 use super::trees::{Member, Members, resolve_links, validate_link_target};
-use super::{Kind, MAXIMUM_BYTES, Paths, Result, file_identity};
+use super::{
+    Kind, MAXIMUM_BYTES, Paths, Result, capture_file, file_identity, private_file, staged_identity,
+};
+use rustix::fs::{Mode, fstat};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
+use std::path::Path;
 use std::str;
 use tar::Header;
 
 const BLOCK: u64 = 512;
+
+pub(crate) fn stage(source: &Path, destination: &Path, expected: Option<&str>) -> Result<Value> {
+    let path_error = "Expected an absolute Tart source staging file";
+    let parent = destination
+        .parent()
+        .filter(|path| path.is_absolute())
+        .ok_or(path_error)?;
+    let name = destination.file_name().ok_or(path_error)?;
+    let (mut receipt, file) =
+        private_file::publish(parent, name, Mode::RUSR, "Tart source", |file| {
+            let receipt = capture_file(source, u64::MAX, file).map_err(|error| {
+                let diagnostic = error.to_string();
+                format!(
+                    "Tart source archive: {}",
+                    diagnostic
+                        .strip_prefix("Input capture ")
+                        .unwrap_or(&diagnostic)
+                )
+            })?;
+            if receipt["bytes"].as_u64() == Some(0) {
+                return Err("Tart source archive must be a nonempty regular file".into());
+            }
+            let digest = receipt["sha256"]
+                .as_str()
+                .ok_or("Missing captured SHA-256")?;
+            if let Some(expected) = expected
+                && expected != digest
+            {
+                return Err(format!(
+                    "Tart source SHA-256 differs: expected {expected}, staged {digest}"
+                )
+                .into());
+            }
+            Ok(receipt)
+        })?;
+    receipt["stagedIdentity"] = staged_identity(&fstat(&file)?)?;
+    Ok(receipt)
+}
 
 fn octal(field: &[u8]) -> Result<u64> {
     let invalid = "Invalid Tart source TAR number";

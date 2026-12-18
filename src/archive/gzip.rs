@@ -1,15 +1,14 @@
 //! Capture and restore gzip files inside owned workspaces.
 
 use super::{
-    CHANGED_INPUT, FileIdentity, INVALID_INPUT, Result, file_identity, new_private_file,
-    open_file_at, open_root, with_capture_file,
+    CHANGED_INPUT, FileIdentity, INVALID_INPUT, Result, file_identity, open_file_at, open_root,
+    private_file, with_capture_file,
 };
 use crate::archive_writer::ArchiveStream;
 use crate::digest::DigestReader;
 use flate2::bufread::GzDecoder;
 use flate2::{Compression, GzBuilder};
-use rustix::fs::{AtFlags, Mode, RenameFlags, fchmod, fstat, renameat_with, unlinkat};
-use rustix::process::geteuid;
+use rustix::fs::Mode;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -83,14 +82,16 @@ pub(crate) fn restore(input: &Path, output: &Path, size: u64, sha256: &str) -> R
         return Err("Expected an ordinary gzip input file".into());
     }
 
-    publish(output, Mode::RWXU, |staged| {
+    let (parent, name) = file_path(output)?;
+    private_file::publish(parent, name, Mode::RWXU, "gzip", |staged| {
         expand(
             BufReader::with_capacity(BUFFER_BYTES, input),
             staged,
             size,
             sha256,
         )
-    })
+    })?;
+    Ok(())
 }
 
 pub(crate) fn capture(
@@ -109,74 +110,32 @@ pub(crate) fn capture(
         .checked_add(expected_size.div_ceil(8))
         .and_then(|size| size.checked_add(128))
         .ok_or("Gzip input size limit is too large")?;
-    publish(output, Mode::RUSR | Mode::WUSR, |staged| {
-        with_capture_file(input, |member| {
-            member.require_capture_size(limit, INVALID_INPUT, CHANGED_INPUT)?;
-            member.read_checked(CHANGED_INPUT, |size, source| {
-                if file_identity(&source.metadata()?) != expected {
-                    return Err(CHANGED_INPUT.into());
-                }
-                let mut reader = DigestReader::new(source, size);
-                let stage = ArchiveStream::new(
-                    BufWriter::with_capacity(BUFFER_BYTES, staged),
-                    compressed_limit,
-                    "Gzip output exceeds the compressed size limit",
-                );
-                let mut encoder = GzBuilder::new()
-                    .mtime(0)
-                    .operating_system(255)
-                    .write(stage, Compression::new(2));
-                let mut buffered = BufReader::with_capacity(BUFFER_BYTES, &mut reader);
-                io::copy(&mut buffered, &mut encoder)?;
-                let sha256 = reader.finish_consumed().map_err(|_| CHANGED_INPUT)?;
-                let (_, gzip_sha256) = encoder.finish()?.finish()?;
-                Ok(json!({ "bytes": size, "sha256": sha256, "gzipSha256": gzip_sha256 }))
+    let (parent, name) = file_path(output)?;
+    let (receipt, _) =
+        private_file::publish(parent, name, Mode::RUSR | Mode::WUSR, "gzip", |staged| {
+            with_capture_file(input, |member| {
+                member.require_capture_size(limit, INVALID_INPUT, CHANGED_INPUT)?;
+                member.read_checked(CHANGED_INPUT, |size, source| {
+                    if file_identity(&source.metadata()?) != expected {
+                        return Err(CHANGED_INPUT.into());
+                    }
+                    let mut reader = DigestReader::new(source, size);
+                    let stage = ArchiveStream::new(
+                        BufWriter::with_capacity(BUFFER_BYTES, staged),
+                        compressed_limit,
+                        "Gzip output exceeds the compressed size limit",
+                    );
+                    let mut encoder = GzBuilder::new()
+                        .mtime(0)
+                        .operating_system(255)
+                        .write(stage, Compression::new(2));
+                    let mut buffered = BufReader::with_capacity(BUFFER_BYTES, &mut reader);
+                    io::copy(&mut buffered, &mut encoder)?;
+                    let sha256 = reader.finish_consumed().map_err(|_| CHANGED_INPUT)?;
+                    let (_, gzip_sha256) = encoder.finish()?.finish()?;
+                    Ok(json!({ "bytes": size, "sha256": sha256, "gzipSha256": gzip_sha256 }))
+                })
             })
-        })
-    })
-}
-
-fn publish<T>(output: &Path, mode: Mode, write: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
-    let (output_parent, output_name) = file_path(output)?;
-    let directory = open_root(output_parent)?;
-    let original = fstat(&directory)?;
-    if original.st_uid != geteuid().as_raw() || original.st_mode & 0o077 != 0 {
-        return Err("Expected a private gzip output directory owned by the current user".into());
-    }
-    // Keep staging creation, publication and cleanup anchored to the directory descriptor.
-    let mut staged = tempfile::Builder::new()
-        .prefix(".vm-runner-gzip-")
-        .disable_cleanup(true)
-        .make_in(output_parent, |path| {
-            let name = path.file_name().expect("temporary filename");
-            if name == output_name {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            new_private_file(&directory, name)
         })?;
-    let staged_name = staged
-        .path()
-        .file_name()
-        .expect("temporary filename")
-        .to_owned();
-    let result = (|| {
-        let receipt = write(staged.as_file_mut())?;
-        fchmod(staged.as_file(), mode)?;
-        let current = fstat(open_root(output_parent)?)?;
-        if (original.st_dev, original.st_ino) != (current.st_dev, current.st_ino) {
-            return Err("Gzip output directory changed before publication".into());
-        }
-        renameat_with(
-            &directory,
-            &staged_name,
-            &directory,
-            output_name,
-            RenameFlags::NOREPLACE,
-        )?;
-        Ok(receipt)
-    })();
-    if result.is_err() {
-        unlinkat(&directory, &staged_name, AtFlags::empty())?;
-    }
-    result
+    Ok(receipt)
 }

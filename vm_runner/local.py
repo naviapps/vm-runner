@@ -47,6 +47,7 @@ from .vm import (
     validate_tart_source,
     vm_name,
 )
+from .workspace_source import _identity
 
 MAXIMUM_UPLOAD_TIMEOUT = 86400
 TART_SOURCE_SETUP = """
@@ -162,18 +163,30 @@ def stage_tart_source_archive(path, *, expect_sha256=None):
     ):
         raise ValueError("Expected Tart source SHA-256 must use 64 lowercase hex digits")
     with tempfile.TemporaryDirectory(prefix="tart-source-") as temporary:
-        staged = Path(temporary) / "source.tar"
-        receipt = _capture_file(
-            path, staged, 2**64 - 1, _archive_tool(), label="Tart source archive"
-        )
-        if receipt["bytes"] == 0:
-            raise ValueError("Tart source archive must be a nonempty regular file")
-        digest = receipt["sha256"]
-        if expect_sha256 is not None and digest != expect_sha256:
-            raise ValueError(
-                f"Tart source SHA-256 differs: expected {expect_sha256}, staged {digest}"
-            )
-        yield TartSourceArchive(staged, digest)
+        staged = Path(temporary).resolve(strict=True) / "source.tar"
+        arguments = ["--stage-tart-source-v1", os.fspath(path), staged]
+        if expect_sha256 is not None:
+            arguments.append(expect_sha256)
+        result = _archive_tool().run(arguments, failure="Cannot stage Tart source archive")
+        invalid = "Invalid staged Tart source archive receipt"
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError as error:
+            raise ValueError(invalid) from error
+        if (
+            not isinstance(receipt, dict)
+            or type(size := receipt.get("bytes")) is not int
+            or not isinstance(digest := receipt.get("sha256"), str)
+            or (expect_sha256 is not None and digest != expect_sha256)
+            or not isinstance(identity := receipt.get("stagedIdentity"), list)
+            or any(type(value) is not int for value in identity)
+        ):
+            raise ValueError(invalid)
+        archive = TartSourceArchive(staged, digest)
+        with archive.open_verified() as stream:
+            if size != archive.size or identity != list(_identity(os.fstat(stream.fileno()))):
+                raise ValueError("Tart source archive changed after staging")
+        yield archive
 
 
 def tart_archive_command(directory, root, *, exclude=()):

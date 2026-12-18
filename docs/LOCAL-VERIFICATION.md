@@ -329,10 +329,10 @@ For larger Tart payloads, use `vm_runner.local.stage_tart_source_archive(path)`
 as a context manager. Validate the returned `archive.path` and pass the archive
 as `tart_source_archive=archive` to `execute_job`, then use that path in
 `session.upload_archive`. Pass `expect_sha256=` to require the SHA-256 before
-caller validation. The Rust companion seals one private copy and removes it
-when the context ends. For an archive already sealed by the caller, use
-`TartSourceArchive(path, sha256)` directly with an ordinary `0400` file in its own
-caller-owned `0700` directory. The upload exposes only the sealed file through a
+caller validation. The Rust companion seals a private copy before publishing
+it, and the context removes the copy on exit. To use a caller-sealed archive,
+construct `TartSourceArchive(path, sha256)` with an ordinary `0400` file in its
+own caller-owned `0700` directory. The upload exposes only the sealed file through a
 read-only mount and the guest verifies size and SHA-256 before extraction.
 Use `vm_runner.local.write_tart_trees(output, trees)` to capture selected files
 and directories directly. Each tree supplies an absolute resolved `root`, an

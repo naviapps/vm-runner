@@ -1974,7 +1974,7 @@ class ParallelsTests(unittest.TestCase):
         directory, _ = self.native_artifact_transfer()
         metadata = json.dumps({"bytes": 1, "sha256": "a" * 64}).encode()
         self.vm.powershell = Mock(return_value=Mock(stdout=metadata))
-        old_helper.write_text("#!/bin/sh\nprintf '39\\n'\n")
+        old_helper.write_text("#!/bin/sh\nprintf '40\\n'\n")
         old_helper.chmod(0o700)
         with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(old_helper)):
             cache = set()

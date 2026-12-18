@@ -308,7 +308,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("39");
+            println!("40");
             return Ok(());
         }
         Some("--verify-artifact-transfer-v1") => {
@@ -493,6 +493,24 @@ fn run() -> Check<()> {
                 workspace_limit(limit)?,
             )?;
             writeln!(io::stderr().lock(), "{}", serde_json::to_string(&archive)?)?;
+            return Ok(());
+        }
+        Some("--stage-tart-source-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let (source, destination, expected) = match args.as_slice() {
+                [source, destination] => (source, destination, None),
+                [source, destination, expected] => {
+                    let expected = expected
+                        .to_str()
+                        .filter(|digest| receipt::lower_hex(digest, &[64]))
+                        .ok_or("Expected Tart source SHA-256 must use 64 lowercase hex digits")?;
+                    (source, destination, Some(expected))
+                }
+                _ => return Err("--stage-tart-source-v1 requires SOURCE STAGED [SHA256]".into()),
+            };
+            let receipt =
+                archive::tart_source::stage(Path::new(source), Path::new(destination), expected)?;
+            writeln!(io::stdout().lock(), "{receipt}")?;
             return Ok(());
         }
         Some("--read-tart-source-members-v1") => {
