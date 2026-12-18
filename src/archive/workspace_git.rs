@@ -1,15 +1,14 @@
 //! Run bounded Git queries and source fetches without running project code.
 
 use super::workspace::GitFormat;
-use super::{MAXIMUM_BYTES, Result, hex_digest};
+use super::{DigestReader, MAXIMUM_BYTES, Result};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
-use std::io::{BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -279,22 +278,16 @@ fn digest_index(path: &Path) -> Result<String> {
     if !metadata.is_file() || metadata.len() > MAXIMUM_BYTES {
         return Err("Expected a bounded, ordinary Git index file".into());
     }
-    let mut reader = file.take(MAXIMUM_BYTES + 1);
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 65536];
-    let mut size = 0;
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        size += count as u64;
-        digest.update(&buffer[..count]);
-    }
-    if size != metadata.len() {
-        return Err("Git index size changed while reading source metadata".into());
-    }
-    Ok(hex_digest(&digest.finalize()))
+    let input = BufReader::with_capacity(64 * 1024, file);
+    DigestReader::new(input, metadata.len())
+        .finish()
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData {
+                "Git index size changed while reading source metadata".into()
+            } else {
+                error.into()
+            }
+        })
 }
 
 fn entries(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {

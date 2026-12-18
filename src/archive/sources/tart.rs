@@ -30,12 +30,9 @@ fn capture_zip(
     let mut captured = new_private_file(stage, "sources.zip")?;
     unlinkat(stage, "sources.zip", AtFlags::empty())?;
     let mut input = DigestReader::new(input, bytes);
-    let count = io::copy(&mut input, &mut captured)?;
+    io::copy(&mut input, &mut captured)?;
     let wrong_size = "Source archive size differs from its writer receipt";
-    if count != bytes {
-        return Err(wrong_size.into());
-    }
-    if input.finish().map_err(|_| wrong_size)? != sha256 {
+    if input.finish_consumed().map_err(|_| wrong_size)? != sha256 {
         return Err("Source archive checksum mismatch".into());
     }
     captured.rewind()?;

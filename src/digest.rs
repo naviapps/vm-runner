@@ -18,6 +18,11 @@ impl<R: Read> DigestReader<R> {
 
     pub(crate) fn finish(mut self) -> io::Result<String> {
         io::copy(&mut self, &mut io::sink())?;
+        self.finish_consumed()
+    }
+
+    /// Verify EOF after a caller has already copied the declared bytes.
+    pub(crate) fn finish_consumed(mut self) -> io::Result<String> {
         if self.reader.limit() != 0 || self.reader.get_mut().read(&mut [0])? != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

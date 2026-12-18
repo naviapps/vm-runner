@@ -533,7 +533,7 @@ fn install_archive_pack(
     // Keep the verified bytes on one descriptor and free them after Git consumes it.
     unlinkat(directory, &item.pack, AtFlags::empty())?;
     let count = io::copy(&mut content, &mut file)?;
-    if count != size || content.finish()? != item.sha256 {
+    if count != size || content.finish_consumed()? != item.sha256 {
         return Err(format!("Source pack checksum changed: {}", item.pack).into());
     }
     file.rewind()?;
