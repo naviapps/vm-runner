@@ -308,7 +308,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("37");
+            println!("38");
             return Ok(());
         }
         Some("--verify-artifact-transfer-v1") => {
@@ -444,6 +444,18 @@ fn run() -> Check<()> {
                         .ok_or("Invalid Tart profile macOS major version")?;
                     let snapshot = File::from(rustix::io::dup(io::stdout())?);
                     archive::capture_tart_helper(Path::new(path), limit, os_major, snapshot)?
+                }
+                [mode, expected] if mode == "--windows-helper" => {
+                    let expected = expected
+                        .to_str()
+                        .filter(|digest| receipt::lower_hex(digest, &[64]))
+                        .ok_or("Invalid Windows source helper SHA-256 pin")?;
+                    archive::capture_windows_helper(
+                        Path::new(path),
+                        limit,
+                        expected,
+                        io::stdout().lock(),
+                    )?
                 }
                 _ => return Err("--capture-file-v1 requires PATH MAXIMUM_BYTES".into()),
             };

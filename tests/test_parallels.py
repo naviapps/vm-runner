@@ -34,6 +34,7 @@ from vm_runner.parallels import (
     WINDOWS_HELPER_DIRECTORY,
     Parallels,
     WindowsRunner,
+    WindowsSourceHelperError,
     invocation,
     prepare_windows_source_helper,
     runner_source,
@@ -824,6 +825,29 @@ class ParallelsTests(unittest.TestCase):
         for options in ({"machine": 0x8664}, {"flags": 0x2002}):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "ARM64 PE32\\+"):
                 prepare_windows_source_helper(windows_source_helper_fixture(executable, **options))
+
+        for header in (valid[:63], valid[:-1], valid[:60] + b"\xff" * 4 + valid[64:]):
+            executable.write_bytes(header)
+            current = dict(host, windows_source_helper_sha256=hashlib.sha256(header).hexdigest())
+            with (
+                self.subTest(size=len(header)),
+                self.assertRaisesRegex(
+                    ValueError, "bounded, regular Windows source helper|ARM64 PE32\\+"
+                ),
+            ):
+                prepare_windows_source_helper(current)
+
+    def test_source_helper_rejects_the_previous_host_archive_protocol(self):
+        root = Path(self.temporary.name)
+        host = windows_source_helper_fixture(root / SOURCE_PACK_HELPER)
+        old_helper = root / "old-vm-runner-receipt"
+        old_helper.write_text("#!/bin/sh\nprintf '37\\n'\n")
+        old_helper.chmod(0o700)
+        with (
+            patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(old_helper)),
+            self.assertRaisesRegex(WindowsSourceHelperError, "incompatible archive protocol"),
+        ):
+            prepare_windows_source_helper(host)
 
     def test_sources_use_existing_chunk_upload_and_recover_lost_chunk_and_setup_ack(self):
         chunk_bytes = SOURCE_CHUNK_BYTES
@@ -1950,7 +1974,7 @@ class ParallelsTests(unittest.TestCase):
         directory, _ = self.native_artifact_transfer()
         metadata = json.dumps({"bytes": 1, "sha256": "a" * 64}).encode()
         self.vm.powershell = Mock(return_value=Mock(stdout=metadata))
-        old_helper.write_text("#!/bin/sh\nprintf '37\\n'\n")
+        old_helper.write_text("#!/bin/sh\nprintf '38\\n'\n")
         old_helper.chmod(0o700)
         with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(old_helper)):
             cache = set()

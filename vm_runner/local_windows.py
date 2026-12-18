@@ -442,7 +442,7 @@ class WindowsSession:
             if "windowsHelper" in self.receipt:
                 helper_args = self.vm._windows_helper_args(self.work)
             else:
-                helper = prepare_windows_source_helper(self.vm.host)
+                helper = prepare_windows_source_helper(self.vm.host, timeout=min(30, remaining()))
         remaining()
         self.receipt["sourceArchive"] = {"bytes": size, "sha256": digest, "complete": False}
         self.save()

@@ -7,6 +7,7 @@ pub(super) mod sources;
 mod tart_helper;
 pub(super) mod tart_source;
 pub(super) mod trees;
+mod windows_helper;
 pub(super) mod workspace;
 mod workspace_git;
 mod writer;
@@ -320,6 +321,41 @@ pub(super) fn capture_file(path: &Path, limit: u64, output: impl Write) -> Resul
         )?;
         Ok(json!({ "bytes": bytes, "sha256": sha256 }))
     })
+}
+
+pub(super) fn capture_windows_helper(
+    path: &Path,
+    limit: u64,
+    expected: &str,
+    mut output: impl Write,
+) -> Result<Value> {
+    const INVALID: &str = "Expected a bounded, regular Windows source helper";
+    const CHANGED: &str = "Windows source helper changed while capturing it";
+    let (program, sha256) = with_capture_file(path, |member| {
+        if FileType::from_raw_mode(member.before.st_mode) == FileType::Symlink {
+            return Err(INVALID_INPUT.into());
+        }
+        member.require_capture_size(limit.min(windows_helper::MAXIMUM_BYTES), INVALID, INVALID)?;
+        if member.before.st_size < windows_helper::MINIMUM_BYTES as i64 {
+            return Err(INVALID.into());
+        }
+        member.read_file(CHANGED, |size, reader| {
+            let mut program = Vec::with_capacity(usize::try_from(size)?);
+            reader.read_to_end(&mut program)?;
+            Ok(program)
+        })
+    })
+    .map_err(|error| match error.to_string().as_str() {
+        INVALID_INPUT => "Cannot open the reviewed Windows source helper".into(),
+        CHANGED_INPUT => CHANGED.into(),
+        _ => error,
+    })?;
+    if sha256 != expected {
+        return Err("Windows source helper checksum differs from its pin".into());
+    }
+    windows_helper::validate(&program)?;
+    output.write_all(&program)?;
+    Ok(json!({ "bytes": program.len(), "sha256": sha256 }))
 }
 
 impl Kind {

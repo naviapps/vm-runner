@@ -597,12 +597,13 @@ shasum -a 256 /absolute/path/to/new-helper-directory/vm-runner-source-pack.exe
 
 Copy the reviewed executable to the controller. Set
 `host.windows_source_helper` to its absolute path and
-`host.windows_source_helper_sha256` to its lowercase SHA-256. VM Runner validates
-the native ARM64 executable and digest before a Windows job with artifacts or
-offline sources acquires the worker. A source-only local job validates the
-helper before starting its upload. The guest requires protocol 6 before using
-the helper. With the example profile, create empty work and workspace
-directories and verify native Python.
+`host.windows_source_helper_sha256` to its lowercase SHA-256. The matching host
+`vm-runner-receipt` validates the native ARM64 executable and digest while
+capturing the exact bytes for transfer. This happens before Windows jobs with
+artifacts or offline sources acquire the worker, and before a source-only local
+job starts its upload. The guest requires protocol 6 before using the helper.
+With the example profile, create empty work and workspace directories and verify
+native Python.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path 'C:\vm-runner\work', 'C:\w'

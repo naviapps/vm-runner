@@ -257,6 +257,9 @@ def verify_workspace(
         if command_input is not None:
             context["commandInput"] = command_input
         source_options = {}
+        helper = (
+            prepare_windows_source_helper(config["host"], companion=companion) if windows else None
+        )
         if sources is not None:
             captured_sources = resources.enter_context(
                 capture_pinned_archive(
@@ -270,7 +273,6 @@ def verify_workspace(
             source_archive = captured_sources.path
             verified = context["sources"] = captured_sources.receipt
             if windows:
-                helper = prepare_windows_source_helper(config["host"])
                 source_options["source_helper"] = helper
                 context["sourceHelperSHA256"] = helper.sha256
                 source_options["verified_archive"] = _unlink_windows_sources(captured_sources)
@@ -403,8 +405,8 @@ def verify_workspace(
             options["digest_owner_identity"] = True
         if not windows:
             options["_prepared_tart_extractor"] = companion
-        elif sources is not None:
-            options["windows_source_helper"] = source_options["source_helper"]
+        else:
+            options["windows_source_helper"] = helper
         return local.execute_job(
             config["host"],
             selected,

@@ -5,14 +5,13 @@ import hashlib
 import json
 import os
 import re
-import stat
-import struct
 import subprocess
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
+from .archive_tool import _archive_tool
 from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_chunks
 from .guest_environment import (
     guest_environment,
@@ -50,40 +49,36 @@ class WindowsSourceHelperError(ValueError):
     """The reviewed Windows source companion is unavailable."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class WindowsSourceHelper:
     program: bytes
     sha256: str
 
-    def __post_init__(self):
-        program = self.program
-        if type(program) is not bytes or not 64 <= len(program) <= SOURCE_HELPER_LIMIT:
-            raise WindowsSourceHelperError("Expected a bounded, regular Windows source helper")
-        if hashlib.sha256(program).hexdigest() != self.sha256:
-            raise WindowsSourceHelperError("Windows source helper checksum differs from its pin")
-
-        invalid = "Expected a native Windows ARM64 PE32+ console source helper"
-        pe_offset = struct.unpack_from("<I", program, 60)[0]
-        if not program.startswith(b"MZ") or not 64 <= pe_offset <= len(program) - 24:
-            raise WindowsSourceHelperError(invalid)
-        magic, machine, sections, optional_size, flags = struct.unpack_from(
-            "<4sHH12xHH", program, pe_offset
-        )
-        optional = pe_offset + 24
-        if (
-            magic != b"PE\0\0"
-            or machine != 0xAA64
-            or sections == 0
-            or flags & 0x2002 != 0x0002  # Executable image, without the DLL flag.
-            or optional_size < 112
-            or optional + optional_size + 40 * sections > len(program)
-            or struct.unpack_from("<H", program, optional)[0] != 0x20B
-            or struct.unpack_from("<H", program, optional + 68)[0] != 3
-        ):
-            raise WindowsSourceHelperError(invalid)
+    def __init__(self, path, sha256, *, companion, timeout):
+        try:
+            if companion is None:
+                companion = _archive_tool(timeout=timeout)
+            capture = companion.run(
+                ["--capture-file-v1", path, str(SOURCE_HELPER_LIMIT), "--windows-helper", sha256],
+                timeout=timeout,
+                failure="Cannot capture the reviewed Windows source helper",
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            raise WindowsSourceHelperError(str(error)) from error
+        try:
+            receipt = json.loads(capture.stderr)
+        except ValueError as error:
+            raise WindowsSourceHelperError(
+                "Invalid Windows source helper capture receipt"
+            ) from error
+        size = len(capture.stdout)
+        if not 64 <= size <= SOURCE_HELPER_LIMIT or receipt != {"bytes": size, "sha256": sha256}:
+            raise WindowsSourceHelperError("Invalid Windows source helper capture receipt")
+        object.__setattr__(self, "program", capture.stdout)
+        object.__setattr__(self, "sha256", sha256)
 
 
-def prepare_windows_source_helper(host):
+def prepare_windows_source_helper(host, *, companion=None, timeout=30):
     """Capture the exact reviewed native companion before acquiring a VM for a job."""
     path, digest = host.get("windows_source_helper"), host.get("windows_source_helper_sha256")
     if (
@@ -96,21 +91,7 @@ def prepare_windows_source_helper(host):
             "Windows source extraction and artifact collection require host.windows_source_helper "
             "and host.windows_source_helper_sha256"
         )
-    try:
-        with open(
-            path,
-            "rb",
-            opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
-        ) as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or not 64 <= info.st_size <= SOURCE_HELPER_LIMIT:
-                raise WindowsSourceHelperError("Expected a bounded, regular Windows source helper")
-            program = stream.read(SOURCE_HELPER_LIMIT + 1)
-    except OSError as error:
-        raise WindowsSourceHelperError("Cannot open the reviewed Windows source helper") from error
-    if len(program) != info.st_size:
-        raise WindowsSourceHelperError("Windows source helper size changed while capturing it")
-    return WindowsSourceHelper(program, digest)
+    return WindowsSourceHelper(path, digest, companion=companion, timeout=timeout)
 
 
 def _require_windows_helper_pin(host, helper):
