@@ -30,7 +30,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use zip::ZipArchive;
 
@@ -336,7 +336,7 @@ fn write_actions_packs(
         if approved != permit {
             return Err(INVALID.into());
         }
-        let packs = fetch_actions_batch(directory, batch, &fetch)?;
+        let packs = fetch_batch(directory, batch, &fetch, hosted_git_failure)?;
         reply(output, ())?;
         for pack in packs {
             pack.append(archive, parent, directory)?;
@@ -369,12 +369,17 @@ impl VerifiedGitPack {
     }
 }
 
-fn fetch_actions_batch(
+fn hosted_git_failure(_: &Pin, _: Box<dyn std::error::Error>) -> String {
+    // Report no transport or credential-helper output.
+    "Host source Git operation failed".into()
+}
+
+fn fetch_batch(
     directory: &File,
     batch: Vec<(usize, Pin)>,
     fetch: &(impl Fn(&File, &Pin) -> Result<PathBuf> + Clone + Send + 'static),
+    failure: fn(&Pin, Box<dyn std::error::Error>) -> String,
 ) -> Result<Vec<VerifiedGitPack>> {
-    const FAILED: &str = "Host source Git operation failed";
     let mut packs: Vec<_> = batch.iter().map(|_| None).collect();
     let (send, receive) = mpsc::channel();
     for (offset, (index, pin)) in batch.into_iter().enumerate() {
@@ -382,29 +387,30 @@ fn fetch_actions_batch(
         let fetch = fetch.clone();
         let send = send.clone();
         thread::Builder::new().spawn(move || {
-            let result = (|| -> Result<_> {
+            let pack = (|| -> Result<_> {
                 let path = fetch(&stage.directory, &pin)?;
                 let before = check_git_pack(&stage.directory, &path)?.before;
-                Ok(VerifiedGitPack {
-                    pin,
-                    stage,
-                    path,
-                    before,
-                })
-            })();
-            // Report no transport or credential-helper output.
-            let _ = send.send((offset, result.map_err(|_| FAILED)));
+                Ok((path, before))
+            })()
+            .map_err(|error| failure(&pin, error))
+            .map(|(path, before)| VerifiedGitPack {
+                pin,
+                stage,
+                path,
+                before,
+            });
+            let _ = send.send((offset, pack));
         })?;
     }
     drop(send);
     for (offset, result) in receive {
-        // On failure the helper exits without joining other workers. The controller
+        // On failure the helper exits without joining other workers. The caller
         // kills the shared process group, including any Git and credential helpers.
         packs[offset] = Some(result?);
     }
     packs
         .into_iter()
-        .map(|pack| pack.ok_or(FAILED.into()))
+        .map(|pack| pack.ok_or("Source Git pack batch did not finish".into()))
         .collect()
 }
 
@@ -433,20 +439,26 @@ pub(crate) fn write_local(
     let name = pending.file_name().ok_or("Expected a source ZIP name")?;
     let directory = private_directory(staging)?;
     let mut archive = SourceZip::create(&directory, name, limit)?;
-    for (pin, origin) in pins.into_iter().zip(origins.into_values()) {
-        let origin = Path::new(OsStr::from_bytes(&origin));
-        with_git_pack_repository(staging, &directory, |stage| {
-            let export_error = |error| {
-                format!(
-                    "Cannot export the pinned local commit for {}: {error}",
-                    pin.url
-                )
-            };
-            let path = fetch_git_pack(stage, SourceOrigin::Local(origin), &pin.revision)
-                .map_err(export_error)?;
-            let pack = check_git_pack(stage, &path).map_err(export_error)?;
-            archive.append(pin, &pack)
+    let origins = Arc::new(origins);
+    let fetch = move |stage: &File, pin: &Pin| {
+        let origin = Path::new(OsStr::from_bytes(&origins[&pin.url]));
+        fetch_git_pack(stage, SourceOrigin::Local(origin), &pin.revision)
+    };
+    let mut pins = pins.into_iter().enumerate();
+    loop {
+        let batch: Vec<_> = pins.by_ref().take(SOURCE_PACK_WORKERS).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let packs = fetch_batch(&directory, batch, &fetch, |pin, error| {
+            format!(
+                "Cannot export the pinned local commit for {}: {error}",
+                pin.url
+            )
         })?;
+        for pack in packs {
+            pack.append(&mut archive, staging, &directory)?;
+        }
     }
     let mut receipt = archive.finish(true)?;
     let staged = capture_written_archive(&directory, name, &receipt, io::sink())?;
@@ -1025,9 +1037,12 @@ mod tests {
             url: "https://github.com/test/source.git".into(),
             revision,
         };
-        let mut packs = fetch_actions_batch(&directory, vec![(0, pin)], &move |stage, pin| {
-            fetch_git_pack(stage, SourceOrigin::Local(&path), &pin.revision)
-        })
+        let mut packs = fetch_batch(
+            &directory,
+            vec![(0, pin)],
+            &move |stage, pin| fetch_git_pack(stage, SourceOrigin::Local(&path), &pin.revision),
+            hosted_git_failure,
+        )
         .unwrap();
         let pack = packs.pop().unwrap();
         let path = staging.path().join(&pack.stage.name).join(&pack.path);
@@ -1065,14 +1080,19 @@ mod tests {
             })
             .enumerate()
             .collect();
-        let result = fetch_actions_batch(&directory, pins, &move |_, pin| {
-            started.wait();
-            if pin.repository == "test/stalled" {
-                // Report a different diagnostic if the writer mistakenly waits.
-                let _ = parked.lock().unwrap().recv_timeout(Duration::from_secs(4));
-            }
-            Err("fixture credential output".into())
-        });
+        let result = fetch_batch(
+            &directory,
+            pins,
+            &move |_, pin| {
+                started.wait();
+                if pin.repository == "test/stalled" {
+                    // Report a different diagnostic if the writer mistakenly waits.
+                    let _ = parked.lock().unwrap().recv_timeout(Duration::from_secs(4));
+                }
+                Err("fixture credential output".into())
+            },
+            hosted_git_failure,
+        );
         assert!(
             resume.send(()).is_ok(),
             "The stalled worker was already joined"

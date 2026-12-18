@@ -194,10 +194,13 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         return mirror
 
     def test_missing_pinned_commit_leaves_the_checkout_and_output_unchanged(self):
-        self.pin.write_text(json.dumps({self.tooling_url: "a" * 40}), encoding="utf-8")
+        valid = [f"https://git.example.test/engine/{i}.git" for i in range(5)]
+        pins = dict.fromkeys(valid, self.revision)
+        pins[self.tooling_url] = "a" * 40
+        self.pin.write_text(json.dumps(pins), encoding="utf-8")
         metadata = self.git_metadata()
         with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            main(self.arguments(f"{self.tooling_url}={self.source}"))
+            main(self.arguments(*(f"{url}={self.source}" for url in pins)))
         self.assertIn(
             "Cannot export the pinned local commit for " + self.tooling_url, stderr.getvalue()
         )
@@ -402,7 +405,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
-    def test_exports_two_local_repositories_with_the_same_path_on_different_hosts(self):
+    def test_exports_local_repositories_across_batches_in_url_order(self):
         other_source = self.root / "other checkout"
         other_source.mkdir()
         self.git(other_source, "init", "--template=")
@@ -410,10 +413,13 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.git(other_source, "add", ".")
         self.git(other_source, "commit", "-m", "Other project's input")
         other_url = "https://forge.example.test/team/tooling.git"
-        locked = {
-            self.tooling_url: self.revision,
-            other_url: self.git(other_source, "rev-parse", "HEAD").strip(),
+        repositories = {
+            self.tooling_url: self.source,
+            other_url: other_source,
+            **{f"https://git.example.test/team/{i}.git": self.source for i in range(3)},
         }
+        locked = dict.fromkeys(repositories, self.revision)
+        locked[other_url] = self.git(other_source, "rev-parse", "HEAD").strip()
         self.pin.write_text(json.dumps(locked))
         (self.workspace / "Cargo.lock").write_text("unrelated project file")
         metadata = self.git_metadata()
@@ -428,7 +434,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()) as stdout,
             patch("vm_runner.local.run_cancellable", side_effect=build) as source_git,
         ):
-            main(self.arguments(f"{self.tooling_url}={self.source}", f"{other_url}={other_source}"))
+            main(self.arguments(*(f"{url}={path}" for url, path in repositories.items())))
         source_git.assert_called_once()
         self.assertEqual(source_git.call_args.args[0][1], "--write-local-source-zip-v3")
         self.assertTrue(source_git.call_args.kwargs["kill_group_on_failure"])
@@ -436,8 +442,16 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertEqual(self.git_metadata(), metadata)
         self.assertFalse(list(self.root.glob(".local-sources-*")))
         destination = self.root / "verified.zip"
-        # The archive's order belongs to the writer, independent of pin order.
+        # Batch completion and input order must preserve the same ZIP bytes.
         self.pin.write_bytes(json.dumps(dict(reversed(locked.items()))).encode("utf-16"))
+        repeated = self.root / "repeated.zip"
+        prepare(
+            self.workspace,
+            dict(reversed(repositories.items())),
+            repeated,
+            source_manifest=self.source_manifest,
+        )
+        self.assertEqual(repeated.read_bytes(), self.output.read_bytes())
         verified = validate_archive(
             self.output, self.workspace, destination, source_manifest=self.source_manifest
         )
@@ -446,6 +460,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertEqual(verified["bytes"], len(content))
         self.assertEqual(verified["sha256"], hashlib.sha256(content).hexdigest())
         manifest = verified["manifest"]
+        self.assertEqual([source["url"] for source in manifest], sorted(repositories))
+        self.assertEqual([source["pack"] for source in manifest], [f"{i}.pack" for i in range(5)])
         self.assertEqual({source["url"]: source["revision"] for source in manifest}, locked)
         with zipfile.ZipFile(destination) as archive:
             for source in manifest:
