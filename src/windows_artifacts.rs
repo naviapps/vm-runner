@@ -6,7 +6,7 @@ use crate::digest::{DigestReader, hex_digest};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -221,7 +221,7 @@ impl Entry {
         Ok(file)
     }
 
-    fn copy_to(&self, archive: &mut ZipWriter<&File>) -> Check<()> {
+    fn copy_to(&self, archive: &mut ZipWriter<impl Write>) -> Check<()> {
         let mut file = self.open()?;
         let size = self.identity.size;
         let copied = archive.file_with_time(
@@ -284,9 +284,22 @@ fn inventory(root: &Path, limit: u64, directories: &mut Vec<File>) -> Check<Vec<
     Ok(files)
 }
 
-fn accept_cached_archive(output: &Path, archive: &Archive) -> Check<()> {
+fn write_archive(files: &[Entry], output: impl Write, limit: u64, scope: &str) -> Check<Archive> {
+    let mut zip = ZipWriter::new(output, limit, "Guest artifact exceeds size limit");
+    zip.comment(format!("vm-runner-artifacts-v2:{scope}"))?;
+    for entry in files {
+        entry.copy_to(&mut zip)?;
+    }
+    let (bytes, sha256) = zip.finish()?;
+    for entry in files {
+        entry.open()?;
+    }
+    Ok(Archive { bytes, sha256 })
+}
+
+fn accept_cached_archive(output: &Path, cached: (File, Identity), archive: &Archive) -> Check<()> {
     let mismatch = "Artifact cache bytes or ownership changed";
-    let (file, before) = open_plain(output)?;
+    let (file, before) = cached;
     if before.is_directory()
         || before.size != archive.bytes
         || DigestReader::new(&file, archive.bytes)
@@ -327,30 +340,30 @@ pub(super) fn archive(root: &Path, output: &Path, limit: u64) -> Check<Option<Ar
     let scope = hex_digest(&Sha256::digest(
         format!("{root_name}\0{output_name}").as_bytes(),
     ));
+    // Pin an existing archive against writes and deletion while reproducing its digest.
+    if let Ok(cached) = open_plain(&output)
+        && !cached.1.is_directory()
+    {
+        let result = write_archive(&files, io::sink(), limit, &scope)?;
+        accept_cached_archive(&output, cached, &result)?;
+        return Ok(Some(result));
+    }
+
     let stage = tempfile::Builder::new()
         .prefix(".artifact-")
         .tempdir_in(parent)?;
     let staged = stage.path().join("pending");
     let stream = File::options().write(true).create_new(true).open(&staged)?;
-    let mut zip = ZipWriter::new(&stream, limit, "Guest artifact exceeds size limit");
-    zip.comment(format!("vm-runner-artifacts-v2:{scope}"))?;
-    for entry in &files {
-        entry.copy_to(&mut zip)?;
-    }
-    let (bytes, sha256) = zip.finish()?;
-    for entry in &files {
-        entry.open()?;
-    }
-    if stream.metadata()?.len() != bytes {
+    let result = write_archive(&files, &stream, limit, &scope)?;
+    if stream.metadata()?.len() != result.bytes {
         return Err("Guest artifact archive size changed during collection".into());
     }
     drop(stream);
 
-    let result = Archive { bytes, sha256 };
     match fs::hard_link(&staged, &output) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            accept_cached_archive(&output, &result)?;
+            accept_cached_archive(&output, open_plain(&output)?, &result)?;
         }
         Err(error) => return Err(format!("Cannot publish guest artifact ZIP: {error}").into()),
     }
@@ -385,7 +398,21 @@ mod tests {
         assert_eq!(contents, b"first");
 
         let retry = archive(&root, &output, MAXIMUM_BYTES).unwrap().unwrap();
-        assert_eq!((retry.bytes, retry.sha256), (first.bytes, first.sha256));
+        assert_eq!(retry.bytes, first.bytes);
+        assert_eq!(retry.sha256, first.sha256);
+        let too_small = archive(&root, &output, first.bytes - 1).err().unwrap();
+        assert!(
+            too_small
+                .to_string()
+                .contains("Guest artifact exceeds size limit")
+        );
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+
+        fs::remove_file(&output).unwrap();
+        let recreated = archive(&root, &output, MAXIMUM_BYTES).unwrap().unwrap();
+        assert_eq!(recreated.bytes, first.bytes);
+        assert_eq!(recreated.sha256, first.sha256);
+        assert_eq!(fs::read(&output).unwrap(), bytes);
 
         let foreign = job.path().join("foreign.zip");
         fs::write(&foreign, &bytes).unwrap();
@@ -399,6 +426,38 @@ mod tests {
             "Artifact cache bytes or ownership changed"
         );
         assert_eq!(fs::read(output).unwrap(), bytes);
+    }
+
+    #[test]
+    fn rejects_an_archive_from_a_different_job_with_identical_artifacts() {
+        let jobs = tempfile::tempdir().unwrap();
+        let first = jobs.path().join("first");
+        let second = jobs.path().join("second");
+        let first_root = first.join("artifacts");
+        let second_root = second.join("artifacts");
+        fs::create_dir_all(&first_root).unwrap();
+        fs::create_dir_all(&second_root).unwrap();
+        fs::write(first_root.join("result.txt"), b"same bytes").unwrap();
+        fs::hard_link(
+            first_root.join("result.txt"),
+            second_root.join("result.txt"),
+        )
+        .unwrap();
+
+        let first_output = first.join("artifacts.zip");
+        let second_output = second.join("artifacts.zip");
+        archive(&first_root, &first_output, MAXIMUM_BYTES).unwrap();
+        let bytes = fs::read(&first_output).unwrap();
+        fs::write(&second_output, &bytes).unwrap();
+
+        let mismatch = archive(&second_root, &second_output, MAXIMUM_BYTES)
+            .err()
+            .unwrap();
+        assert_eq!(
+            mismatch.to_string(),
+            "Artifact cache bytes or ownership changed"
+        );
+        assert_eq!(fs::read(second_output).unwrap(), bytes);
     }
 
     #[test]
