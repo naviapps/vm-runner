@@ -568,7 +568,10 @@ fn run() -> Check<()> {
             writeln!(io::stderr().lock(), "{receipt}")?;
             return Ok(());
         }
-        Some("--frame-windows-source-chunk-v1") => {
+        Some(
+            command @ ("--frame-windows-source-chunk-v1" | "--frame-windows-source-chunks-v1"),
+        ) => {
+            let stream = command == "--frame-windows-source-chunks-v1";
             let args: Vec<_> = arguments
                 .skip(1)
                 .map(|value| {
@@ -577,21 +580,35 @@ fn run() -> Check<()> {
                         .map_err(|_| "Invalid Windows upload frame")
                 })
                 .collect::<Result<_, _>>()?;
-            let [work, lease, offset, size] = args.as_slice() else {
-                return Err(
-                    "--frame-windows-source-chunk-v1 requires WORK LEASE OFFSET SIZE".into(),
-                );
-            };
             let file = File::from(rustix::io::dup(io::stdin())?);
             let mut output = BufWriter::new(io::stdout().lock());
-            archive::windows_source::upload_chunk(
-                &file,
-                work,
-                lease,
-                offset.parse()?,
-                size.parse()?,
-                &mut output,
-            )?;
+            match (stream, args.as_slice()) {
+                (false, [work, lease, offset, size]) => {
+                    archive::windows_source::upload_chunk(
+                        &file,
+                        work,
+                        lease,
+                        offset.parse()?,
+                        size.parse()?,
+                        &mut output,
+                    )?;
+                }
+                (true, [work, lease, size]) => {
+                    archive::windows_source::upload_chunks(
+                        &file,
+                        work,
+                        lease,
+                        size.parse()?,
+                        &mut output,
+                    )?;
+                }
+                (false, _) => {
+                    return Err(
+                        "--frame-windows-source-chunk-v1 requires WORK LEASE OFFSET SIZE".into(),
+                    );
+                }
+                _ => return Err("--frame-windows-source-chunks-v1 requires WORK LEASE SIZE".into()),
+            }
             output.flush()?;
             return Ok(());
         }

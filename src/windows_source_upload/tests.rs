@@ -46,7 +46,7 @@ fn digest(data: &[u8]) -> String {
 #[cfg(not(windows))]
 #[test]
 fn host_frames_use_the_open_archive_and_match_the_guest_receiver() {
-    use crate::archive::windows_source::upload_chunk;
+    use crate::archive::windows_source::{upload_chunk, upload_chunks};
 
     let fixture = Fixture::new();
     let mut input = tempfile::tempfile().unwrap();
@@ -56,6 +56,10 @@ fn host_frames_use_the_open_archive_and_match_the_guest_receiver() {
     let size = data.len() as u64;
     let mut frame = Vec::new();
     upload_chunk(&input, work, "fixture", 0, size, &mut frame).unwrap();
+    let mut stream = Vec::new();
+    upload_chunks(&input, work, "fixture", size, &mut stream).unwrap();
+    assert_eq!(&stream[..4], &(frame.len() as u32).to_be_bytes());
+    assert_eq!(&stream[4..], frame.as_slice());
     assert_eq!(input.stream_position().unwrap(), size);
     assert_eq!(
         receive(frame.as_slice(), |_, _| unreachable!()).unwrap(),
@@ -67,6 +71,35 @@ fn host_frames_use_the_open_archive_and_match_the_guest_receiver() {
     assert!(upload_chunk(&input, work, "fixture", 1, size, &mut frame).is_err());
     assert!(upload_chunk(&input, work, "fixture", 0, size + 1, &mut frame).is_err());
     assert!(frame.is_empty());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn host_framer_rejects_a_same_size_change_between_frames() {
+    use crate::archive::windows_source::upload_chunks;
+    use std::os::unix::fs::FileExt;
+
+    struct ChangeAfterFrame<'a>(&'a File);
+
+    impl Write for ChangeAfterFrame<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.write_all_at(b"changed", 0)
+        }
+    }
+
+    let input = tempfile::tempfile().unwrap();
+    let size = CHUNK_BYTES + 1;
+    input.set_len(size).unwrap();
+    let error =
+        upload_chunks(&input, "work", "fixture", size, ChangeAfterFrame(&input)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Windows source archive changed during upload"
+    );
 }
 
 #[test]

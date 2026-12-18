@@ -4,13 +4,14 @@ import base64
 import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO, Callable
 
@@ -33,7 +34,7 @@ from .parallels import (
     validate_machine,
 )
 from .sources import _require_source_identity, _upload_remaining
-from .state import _private_file, state_directory
+from .state import _private_file, kill_process_group, state_directory
 from .vm import DEFAULT_JOB_TIMEOUT
 from .workspace_source import _identity
 
@@ -42,6 +43,8 @@ OPTIONAL_GUEST_PATHS = ("git", "runner_cache", "tools_root")
 GUEST_SOURCE = Path(__file__).with_name("windows_local_guest.py")
 SOURCE_UPLOAD_TIMEOUT = 300
 SOURCE_CHUNK_BYTES = 8 * 1024 * 1024
+# Match the Windows receiver's allowance for JSON fields and escaped paths.
+SOURCE_FRAME_LIMIT = (SOURCE_CHUNK_BYTES + 2) // 3 * 4 + 512 * 1024
 EXTRACT_NOT_STARTED = 75
 EXTRACT_INCOMPLETE = 76
 MAXIMUM_SELECTED_ZIP_BYTES = 4 * 1024 * 1024
@@ -88,6 +91,91 @@ class _VerifiedGitSources(_ValidatedSource):
             "Verified Windows source archive changed before upload",
         )
         return cls(stream, size, digest, check, manifest_sha256=manifest_sha256)
+
+
+@contextmanager
+def _source_frames(companion, source, work, lease, deadline):
+    """Read bounded native frames without buffering a ZIP's entire encoded transfer."""
+    command = "--frame-windows-source-chunks-v1"
+    timeout = "Source archive framing exceeded its deadline"
+    invalid = "Invalid Windows source upload frame stream"
+    companion.verify()
+    _upload_remaining(deadline)
+    reader, writer = socket.socketpair()
+    with (
+        reader,
+        writer,
+        subprocess.Popen(
+            [companion.path, command, work, lease, str(source.size)],
+            stdin=source.stream,
+            stdout=writer,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as process,
+    ):
+        writer.close()
+
+        def finish(until):
+            try:
+                status = process.wait(timeout=_upload_remaining(until))
+            except subprocess.TimeoutExpired:
+                raise TimeoutError(timeout) from None
+            os.set_blocking(process.stderr.fileno(), False)
+            try:
+                companion.require_success(
+                    status,
+                    process.stderr.read1(16 * 1024),
+                    failure="Cannot frame Windows source upload",
+                )
+            except ValueError as error:
+                if str(error) != f"Unrecognized argument {command}":
+                    raise
+                raise ValueError(
+                    "Install the matching host vm-runner-receipt or set VM_RUNNER_RECEIPT_BIN "
+                    "for Windows source upload"
+                ) from None
+
+        def read_frame_part(size, until):
+            output = bytearray(size)
+            view = memoryview(output)
+            while view:
+                reader.settimeout(_upload_remaining(until))
+                count = reader.recv_into(view)
+                if not count:
+                    finish(until)
+                    raise ValueError(invalid)
+                view = view[count:]
+            return bytes(output)
+
+        def frames():
+            try:
+                for offset in range(0, source.size, SOURCE_CHUNK_BYTES):
+                    until = min(deadline, time.monotonic() + 60)
+                    size = int.from_bytes(read_frame_part(4, until), "big")
+                    if not 0 < size <= SOURCE_FRAME_LIMIT:
+                        raise ValueError(invalid)
+                    frame = read_frame_part(size, until)
+                    if offset + SOURCE_CHUNK_BYTES >= source.size:
+                        reader.settimeout(_upload_remaining(until))
+                        if reader.recv(1):
+                            raise ValueError(invalid)
+                        finish(until)
+                    elif offset == 0:
+                        companion.verify()
+                    yield offset, frame
+            except TimeoutError:
+                raise TimeoutError(timeout) from None
+
+        try:
+            yield frames()
+        finally:
+            if process.returncode is None:
+                try:
+                    kill_process_group(process)
+                except PermissionError:
+                    # Darwin can reject group signals while the last member exits.
+                    process.kill()
+                process.wait()
 
 
 @contextmanager
@@ -447,62 +535,40 @@ class WindowsSession:
                     self.vm.host, companion=companion, timeout=min(30, remaining())
                 )
 
-        def chunk_frame(offset):
+        with _source_frames(companion, source, self.work, self.lease, deadline) as frames:
+            frames = chain((next(frames),), frames)
             source.verify()
-            command = "--frame-windows-source-chunk-v1"
-            try:
-                frame = companion.run(
-                    [command, self.work, self.lease, str(offset), str(size)],
-                    stdin=snapshot,
-                    timeout=min(60, remaining()),
-                    failure="Cannot frame Windows source upload",
-                ).stdout
-            except subprocess.TimeoutExpired:
-                raise TimeoutError("Source archive framing exceeded its deadline") from None
-            except ValueError as error:
-                if str(error) != f"Unrecognized argument {command}":
-                    raise
-                raise ValueError(
-                    "Install the matching host vm-runner-receipt or set VM_RUNNER_RECEIPT_BIN "
-                    "for Windows source upload"
-                ) from None
-            source.verify()
-            return frame
-
-        frame = chunk_frame(0)
-        remaining()
-        self.receipt["sourceArchive"] = {"bytes": size, "sha256": digest, "complete": False}
-        self.save()
-        self._initialize(deadline=deadline)
-        if helper is not None:
             remaining()
-            self.vm.install_windows_helper(self.work, helper, deadline=deadline)
-            helper_args = self.vm._windows_helper_args(self.work)
-        script = _windows_helper_script(
-            *helper_args, _windows_helper_stdin("--windows-source-upload-v2")
-        )
-        for offset in range(0, size, SOURCE_CHUNK_BYTES):
-            if offset:
-                frame = chunk_frame(offset)
-            source.verify()
-            for attempt in range(3):
-                try:
-                    self._transport(
-                        script, input=frame, timeout=min(60, remaining()), deadline=deadline
-                    )
-                    break
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                    if (
-                        isinstance(error, subprocess.CalledProcessError)
-                        and error.returncode not in (75, 255)
-                        or attempt == 2
-                    ):
-                        raise
-                    self.receipt["sourceArchive"].setdefault("transportRetries", []).append(
-                        {"offset": offset, "attempt": attempt + 1}
-                    )
-                    self.save()
-                    time.sleep(min(1, remaining()))
+            self.receipt["sourceArchive"] = {"bytes": size, "sha256": digest, "complete": False}
+            self.save()
+            self._initialize(deadline=deadline)
+            if helper is not None:
+                remaining()
+                self.vm.install_windows_helper(self.work, helper, deadline=deadline)
+                helper_args = self.vm._windows_helper_args(self.work)
+            script = _windows_helper_script(
+                *helper_args, _windows_helper_stdin("--windows-source-upload-v2")
+            )
+            for offset, frame in frames:
+                source.verify()
+                for attempt in range(3):
+                    try:
+                        self._transport(
+                            script, input=frame, timeout=min(60, remaining()), deadline=deadline
+                        )
+                        break
+                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                        if (
+                            isinstance(error, subprocess.CalledProcessError)
+                            and error.returncode not in (75, 255)
+                            or attempt == 2
+                        ):
+                            raise
+                        self.receipt["sourceArchive"].setdefault("transportRetries", []).append(
+                            {"offset": offset, "attempt": attempt + 1}
+                        )
+                        self.save()
+                        time.sleep(min(1, remaining()))
         if os.fstat(snapshot.fileno()).st_size != size:
             raise ValueError("Windows source archive size changed during upload")
         source.verify()

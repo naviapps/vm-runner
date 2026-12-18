@@ -10,7 +10,7 @@ use crate::archive_policy::{
 use crate::archive_writer::MAXIMUM_BYTES;
 use crate::digest::{DigestReader, hex_digest};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use rustix::fs::fstat;
+use rustix::fs::{Stat, fstat};
 use rustix::process::getuid;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -49,36 +49,71 @@ pub(crate) fn upload_chunk(
     lease: &str,
     offset: u64,
     size: u64,
-    output: impl Write,
+    mut output: impl Write,
 ) -> Result<()> {
-    let before = fstat(file)?;
-    check_source_zip_size(&file.metadata()?, MAXIMUM_BYTES)?;
-    if before.st_size as u64 != size {
-        return Err("Windows source archive size changed during upload".into());
+    let source = UploadSource::open(file, size)?;
+    output.write_all(&source.frame(work, lease, offset)?)?;
+    Ok(())
+}
+
+pub(crate) fn upload_chunks(
+    file: &File,
+    work: &str,
+    lease: &str,
+    size: u64,
+    mut output: impl Write,
+) -> Result<()> {
+    let source = UploadSource::open(file, size)?;
+    for offset in (0..size).step_by(WINDOWS_SOURCE_CHUNK_BYTES as usize) {
+        let frame = source.frame(work, lease, offset)?;
+        output.write_all(&u32::try_from(frame.len())?.to_be_bytes())?;
+        output.write_all(&frame)?;
+        output.flush()?;
     }
-    if !offset.is_multiple_of(WINDOWS_SOURCE_CHUNK_BYTES) || offset >= size {
-        return Err("Invalid Windows source upload offset".into());
+    source.verify()
+}
+
+struct UploadSource<'a> {
+    file: &'a File,
+    before: Stat,
+    size: u64,
+}
+
+impl<'a> UploadSource<'a> {
+    fn open(file: &'a File, size: u64) -> Result<Self> {
+        let before = fstat(file)?;
+        check_source_zip_size(&file.metadata()?, MAXIMUM_BYTES)?;
+        if before.st_size as u64 != size {
+            return Err("Windows source archive size changed during upload".into());
+        }
+        Ok(Self { file, before, size })
     }
-    let bytes = (size - offset).min(WINDOWS_SOURCE_CHUNK_BYTES);
-    let mut chunk = vec![0; usize::try_from(bytes)?];
-    // The controller keeps this descriptor for guards and recovery. A positional
-    // read allows the companion to leave its position unchanged.
-    file.read_exact_at(&mut chunk, offset)?;
-    if stat_identity(&fstat(file)?) != stat_identity(&before) {
-        return Err("Windows source archive changed during upload".into());
+
+    fn verify(&self) -> Result<()> {
+        if stat_identity(&fstat(self.file)?) != stat_identity(&self.before) {
+            return Err("Windows source archive changed during upload".into());
+        }
+        Ok(())
     }
-    serde_json::to_writer(
-        output,
-        &json!({
+
+    fn frame(&self, work: &str, lease: &str, offset: u64) -> Result<Vec<u8>> {
+        if !offset.is_multiple_of(WINDOWS_SOURCE_CHUNK_BYTES) || offset >= self.size {
+            return Err("Invalid Windows source upload offset".into());
+        }
+        let bytes = (self.size - offset).min(WINDOWS_SOURCE_CHUNK_BYTES);
+        let mut chunk = vec![0; usize::try_from(bytes)?];
+        // Keep the controller's retained descriptor position unchanged.
+        self.file.read_exact_at(&mut chunk, offset)?;
+        self.verify()?;
+        Ok(serde_json::to_vec(&json!({
             "action": "chunk",
             "work": work,
             "lease": lease,
             "offset": offset,
             "sha256": hex_digest(&Sha256::digest(&chunk)),
             "data": BASE64_STANDARD.encode(&chunk),
-        }),
-    )?;
-    Ok(())
+        }))?)
+    }
 }
 
 pub(crate) fn prepare_owned(

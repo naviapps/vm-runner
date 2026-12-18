@@ -3,6 +3,8 @@ import hashlib
 import io
 import json
 import os
+import shlex
+import signal
 import stat
 import struct
 import subprocess
@@ -160,7 +162,14 @@ class WindowsSessionTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0)
 
         self.vm.powershell.side_effect = operation
-        self.session.upload_archive(link)
+        with patch("subprocess.Popen", wraps=subprocess.Popen) as spawn:
+            self.session.upload_archive(link)
+        framing = [
+            call.args[0]
+            for call in spawn.call_args_list
+            if call.args[0][1] == "--frame-windows-source-chunks-v1"
+        ]
+        self.assertEqual(len(framing), 1)
         specifications = [
             json.loads(options["input"]) for script, options in self.events if "input" in options
         ]
@@ -635,13 +644,7 @@ class WindowsSessionTests(unittest.TestCase):
                 patch.object(self.session, "_initialize") as initialize,
             ):
                 self.session.upload_archive(self.payload, timeout=10)
-        self.assertEqual(
-            preflight,
-            [
-                ("--capture-file-v1", "--source-zip", 10),
-                ("--frame-windows-source-chunk-v1", "0", 3),
-            ],
-        )
+        self.assertEqual(preflight, [("--capture-file-v1", "--source-zip", 10)])
         initialize.assert_called_once_with(deadline=10)
         self.assertEqual(
             [call.kwargs["timeout"] for call in self.vm.powershell.call_args_list], [3, 3]
@@ -652,20 +655,85 @@ class WindowsSessionTests(unittest.TestCase):
         self.assertTrue(self.receipt["sourceArchive"]["complete"])
 
     def test_stale_host_companion_fails_before_guest_upload(self):
-        original_run = local._ArchiveTool.run
-
-        def run(tool, arguments, **options):
-            if arguments[0] == "--frame-windows-source-chunk-v1":
-                raise ValueError(f"Unrecognized argument {arguments[0]}")
-            return original_run(tool, arguments, **options)
-
         with (
-            patch.object(local._ArchiveTool, "run", run),
+            self.source_frame_companion("printf 'Unrecognized argument %s\\n' \"$1\" >&2; exit 1"),
             self.assertRaisesRegex(ValueError, "Install the matching host vm-runner-receipt"),
         ):
             self.session.upload_archive(self.payload)
         self.vm.powershell.assert_not_called()
         self.assertNotIn("sourceArchive", self.receipt)
+
+    def source_frame_companion(self, script):
+        executable = self.root / "framing-companion"
+        executable.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = --frame-windows-source-chunks-v1 ]; then\n'
+            f"  {script}\n"
+            "fi\n"
+            f'exec {shlex.quote(str(receipt_binary()))} "$@"\n'
+        )
+        executable.chmod(0o700)
+        return patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(executable))
+
+    def test_truncated_or_oversized_first_frame_never_initializes_the_guest(self):
+        for script in (
+            r"printf '\000\000\000\020{'; exit 0",
+            r"printf '\377\377\377\377'; exit 0",
+        ):
+            with (
+                self.subTest(script=script),
+                self.source_frame_companion(script),
+                self.assertRaisesRegex(ValueError, "Invalid Windows source upload frame stream"),
+            ):
+                self.session.upload_archive(self.payload)
+            self.vm.powershell.assert_not_called()
+            self.assertNotIn("sourceArchive", self.receipt)
+
+    def test_framer_stall_is_reaped_within_the_upload_deadline(self):
+        framers = []
+        start = subprocess.Popen
+
+        def spawn(command, **options):
+            process = start(command, **options)
+            if command[1] == "--frame-windows-source-chunks-v1":
+                framers.append(process)
+            return process
+
+        for command, status in (
+            ("exec /bin/sleep 30", -signal.SIGKILL),
+            ("/bin/sleep 30 & exit 0", 0),
+        ):
+            with (
+                self.subTest(command=command),
+                self.source_frame_companion(r"printf '\000\000\000\020{'; " + command),
+                patch("subprocess.Popen", side_effect=spawn),
+                patch.object(
+                    local_windows, "kill_process_group", wraps=local_windows.kill_process_group
+                ) as kill,
+                self.assertRaisesRegex(TimeoutError, "framing exceeded its deadline"),
+            ):
+                self.session.upload_archive(self.payload, timeout=1)
+            kill.assert_called_once_with(framers[-1])
+            self.assertEqual(framers[-1].returncode, status)
+            self.vm.powershell.assert_not_called()
+            self.assertNotIn("sourceArchive", self.receipt)
+
+    def test_unfinished_host_framing_stops_extraction(self):
+        with zipfile.ZipFile(self.payload, "w", zipfile.ZIP_STORED) as archive:
+            archive.writestr("large-source.bin", b"x" * local_windows.SOURCE_CHUNK_BYTES)
+        native = shlex.quote(str(receipt_binary()))
+        with (
+            self.source_frame_companion(f'{native} "$@"; printf x; exit 0'),
+            self.assertRaisesRegex(ValueError, "Invalid Windows source upload frame stream"),
+        ):
+            self.session.upload_archive(self.payload)
+        actions = [
+            json.loads(call.kwargs["input"])["action"]
+            for call in self.vm.powershell.call_args_list
+            if "input" in call.kwargs
+        ]
+        self.assertEqual(actions, ["initialize", "source-owned", "chunk"])
+        self.assertFalse(self.receipt["sourceArchive"]["complete"])
 
     def test_late_extraction_acknowledgment_leaves_the_source_receipt_incomplete(self):
         self.session.uploaded = True
