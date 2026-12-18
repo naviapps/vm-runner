@@ -11,9 +11,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from tests._git_fixtures import git, git_line
 from tests._receipt_fixture import allow_non_macos_tart_helper, receipt_binary
 from vm_runner.archive_tool import _archive_tool
-from vm_runner.local import _capture_file_to
+from vm_runner.local import _capture_file_to, export_source_git_pack
 from vm_runner.sources import _open_verified_source_archive, capture_pinned_archive
 from vm_runner.tart import (
     INSTALL_SOURCES,
@@ -33,37 +34,24 @@ class TartSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        env = cls.git_environment(root)
         repository = root / "repository"
-        cls.git(env, "init", "-q", repository)
+        repository.mkdir()
+        git(repository, "init", "-q")
         source = repository / "fixture.txt"
         source.write_text("First revision")
-        cls.git(env, "-C", repository, "add", source.name)
-        cls.git(env, "-C", repository, "commit", "-qm", "first")
-        cls.first = cls.git(env, "-C", repository, "rev-parse", "HEAD")
+        git(repository, "add", source.name)
+        git(repository, "commit", "-qm", "first")
+        cls.first = git_line(repository, "rev-parse", "HEAD")
         source.write_text("Pinned revision")
-        cls.git(env, "-C", repository, "commit", "-qam", "second")
-        revision = cls.git(env, "-C", repository, "rev-parse", "HEAD")
-        packs = []
-        for depth, name in ((["--depth=1"], "shallow"), ([], "full")):
-            mirror = root / (name + ".git")
-            cls.git(
-                env,
-                "-c",
-                "fetch.unpackLimit=1",
-                "clone",
-                "--quiet",
-                "--bare",
-                "--no-tags",
-                *depth,
-                "--",
-                repository.resolve().as_uri(),
-                mirror,
-            )
-            (pack,) = (mirror / "objects/pack").glob("*.pack")
-            packs.append(pack.read_bytes())
-        cls.shallow_pack, cls.full_pack = packs
-        checksum = hashlib.sha256(cls.shallow_pack).hexdigest()
+        git(repository, "commit", "-qam", "second")
+        revision = git_line(repository, "rev-parse", "HEAD")
+        shallow = root / "shallow.pack"
+        with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary())):
+            checksum = export_source_git_pack(repository, shallow, revision)
+        cls.shallow_pack = shallow.read_bytes()
+        # Build the deliberately invalid full-history input independently of the exporter.
+        objects = git(repository, "rev-list", "--objects", "--no-object-names", revision)
+        cls.full_pack = git(repository, "pack-objects", "--stdout", input=objects)
         cls.source_fixture = [
             {
                 "repository": f"test/source-{index}",
@@ -85,7 +73,14 @@ class TartSourceTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.guest = root / "guest directory"
         self.guest.mkdir(mode=0o700)
-        self.env = self.git_environment(root)
+        self.env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(root),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ALLOW_PROTOCOL": "file",
+        }
         self.sources = [source.copy() for source in self.source_fixture]
         self.archive = root / "archive.zip"
         self.archive.write_bytes(self.archive_bytes)
@@ -105,27 +100,6 @@ class TartSourceTests(unittest.TestCase):
 
     def run_guest(self, *argv, **kwargs):
         return subprocess.run(argv, env=self.env, check=True, **kwargs)
-
-    @staticmethod
-    def git_environment(home):
-        return {
-            "PATH": "/usr/bin:/bin",
-            "HOME": str(home),
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_ALLOW_PROTOCOL": "file",
-            "GIT_AUTHOR_NAME": "Fixture",
-            "GIT_AUTHOR_EMAIL": "fixture@example.test",
-            "GIT_COMMITTER_NAME": "Fixture",
-            "GIT_COMMITTER_EMAIL": "fixture@example.test",
-        }
-
-    @staticmethod
-    def git(env, *args):
-        return subprocess.check_output(
-            ("/usr/bin/git", *args), env=env, text=True, timeout=10
-        ).strip()
 
     @contextmanager
     def prepared(self):
@@ -177,18 +151,20 @@ class TartSourceTests(unittest.TestCase):
             )
         self.env["GIT_CONFIG_GLOBAL"] = str(self.guest / "gitconfig")
         for source in self.sources:
-            self.assertEqual(
-                self.git(self.env, "ls-remote", source["url"], "HEAD"),
-                source["revision"] + "\tHEAD",
+            result = self.run_guest(
+                "/usr/bin/git",
+                "ls-remote",
+                source["url"],
+                "HEAD",
+                capture_output=True,
+                text=True,
+                timeout=10,
             )
+            self.assertEqual(result.stdout.strip(), source["revision"] + "\tHEAD")
         mirror = self.guest / "sources/0.git"
-        self.assertEqual(self.git(self.env, "-C", mirror, "rev-list", "--count", "HEAD"), "1")
-        self.assertEqual(
-            self.git(self.env, "-C", mirror, "show", "HEAD:fixture.txt"), "Pinned revision"
-        )
-        self.assertEqual(
-            self.git(self.env, "-C", mirror, "symbolic-ref", "HEAD"), "refs/heads/ci-source"
-        )
+        self.assertEqual(git_line(mirror, "rev-list", "--count", "HEAD"), "1")
+        self.assertEqual(git_line(mirror, "show", "HEAD:fixture.txt"), "Pinned revision")
+        self.assertEqual(git_line(mirror, "symbolic-ref", "HEAD"), "refs/heads/ci-source")
 
     def test_direct_install_reuses_the_verified_source_descriptor(self):
         pin_bytes = json.dumps({item["url"]: item["revision"] for item in self.sources}).encode()
