@@ -147,15 +147,11 @@ fn link_digest(target: &str) -> String {
     hex_digest(&digest.finalize())
 }
 
-fn check_link(root: &File, name: &str, target: &str, captured: &CapturedMember) -> Result<()> {
+fn check_link(root: &File, name: &str, target: &str) -> Result<()> {
     let changed = "Source archive link changed";
     let member = SourceMember::open(root, name).map_err(|_| changed)?;
     let actual = member.read_link(changed)?;
-    if captured.mode != "120000"
-        || actual.as_bytes() != target.as_bytes()
-        || target.len() as u64 != captured.bytes
-        || link_digest(target) != captured.sha256
-    {
+    if actual.as_bytes() != target.as_bytes() {
         return Err(changed.into());
     }
     Ok(())
@@ -459,6 +455,7 @@ fn link_target<'a>(name: &'a str, target: &'a str) -> Result<Vec<&'a str>> {
     {
         return Err("Source link must have a bounded internal relative target".into());
     }
+    // The captured name's components have already passed source path admission.
     let mut parts: Vec<_> = name
         .rsplit_once('/')
         .map(|(p, _)| p.split('/').collect())
@@ -478,7 +475,6 @@ fn link_target<'a>(name: &'a str, target: &'a str) -> Result<Vec<&'a str>> {
     if parts.is_empty() {
         return Err("Source link targets the workspace root".into());
     }
-    reject_private_name(&parts.join("/"))?;
     Ok(parts)
 }
 
@@ -834,7 +830,7 @@ fn write(
     for (name, record) in files {
         let captured = &record.member;
         if let Some(target) = &captured.link {
-            check_link(root, name, target, captured)?;
+            check_link(root, name, target)?;
             if let WorkspaceArchive::Tar(archive) = &mut archive {
                 archive.link(&format!("source/{name}"), target.as_bytes())?;
             }

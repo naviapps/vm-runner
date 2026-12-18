@@ -309,6 +309,27 @@ fn rejects_ambiguous_link_parents_and_archive_paths() {
 }
 
 #[test]
+fn relative_links_resolve_admitted_parents_and_reject_reserved_target_components() {
+    let name = "folder/lease.json/nested/alias";
+    reject_private_name(name).unwrap();
+    assert_eq!(
+        link_target(name, "../target").unwrap(),
+        ["folder", "lease.json", "target"]
+    );
+    for target in [
+        "../LeAsE.JsOn/target",
+        "../.source-upload.json/target",
+        "../.VM-RUNNER-SOURCE-FILES.JSON/target",
+    ] {
+        let error = link_target(name, target).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Source collides with a workspace ownership record"
+        );
+    }
+}
+
+#[test]
 fn manifest_matches_existing_ascii_wire_format_and_bounds() {
     let (root, request) = repository();
     let member = || {
