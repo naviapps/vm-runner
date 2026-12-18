@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
-const HOST_ARCHIVE_PROTOCOL: &str = "47";
+const HOST_ARCHIVE_PROTOCOL: &str = "48";
 
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
@@ -229,6 +229,13 @@ fn run() -> Check<()> {
     match arguments.peek().and_then(|argument| argument.to_str()) {
         Some("prepare-local-sources") => {
             return archive::sources::local::command(arguments.skip(1), io::stdout().lock());
+        }
+        Some("--prepare-local-source-zip-v1") => {
+            return archive::sources::local::prepare_managed(
+                arguments.skip(1),
+                io::stdin().lock(),
+                io::stdout().lock(),
+            );
         }
         Some("snapshot-workspace") => {
             if let Some((source, limit)) = snapshot_arguments(arguments.skip(1))? {
@@ -838,31 +845,6 @@ fn run() -> Check<()> {
                 Path::new(workspace),
                 io::stdin().lock(),
             );
-        }
-        Some("--write-local-source-zip-v3") => {
-            let args: Vec<_> = arguments.skip(1).collect();
-            let [pending, limit, workspace, manifest, pin_limit] = args.as_slice() else {
-                return Err(
-                    "--write-local-source-zip-v3 requires ARCHIVE MAXIMUM_BYTES ROOT MANIFEST MAXIMUM_PIN_BYTES"
-                        .into(),
-                );
-            };
-            let limit = limit
-                .to_str()
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or("Invalid source ZIP size limit")?;
-            let receipt = archive::sources::local::write_staged(
-                Path::new(pending),
-                limit,
-                Path::new(workspace),
-                manifest
-                    .to_str()
-                    .ok_or("Source manifest path is not UTF-8")?,
-                workspace_limit(pin_limit)?,
-                io::stdin().lock(),
-            )?;
-            writeln!(io::stdout().lock(), "{receipt}")?;
-            return Ok(());
         }
         Some("--write-hosted-source-zip-v1") => {
             use archive::sources::ActionsArchive;

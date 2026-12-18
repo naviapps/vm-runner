@@ -8,15 +8,18 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from tests._git_fixtures import git as fixture_git
 from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import receipt_binary
-from vm_runner.prepare_local_sources import _pack, prepare, prepare_windows
+from vm_runner.prepare_local_sources import prepare, prepare_windows
 from vm_runner.sources import (
     MAXIMUM_PIN_BYTES,
+    _open_verified_source_archive,
+    _source_zip,
     validate_archive,
 )
 
@@ -90,6 +93,13 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         return {
             path.relative_to(git): path.read_bytes() for path in git.rglob("*") if path.is_file()
         }
+
+    def before_publication(self, change):
+        def open_archive(path, receipt, identity, **options):
+            change(path, receipt)
+            return _open_verified_source_archive(path, receipt, identity, **options)
+
+        return patch("vm_runner.prepare_local_sources._open_verified_source_archive", open_archive)
 
     def test_exports_the_pinned_commit_without_reading_dirty_or_replaced_content(self):
         metadata = self.git_metadata()
@@ -266,14 +276,12 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                 self.assertFalse(list(self.root.glob(".source-intake-*")))
 
     def test_rejects_a_pending_archive_whose_members_differ_from_its_manifest(self):
-        def add_member(workspace, repositories, pending, **options):
-            result = _pack(workspace, repositories, pending, **options)
+        def add_member(pending, _receipt):
             with zipfile.ZipFile(pending, "a") as packed:
                 packed.writestr("unlisted.pack", b"unlisted content")
-            return result
 
         with (
-            patch("vm_runner.prepare_local_sources._pack", side_effect=add_member),
+            self.before_publication(add_member),
             self.assertRaisesRegex(ValueError, "Source archive changed after writing"),
         ):
             prepare(
@@ -320,8 +328,7 @@ class PrepareLocalSourcesTests(unittest.TestCase):
     def test_rejects_same_size_archive_corruption_with_or_without_rewritten_manifest(self):
         for rewrite in (False, True):
 
-            def change_archive(workspace, repositories, pending, **options):
-                verified = _pack(workspace, repositories, pending, **options)
+            def change_archive(pending, verified):
                 original = pending.stat()
                 raw = pending.read_bytes()
                 with zipfile.ZipFile(pending) as packed:
@@ -333,11 +340,10 @@ class PrepareLocalSourcesTests(unittest.TestCase):
                     raw = raw.replace(old, hashlib.sha256(changed).hexdigest().encode(), 1)
                 pending.write_bytes(raw)
                 os.utime(pending, ns=(original.st_atime_ns, original.st_mtime_ns))
-                return verified
 
             with (
                 self.subTest(rewrite=rewrite),
-                patch("vm_runner.prepare_local_sources._pack", side_effect=change_archive),
+                self.before_publication(change_archive),
                 self.assertRaisesRegex(ValueError, "Source archive changed after writing"),
             ):
                 prepare(
@@ -479,14 +485,12 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         launcher.write_text(command + "# A\n")
         launcher.chmod(0o700)
 
-        def change_companion(workspace, repositories, pending, **options):
-            result = _pack(workspace, repositories, pending, **options)
+        def change_companion(_pending, _receipt):
             launcher.write_text(command + "# B\n")
-            return result
 
         with (
             patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(launcher)}),
-            patch("vm_runner.prepare_local_sources._pack", side_effect=change_companion),
+            self.before_publication(change_companion),
             self.assertRaisesRegex(
                 ValueError, "VM Runner archive executable changed after preflight"
             ),
@@ -500,16 +504,39 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
+    def test_companion_replacement_after_approval_does_not_invalidate_publication(self):
+        launcher = self.root / "vm-runner-receipt"
+        command = f'#!/bin/sh\nexec {shlex.quote(str(receipt_binary()))} "$@"\n'
+        launcher.write_text(command)
+        launcher.chmod(0o700)
+
+        @contextmanager
+        def replace_after_approval(*arguments, **options):
+            with _source_zip(*arguments, **options) as transport:
+                yield transport
+                launcher.write_text(command + "# Replaced after approval\n")
+
+        with (
+            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(launcher)}),
+            patch("vm_runner.prepare_local_sources._source_zip", replace_after_approval),
+        ):
+            receipt = prepare(
+                self.workspace,
+                {self.tooling_url: self.source},
+                self.output,
+                source_manifest=self.source_manifest,
+            )
+        self.assertEqual(receipt["sha256"], hashlib.sha256(self.output.read_bytes()).hexdigest())
+        self.assertFalse(list(self.root.glob(".local-sources-*")))
+
     def test_manifest_drift_leaves_no_output(self):
-        def change_manifest(workspace, repositories, pending, **options):
-            result = _pack(workspace, repositories, pending, **options)
+        def change_manifest(_pending, _receipt):
             original = self.pin.stat()
             self.pin.write_text(json.dumps({self.tooling_url: self.ancestor}))
             os.utime(self.pin, ns=(original.st_atime_ns, original.st_mtime_ns))
-            return result
 
         with (
-            patch("vm_runner.prepare_local_sources._pack", side_effect=change_manifest),
+            self.before_publication(change_manifest),
             self.assertRaisesRegex(ValueError, "Workspace pins changed"),
         ):
             prepare(
@@ -522,15 +549,13 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
     def test_manifest_parent_cannot_be_replaced_with_a_link_to_the_same_pins(self):
-        def link_pins(workspace, repositories, pending, **options):
-            receipt = _pack(workspace, repositories, pending, **options)
+        def link_pins(_pending, _receipt):
             real_directory = self.pin.parent.with_name("original")
             self.pin.parent.rename(real_directory)
             self.pin.parent.symlink_to(real_directory, target_is_directory=True)
-            return receipt
 
         with (
-            patch("vm_runner.prepare_local_sources._pack", side_effect=link_pins),
+            self.before_publication(link_pins),
             self.assertRaisesRegex(ValueError, "Workspace pins changed"),
         ):
             prepare(
@@ -545,12 +570,10 @@ class PrepareLocalSourcesTests(unittest.TestCase):
     def test_published_pack_keeps_its_fixed_commit_when_dependency_head_moves(self):
         previous_head = self.git(self.source, "rev-parse", "HEAD")
 
-        def advance_head(expected, repositories, pending, **options):
-            verified = _pack(expected, repositories, pending, **options)
+        def advance_head(_pending, _receipt):
             self.git(self.source, "commit", "--allow-empty", "-qm", "Advance dependency HEAD")
-            return verified
 
-        with patch("vm_runner.prepare_local_sources._pack", side_effect=advance_head):
+        with self.before_publication(advance_head):
             receipt = prepare(
                 self.workspace,
                 {self.tooling_url: self.source},
@@ -563,6 +586,23 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             mirror = self.restore_mirror(packed, source)
         self.assertEqual(self.git(mirror, "rev-list", "--all"), self.revision + "\n")
         self.assertEqual(self.git(mirror, "show", "HEAD:payload.txt"), "pinned bytes")
+
+    def test_does_not_replace_an_output_created_before_publication(self):
+        def create_output(_pending, _receipt):
+            self.output.write_bytes(b"previous archive")
+
+        with (
+            self.before_publication(create_output),
+            self.assertRaisesRegex(ValueError, "Source archive output already exists"),
+        ):
+            prepare(
+                self.workspace,
+                {self.tooling_url: self.source},
+                self.output,
+                source_manifest=self.source_manifest,
+            )
+        self.assertEqual(self.output.read_bytes(), b"previous archive")
+        self.assertFalse(list(self.root.glob(".local-sources-*")))
 
     def test_requires_explicit_pinned_mappings_and_never_replaces_existing_output(self):
         mapping = f"{self.tooling_url}={self.source}"

@@ -73,7 +73,7 @@ def _host_git(gh):
 
 
 @contextmanager
-def _source_zip(companion, *arguments, env=None):
+def _source_zip(companion, *arguments, env=None, verify_after=True):
     """Keep one companion process open for the ZIP, with one request in flight."""
     companion.verify()
     with (
@@ -143,7 +143,8 @@ def _source_zip(companion, *arguments, env=None):
         try:
             yield process.stdin, request, receive
             check()
-            companion.verify()
+            if verify_after:
+                companion.verify()
         except BaseException:
             kill_process_group(process)
             raise

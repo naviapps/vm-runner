@@ -4,55 +4,15 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
 from .archive_tool import _archive_tool
-from .artifacts import MAXIMUM_BYTES, staged_output
-from .local import _run_source_git
-from .sources import (
-    MAXIMUM_PIN_BYTES,
-    SOURCE_ZIP_TIMEOUT,
-    _open_verified_source_archive,
-    manifest_path,
-)
+from .artifacts import MAXIMUM_BYTES
+from .sources import SOURCE_ZIP_TIMEOUT, _open_verified_source_archive, _source_zip
 from .state import state_directory
 from .workspace_source import _identity
-
-
-def _pack(workspace, local_repositories, pending, *, source_manifest, maximum_bytes, companion):
-    limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
-    origins = {url: list(os.fsencode(path)) for url, path in local_repositories.items()}
-    # Keep the export, append and finalization budgets and allow a staged ZIP readback.
-    output = _run_source_git(
-        companion,
-        [
-            "--write-local-source-zip-v3",
-            pending,
-            str(limit),
-            workspace,
-            source_manifest,
-            str(MAXIMUM_PIN_BYTES),
-        ],
-        timeout=SOURCE_ZIP_TIMEOUT * (2 * len(origins) + 2),
-        input=json.dumps(origins).encode(),
-        failure="Cannot prepare the local source archive",
-    )
-    return json.loads(output)
-
-
-def _require_pin_identity(workspace, manifest, expected):
-    """Recheck the pin path without reading its contents again or following links."""
-    changed = "Workspace pins changed while preparing offline sources"
-    try:
-        with ExitStack() as directories:
-            parent, _ = directories.enter_context(state_directory(None, workspace))
-            for part in manifest.parts[:-1]:
-                parent, _ = directories.enter_context(state_directory(parent, part))
-            info = os.stat(manifest.name, dir_fd=parent, follow_symlinks=False)
-    except (OSError, ValueError) as error:
-        raise ValueError(changed) from error
-    if list(_identity(info)) != expected:
-        raise ValueError(changed)
 
 
 def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=MAXIMUM_BYTES):
@@ -85,7 +45,7 @@ def prepare_windows(
         ) as (info, stream, before),
     ):
         after, check = _source_guard(output, stream)
-        # Link publication and removal of the staging name update ctime.
+        # Renaming the sealed staging file updates ctime.
         if before[:-1] != _identity(after)[:-1]:
             raise ValueError("Windows source archive changed during publication")
         snapshot = _VerifiedGitSources(
@@ -96,39 +56,41 @@ def prepare_windows(
 
 @contextmanager
 def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
-    workspace = workspace.resolve(strict=True)
-    if output.exists() or output.is_symlink():
-        raise ValueError("Source archive output already exists")
-    local = {name: path.resolve(strict=True) for name, path in repositories.items()}
-    if any(
-        parent.samefile(path)
-        for parent in (output.parent, *output.parent.parents)
-        for path in (workspace, *local.values())
-    ):
-        raise ValueError("Source archive output must be outside the workspace and dependencies")
     companion = _archive_tool()
-    source_manifest = manifest_path(os.fspath(source_manifest))
+    limit = (1 << 64) - 1 if maximum_bytes is None else maximum_bytes
+    origins = {url: list(os.fsencode(path)) for url, path in repositories.items()}
+    env = {key: os.environ[key] for key in ("HOME", "TMPDIR") if key in os.environ}
+    env["PATH"] = "/usr/bin:/bin"
     with ExitStack() as opened:
-        with staged_output(output, prefix=".local-sources-") as pending:
-            receipt = _pack(
+        with tempfile.TemporaryDirectory(dir=output.parent, prefix=".local-sources-") as temporary:
+            scratch = Path(temporary)
+            (scratch / "origins.json").write_text(json.dumps(origins), encoding="utf-8")
+            with _source_zip(
+                companion,
+                "--prepare-local-source-zip-v1",
                 workspace,
-                local,
-                pending,
-                source_manifest=source_manifest,
-                maximum_bytes=maximum_bytes,
-                companion=companion,
-            )
-            verified = opened.enter_context(
-                _open_verified_source_archive(
-                    pending,
-                    receipt,
-                    receipt.pop("stagedIdentity", None),
-                    changed="Source archive changed after writing",
+                source_manifest,
+                output,
+                scratch,
+                str(limit),
+                env=env,
+                verify_after=False,
+            ) as (commands, _, receive):
+                receipt = receive(timeout=SOURCE_ZIP_TIMEOUT * (2 * len(origins) + 2))
+                if not isinstance(receipt, dict):
+                    raise ValueError("Invalid local source ZIP receipt")
+                verified = opened.enter_context(
+                    _open_verified_source_archive(
+                        scratch / "pending",
+                        receipt,
+                        receipt.pop("stagedIdentity", None),
+                        changed="Source archive changed after writing",
+                    )
                 )
-            )
-            companion.verify()
-            _require_pin_identity(workspace, source_manifest, receipt.pop("pinIdentity", None))
-            verified.verify("Source archive changed while preparing offline sources")
+                # Require the matched helper before approving the native rename.
+                companion.verify()
+                commands.write(b"\n")
+                commands.close()
         yield receipt, verified.stream, verified.identity
 
 

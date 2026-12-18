@@ -2,7 +2,7 @@
 
 use super::{
     MAXIMUM_PIN_BYTES, Pin, SOURCE_PACK_WORKERS, SourceOrigin, SourceZip, StagedSourceZip,
-    WRITTEN_ARCHIVE_CHANGED, fetch_batch, fetch_git_pack, pins, require_private_directory,
+    WRITTEN_ARCHIVE_CHANGED, fetch_batch, fetch_git_pack, pins, reply, require_private_directory,
 };
 use crate::archive::{
     DIRECTORY_FLAGS, MAXIMUM_BYTES, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_pins,
@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -27,14 +27,10 @@ struct LocalSourcePlan {
 }
 
 impl LocalSourcePlan {
-    fn read(
-        workspace: &Path,
-        manifest: &str,
-        pin_limit: u64,
-        origins: BTreeMap<String, PathBuf>,
-    ) -> Result<Self> {
+    fn read(workspace: &Path, manifest: &str, origins: BTreeMap<String, PathBuf>) -> Result<Self> {
         let mut content = Vec::new();
-        let pin_identity = capture_pins(workspace, manifest, pin_limit, &mut content)?;
+        let pin_identity =
+            capture_pins(workspace, manifest, MAXIMUM_PIN_BYTES as u64, &mut content)?;
         let mut pins = pins::read(&content, None)?;
         pins.sort_unstable_by(|left, right| left.url.cmp(&right.url));
         if pins.iter().map(|pin| &pin.url).ne(origins.keys()) {
@@ -85,26 +81,6 @@ impl LocalSourcePlan {
     }
 }
 
-pub(crate) fn write_staged(
-    pending: &Path,
-    limit: u64,
-    workspace: &Path,
-    manifest: &str,
-    pin_limit: u64,
-    input: impl Read,
-) -> Result<Value> {
-    let origins: BTreeMap<String, Vec<u8>> = serde_json::from_reader(input)?;
-    let origins = origins
-        .into_iter()
-        .map(|(url, path)| (url, PathBuf::from(OsString::from_vec(path))))
-        .collect();
-    let plan = LocalSourcePlan::read(workspace, manifest, pin_limit, origins)?;
-    let (mut receipt, staged, pins) = plan.write(&StagedSourceZip::open(pending)?, limit)?;
-    receipt["stagedIdentity"] = staged_identity(&staged)?;
-    receipt["pinIdentity"] = staged_identity(&pins)?;
-    Ok(receipt)
-}
-
 const OUTPUT_EXISTS: &str = "Source archive output already exists";
 const PINS_CHANGED: &str = "Workspace pins changed while preparing offline sources";
 
@@ -122,6 +98,9 @@ fn prepare(
     manifest: &str,
     output: &Path,
     mut origins: BTreeMap<String, PathBuf>,
+    limit: u64,
+    managed_scratch: Option<&Path>,
+    approve: impl FnOnce(Value, &Stat) -> Result<()>,
 ) -> Result<PathBuf> {
     let name = output
         .file_name()
@@ -164,21 +143,32 @@ fn prepare(
         }
     }
     workspace::reject_private_name(manifest)?;
-    let plan = LocalSourcePlan::read(&workspace, manifest, MAXIMUM_PIN_BYTES as u64, origins)?;
+    let plan = LocalSourcePlan::read(&workspace, manifest, origins)?;
 
-    // Create scratch space relative to the output parent held open for publication.
-    let temporary = tempfile::Builder::new()
-        .prefix(".local-sources-")
-        .disable_cleanup(true)
-        .make_in(&parent, |path| {
-            let leaf = path.file_name().expect("temporary directory name");
-            if leaf == name {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            mkdirat(&directory, leaf, Mode::RWXU).map_err(Into::into)
-        })?;
-    let scratch = temporary.path();
-    let scratch_name = scratch.file_name().expect("temporary directory name");
+    let temporary;
+    let scratch = if let Some(scratch) = managed_scratch {
+        // The parent process owns cleanup even if it has to kill the writer.
+        if scratch.parent() != Some(parent.as_path()) {
+            return Err("Expected source staging beside the archive output".into());
+        }
+        scratch
+    } else {
+        // Anchor creation to the same open directory as publication.
+        temporary = tempfile::Builder::new()
+            .prefix(".local-sources-")
+            .disable_cleanup(true)
+            .make_in(&parent, |path| {
+                let leaf = path.file_name().expect("temporary directory name");
+                if leaf == name {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                mkdirat(&directory, leaf, Mode::RWXU).map_err(Into::into)
+            })?;
+        temporary.path()
+    };
+    let scratch_name = scratch
+        .file_name()
+        .ok_or("Expected a source staging directory")?;
     let staged_directory: File =
         openat(&directory, scratch_name, DIRECTORY_FLAGS, Mode::empty())?.into();
     require_private_directory(&staged_directory)?;
@@ -189,7 +179,8 @@ fn prepare(
     };
     let result = (|| -> Result<_> {
         recheck_parent()?;
-        let (_, staged, pins) = plan.write(&stage, MAXIMUM_BYTES)?;
+        let (receipt, staged, pins) = plan.write(&stage, limit)?;
+        approve(receipt, &staged)?;
         recheck_pins(&workspace, manifest, &pins)?;
         recheck_parent()?;
         stage.recheck_directory()?;
@@ -209,10 +200,64 @@ fn prepare(
             Err(error) => Err(error.into()),
         }
     })();
-    let cleanup = recheck_parent()
-        .and_then(|()| stage.recheck_directory())
-        .and_then(|()| Ok(fs::remove_dir_all(scratch)?));
-    result.and_then(|output| cleanup.map(|()| output))
+    if managed_scratch.is_none() {
+        let cleanup = recheck_parent()
+            .and_then(|()| stage.recheck_directory())
+            .and_then(|()| Ok(fs::remove_dir_all(scratch)?));
+        return result.and_then(|output| cleanup.map(|()| output));
+    }
+    result
+}
+
+pub(crate) fn prepare_managed(
+    arguments: impl Iterator<Item = OsString>,
+    mut input: impl Read,
+    mut output: impl Write,
+) -> Result<()> {
+    let args: Vec<_> = arguments.collect();
+    let [workspace, manifest, destination, scratch, limit] = args.as_slice() else {
+        return Err("Expected WORKSPACE MANIFEST OUTPUT STAGING MAXIMUM_BYTES".into());
+    };
+    let limit = limit
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or("Invalid source ZIP size limit")?;
+    let scratch = Path::new(scratch);
+    let directory = open_root(scratch)?;
+    require_private_directory(&directory)?;
+    let plan = SourceMember::open_with_owner(
+        &directory,
+        Path::new("origins.json"),
+        Some(rustix::process::geteuid().as_raw()),
+    )?;
+    let origins: BTreeMap<String, Vec<u8>> = plan
+        .read_checked("Local source mapping changed while reading", |_, file| {
+            Ok(serde_json::from_reader(BufReader::new(file))?)
+        })?;
+    let origins = origins
+        .into_iter()
+        .map(|(url, path)| (url, PathBuf::from(OsString::from_vec(path))))
+        .collect();
+    prepare(
+        Path::new(workspace),
+        manifest
+            .to_str()
+            .ok_or("Source manifest path is not UTF-8")?,
+        Path::new(destination),
+        origins,
+        limit,
+        Some(scratch),
+        |mut receipt, staged| {
+            receipt["stagedIdentity"] = staged_identity(staged)?;
+            reply(&mut output, receipt)?;
+            let mut approval = [0];
+            if input.read_exact(&mut approval).is_err() || approval[0] != b'\n' {
+                return Err("Source archive publication was not approved".into());
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
 }
 
 const USAGE: &str = "Usage: vm-runner-receipt prepare-local-sources WORKSPACE \
@@ -280,7 +325,15 @@ pub(crate) fn command(
     if origins.is_empty() {
         return Err(USAGE.into());
     }
-    let published = prepare(&workspace, manifest, &destination, origins)?;
+    let published = prepare(
+        &workspace,
+        manifest,
+        &destination,
+        origins,
+        MAXIMUM_BYTES,
+        None,
+        |_, _| Ok(()),
+    )?;
     output.write_all(published.as_os_str().as_bytes())?;
     output.write_all(b"\n")?;
     Ok(())
