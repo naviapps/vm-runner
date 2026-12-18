@@ -324,7 +324,7 @@ fn tart_installs_the_exact_verified_offline_manifest() {
         let verified = job.join("verified.zip");
         fs::write(&source, &archive).unwrap();
         let captured = Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
-            .arg("--verify-offline-source-zip-v2")
+            .arg("--verify-offline-source-zip-v3")
             .arg(&source)
             .arg(&verified)
             .arg("65536")

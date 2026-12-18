@@ -308,7 +308,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("42");
+            println!("43");
             return Ok(());
         }
         Some("--stage-artifact-transfer-v2") => {
@@ -450,17 +450,6 @@ fn run() -> Check<()> {
             writeln!(io::stderr().lock(), "{input}")?;
             return Ok(());
         }
-        Some("--capture-source-pins-v1") => {
-            let args: Vec<_> = arguments.skip(1).collect();
-            let [root, name, limit] = args.as_slice() else {
-                return Err("--capture-source-pins-v1 requires ROOT NAME MAXIMUM_BYTES".into());
-            };
-            let name = name.to_str().ok_or("Invalid source manifest path")?;
-            let mut output = BufWriter::new(io::stdout().lock());
-            archive::capture_pins(Path::new(root), name, workspace_limit(limit)?, &mut output)?;
-            output.flush()?;
-            return Ok(());
-        }
         Some("--write-tart-trees-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [limit] = args.as_slice() else {
@@ -569,12 +558,22 @@ fn run() -> Check<()> {
             writeln!(io::stderr().lock(), "{receipt}")?;
             return Ok(());
         }
-        Some("--verify-offline-source-zip-v2") => {
+        Some("--verify-offline-source-zip-v3") => {
+            use archive::sources::OfflinePins;
+
             let args: Vec<_> = arguments.skip(1).collect();
-            let [source, staged, limit] = args.as_slice() else {
+            let [source, staged, limit, manifest @ ..] = args.as_slice() else {
                 return Err(
-                    "--verify-offline-source-zip-v2 requires SOURCE STAGED MAXIMUM_BYTES".into(),
+                    "--verify-offline-source-zip-v3 requires SOURCE STAGED MAXIMUM_BYTES [ROOT MANIFEST]".into(),
                 );
+            };
+            let pins = match manifest {
+                [] => OfflinePins::Input(io::stdin().lock()),
+                [root, name] => OfflinePins::Workspace(
+                    Path::new(root),
+                    name.to_str().ok_or("Invalid source manifest path")?,
+                ),
+                _ => return Err("Expected both a source workspace and manifest path".into()),
             };
             let limit = limit
                 .to_str()
@@ -586,7 +585,7 @@ fn run() -> Check<()> {
                 Path::new(source),
                 Path::new(staged),
                 limit,
-                io::stdin().lock(),
+                pins,
                 &mut output,
             )?;
             serde_json::to_writer(&mut output, &receipt)?;

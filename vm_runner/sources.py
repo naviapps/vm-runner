@@ -53,16 +53,6 @@ def manifest_path(name):
     return _safe_name(name)
 
 
-def read_pins(workspace, relative_path, *, companion=None):
-    """Open the declared file beneath the captured workspace without following links."""
-    path = manifest_path(os.fspath(relative_path))
-    helper = _archive_tool() if companion is None else companion
-    return helper.run(
-        ["--capture-source-pins-v1", workspace, path.as_posix(), str(MAXIMUM_PIN_BYTES)],
-        failure="Cannot capture source manifest",
-    ).stdout
-
-
 def _host_git(gh):
     if (
         not isinstance(gh, str)
@@ -297,13 +287,13 @@ def validate_archive(
     archive, captured, destination, *, source_manifest, maximum_bytes=MAXIMUM_BYTES
 ):
     """Freeze offline Git sources and verify the captured pins before any VM operation."""
-    companion = _archive_tool()
-    return validate_pinned_archive(
+    path = manifest_path(os.fspath(source_manifest))
+    return _publish_pinned_archive(
         archive,
         destination,
-        pin_bytes=read_pins(captured, source_manifest, companion=companion),
-        maximum_bytes=maximum_bytes,
-        companion=companion,
+        maximum_bytes,
+        companion=None,
+        workspace_manifest=(captured, path),
     )
 
 
@@ -311,9 +301,15 @@ def validate_pinned_archive(
     archive, destination, *, pin_bytes, maximum_bytes=MAXIMUM_BYTES, companion=None
 ):
     """Freeze and verify offline Git sources against previously captured pin bytes."""
+    return _publish_pinned_archive(
+        archive, destination, maximum_bytes, companion, pin_bytes=pin_bytes
+    )
+
+
+def _publish_pinned_archive(archive, destination, maximum_bytes, companion, **pins):
     with (
         staged_output(destination, prefix=".source-intake-") as staged,
-        _verified_pinned_archive(archive, staged, pin_bytes, maximum_bytes, companion) as verified,
+        _verified_pinned_archive(archive, staged, maximum_bytes, companion, **pins) as verified,
     ):
         return verified.receipt
 
@@ -354,16 +350,19 @@ def capture_pinned_archive(
     with tempfile.TemporaryDirectory(dir=directory, prefix=".source-intake-") as private:
         staged = Path(private) / "sources.zip"
         with _verified_pinned_archive(
-            archive, staged, pin_bytes, maximum_bytes, companion
+            archive, staged, maximum_bytes, companion, pin_bytes=pin_bytes
         ) as verified:
             yield verified
 
 
 @contextmanager
-def _verified_pinned_archive(archive, staged, pin_bytes, maximum_bytes, companion):
+def _verified_pinned_archive(
+    archive, staged, maximum_bytes, companion, *, pin_bytes=None, workspace_manifest=()
+):
     if companion is None:
         companion = _archive_tool()
     invalid = "Offline source archive: invalid capture receipt"
+    pin_limit = MAXIMUM_PIN_BYTES if pin_bytes is None else len(pin_bytes)
     with tempfile.TemporaryFile(dir=staged.parent) as output:
         # A positional read cannot block on a partial frame or move the helper's write offset.
         def pin_count():
@@ -372,7 +371,7 @@ def _verified_pinned_archive(archive, staged, pin_bytes, maximum_bytes, companio
                 return None
             count = int.from_bytes(encoded, "big")
             # Each pin contains at least the 40 bytes of its Git revision.
-            if not 0 < count <= len(pin_bytes) // 40:
+            if not 0 < count <= pin_limit // 40:
                 raise ValueError(invalid)
             return count
 
@@ -386,10 +385,11 @@ def _verified_pinned_archive(archive, staged, pin_bytes, maximum_bytes, companio
         result = run_cancellable(
             [
                 companion.path,
-                "--verify-offline-source-zip-v2",
+                "--verify-offline-source-zip-v3",
                 Path(archive).resolve(strict=True),
                 staged,
                 str(maximum_bytes),
+                *workspace_manifest,
             ],
             threading.Event(),
             input=pin_bytes,

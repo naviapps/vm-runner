@@ -774,19 +774,31 @@ fn restore_pack_in(
     Ok(())
 }
 
+pub(crate) enum OfflinePins<'a, R> {
+    Input(R),
+    Workspace(&'a Path, &'a str),
+}
+
 pub(crate) fn verify_offline(
     source: &Path,
     staged: &Path,
     limit: u64,
-    input: impl Read,
+    pins: OfflinePins<'_, impl Read>,
     output: &mut impl Write,
 ) -> Result<Value> {
     let mut pin_bytes = Vec::new();
-    input
-        .take((MAXIMUM_PIN_BYTES + 1) as u64)
-        .read_to_end(&mut pin_bytes)?;
-    if pin_bytes.len() > MAXIMUM_PIN_BYTES {
-        return Err("Source manifest exceeds size limit".into());
+    match pins {
+        OfflinePins::Input(input) => {
+            input
+                .take((MAXIMUM_PIN_BYTES + 1) as u64)
+                .read_to_end(&mut pin_bytes)?;
+            if pin_bytes.len() > MAXIMUM_PIN_BYTES {
+                return Err("Source manifest exceeds size limit".into());
+            }
+        }
+        OfflinePins::Workspace(root, manifest) => {
+            capture_pins(root, manifest, MAXIMUM_PIN_BYTES as u64, &mut pin_bytes)?;
+        }
     }
     let pins = pins::read(&pin_bytes, None)?;
     if pins.len() >= MAXIMUM_ZIP_ENTRIES {

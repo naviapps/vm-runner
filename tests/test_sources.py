@@ -446,12 +446,20 @@ class SourcesTests(unittest.TestCase):
             manifest_path.parent.mkdir(parents=True)
             manifest_path.write_bytes(content)
             frozen = root / "validated.zip"
-            with patch("subprocess.run", wraps=subprocess.run) as run:
+            with (
+                patch("subprocess.run", wraps=subprocess.run) as run,
+                patch.object(
+                    source_inputs, "run_cancellable", wraps=source_inputs.run_cancellable
+                ) as verify,
+            ):
                 validated = validate_archive(archive, root, frozen, source_manifest=SOURCE_MANIFEST)
             self.assertEqual(
                 [call.args[0][1] for call in run.call_args_list],
-                ["--tart-extractor-protocol", "--capture-source-pins-v1"],
+                ["--tart-extractor-protocol"],
             )
+            verify.assert_called_once()
+            self.assertEqual(verify.call_args.args[0][-2:], [root, Path(SOURCE_MANIFEST)])
+            self.assertIsNone(verify.call_args.kwargs["input"])
             self.assertEqual(validated["manifest"], sources)
             self.assertEqual(validated["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
             with zipfile.ZipFile(archive) as packed:
@@ -515,6 +523,27 @@ class SourcesTests(unittest.TestCase):
             ):
                 self.fail("Modified ZIP was accepted")
             self.assertFalse(list(root.glob(".source-intake-*")))
+
+    def test_offline_source_archive_refuses_manifest_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pins = root / "pins.json"
+            archive = root / "sources.zip"
+            archive.touch()
+            pins.write_text(json.dumps({SOURCE_URL: "a" * 40}))
+            (root / "linked.json").symlink_to(pins)
+            (root / "linked-dir").symlink_to(root, target_is_directory=True)
+            destination = root / "validated.zip"
+            for manifest in ("linked.json", "linked-dir/pins.json"):
+                with (
+                    self.subTest(manifest=manifest),
+                    self.assertRaisesRegex(
+                        ValueError, "Source manifest must be a bounded regular file"
+                    ),
+                ):
+                    validate_archive(archive, root, destination, source_manifest=manifest)
+                self.assertFalse(destination.exists())
+                self.assertFalse(list(root.glob(".source-intake-*")))
 
     def test_offline_source_archive_refuses_nonregular_inputs_without_blocking(self):
         with tempfile.TemporaryDirectory() as temporary:
