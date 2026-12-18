@@ -27,10 +27,10 @@ struct Lease {
 
 #[derive(Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct UploadRecord {
-    lease: String,
-    bytes: u64,
-    sha256: String,
+pub(super) struct UploadRecord {
+    pub(super) lease: String,
+    pub(super) bytes: u64,
+    pub(super) sha256: String,
 }
 
 fn present(path: &Path) -> io::Result<bool> {
@@ -41,7 +41,7 @@ fn present(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn read_record<T: DeserializeOwned>(file: &File) -> Check<T> {
+pub(super) fn read_record<T: DeserializeOwned>(file: &File) -> Check<T> {
     let mut data = Vec::new();
     file.take(RECORD_BYTES + 1).read_to_end(&mut data)?;
     if data.len() as u64 > RECORD_BYTES {
@@ -50,7 +50,7 @@ fn read_record<T: DeserializeOwned>(file: &File) -> Check<T> {
     Ok(serde_json::from_slice(&data)?)
 }
 
-fn require_lease(directory: &Path, lease: &str) -> Check<File> {
+pub(super) fn require_lease(directory: &Path, lease: &str) -> Check<File> {
     let marker = open_regular(&directory.join(LEASE_NAME), false, false)?;
     if read_record::<Lease>(&marker)?.lease != lease {
         return Err("Source transfer lease changed".into());
@@ -58,7 +58,7 @@ fn require_lease(directory: &Path, lease: &str) -> Check<File> {
     Ok(marker)
 }
 
-fn write_record(mut output: File, record: &impl Serialize) -> Check<()> {
+pub(super) fn write_record(mut output: File, record: &impl Serialize) -> Check<()> {
     serde_json::to_writer(&mut output, record)?;
     output.sync_all()?;
     Ok(())
@@ -292,7 +292,7 @@ fn pin_directory(path: &Path) -> io::Result<Vec<File>> {
 }
 
 #[cfg(windows)]
-fn open_regular(path: &Path, write: bool, share_write: bool) -> io::Result<File> {
+pub(super) fn open_regular(path: &Path, write: bool, share_write: bool) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,

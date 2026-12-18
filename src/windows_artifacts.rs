@@ -75,6 +75,10 @@ impl Identity {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
     }
 
+    pub(super) fn same_file(self, other: Self) -> bool {
+        (self.volume, self.index) == (other.volume, other.index)
+    }
+
     fn zip_time(self) -> Check<zip::DateTime> {
         let modified = self.modified as u64;
         let time = FILETIME {

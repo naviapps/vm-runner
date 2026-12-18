@@ -19,7 +19,7 @@ from tests._parallels_fixtures import (
     windows_source_helper_fixture,
 )
 from tests._receipt_fixture import receipt_binary
-from vm_runner import windows_input_desktop, windows_local_guest, windows_runner_guest
+from vm_runner import windows_input_desktop, windows_local_guest
 from vm_runner.archive_tool import _archive_tool
 from vm_runner.local_windows import (
     SOURCE_CHUNK_BYTES,
@@ -41,6 +41,8 @@ from vm_runner.parallels import (
     script_frame,
     validate_machine,
 )
+
+WINDOWS_SOURCE_SETUP = "--setup-source-git-packs-windows-v1"
 
 
 class InputDesktopTests(unittest.TestCase):
@@ -653,9 +655,6 @@ class ParallelsTests(unittest.TestCase):
         self.vm.is_running = Mock(return_value=True)
         root = Path(self.temporary.name).resolve() / "guest"
         self.guest_path = lambda value: root.joinpath(*PureWindowsPath(value).parts[1:])
-        git_path = self.guest_path(self.profile["git"])
-        git_path.parent.mkdir(parents=True)
-        git_path.touch()
         self.runner_directory, lease = self.bind_windows_job()
         self.guest_path(self.runner_directory).mkdir(parents=True)
         packs = [("example/private", "a" * 40, os.urandom(size))]
@@ -678,47 +677,15 @@ class ParallelsTests(unittest.TestCase):
             packed.writestr("manifest.json", manifest)
             for entry, (_, _, data) in zip(entries, packs, strict=True):
                 packed.writestr(entry["pack"], data)
-        self.source_calls, self.restored_mirrors, self.verified_mirrors = [], [], []
-        self.pack_operations = []
+        self.source_calls = []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
-        self.helper_protocol = b"6\r\n"
+        self.helper_protocol = b"7\r\n"
         helper_path = Path(self.temporary.name) / SOURCE_PACK_HELPER
         self.vm.host.update(windows_source_helper_fixture(helper_path))
         self.helper = prepare_windows_source_helper(self.vm.host)
         self.guest_helper = None
         helper_path.write_bytes(b"different host executable after preflight")
-
-        def run(command, **options):
-            helper, operation, git, sources, digest, timeout = command
-            self.assertEqual(Path(helper), self.guest_helper)
-            self.assertEqual(Path(git), git_path)
-            root = self.guest_path(self.runner_directory) / "sources"
-            self.assertEqual(Path(sources), root)
-            self.assertEqual(digest, self.manifest_digest)
-            self.assertEqual((root / "manifest.json").read_bytes(), manifest)
-            self.assertGreater(int(timeout), 0)
-            self.assertEqual(options["stdin"], subprocess.DEVNULL)
-            self.pack_operations.append(operation)
-            mirrors = []
-            for entry, (_, _, data) in zip(entries, packs, strict=True):
-                pack = root / entry["pack"]
-                with pack.open("rb") as stream:
-                    self.assertEqual(
-                        hashlib.file_digest(stream, "sha256").hexdigest(), entry["sha256"]
-                    )
-                self.assertEqual(pack.stat().st_size, len(data))
-                mirrors.append(pack.with_suffix(".git"))
-            if operation == "--prepare-source-git-packs-windows-v1":
-                for mirror in mirrors:
-                    mirror.mkdir()
-                self.restored_mirrors.extend(mirrors)
-            else:
-                self.assertEqual(operation, "--verify-source-git-packs-windows-v1")
-                self.assertTrue(all(mirror.is_dir() for mirror in mirrors))
-                self.verified_mirrors.extend(mirrors)
-            urls = [entry["url"] for entry in entries]
-            return Mock(returncode=0, stdout=json.dumps(urls, separators=(",", ":")).encode())
 
         def transport(script, **options):
             if "input" not in options:  # Private ACL setup, no command payload.
@@ -742,8 +709,44 @@ class ParallelsTests(unittest.TestCase):
                 self.guest_helper.write_bytes(payload)
                 return Mock(stdout=self.helper_protocol)
             value = json.loads(options["input"])
+            if WINDOWS_SOURCE_SETUP in script:
+                self.source_calls.append(("setup", value, options))
+                self.assertEqual(self.receipt["windowsHelper"]["protocol"], 7)
+                self.assertIn("Get-FileHash -InputStream $f", script)
+                self.assertIn(self.helper.sha256, script)
+                self.assertIn(lease, script)
+                self.assertIn(f"$data | & $p '{WINDOWS_SOURCE_SETUP}'", script)
+                self.assertIn("exit $LASTEXITCODE", script)
+                transfer = self.receipt["sourceTransfer"]
+                extracted = next(
+                    data for action, data, _ in self.source_calls if action == "extract"
+                )
+                self.assertEqual(
+                    value,
+                    {
+                        "directory": self.runner_directory,
+                        "work": extracted["work"],
+                        "workspace": extracted["workspace"],
+                        "lease": transfer["lease"],
+                        "sha256": transfer["sourceArchive"]["sha256"],
+                        "bytes": transfer["sourceArchive"]["bytes"],
+                        "manifestSHA256": self.manifest_digest,
+                        "git": self.profile["git"],
+                        "helperLease": lease,
+                        "sourceHelperSHA256": self.helper.sha256,
+                    },
+                )
+                if self.drop_setup_before:
+                    self.drop_setup_before = False
+                    raise subprocess.CalledProcessError(255, ["dropped-source-setup"])
+                if self.setup_pending:
+                    return Mock(stdout=b'{"pending":true}')
+                if self.drop_setup:
+                    self.drop_setup = False
+                    raise subprocess.CalledProcessError(255, ["lost-source-setup-ack"])
+                return Mock(stdout=b'{"complete":true}')
             action = value["action"]
-            self.source_calls.append((action, value, options))
+            self.source_calls.append((action, value.copy(), options))
             for key in ("directory", "work", "workspace", "archive", "helper"):
                 if key in value:
                     value[key] = str(self.guest_path(value[key]))
@@ -774,22 +777,7 @@ class ParallelsTests(unittest.TestCase):
                 self.assertIn(lease, script)
                 complete_source_upload_fixture(value)
                 return Mock(stdout=b"")
-            self.assertEqual(action, "sources")
-            self.assertEqual(self.receipt["windowsHelper"]["protocol"], 6)
-            self.assertIn("Get-FileHash -InputStream $f", script)
-            self.assertIn(lease, script)
-            if self.drop_setup_before:
-                self.drop_setup_before = False
-                raise subprocess.CalledProcessError(255, ["dropped-source-setup"])
-            if self.setup_pending:
-                return Mock(stdout=b'{"pending":true}')
-            value["git"] = str(git_path)
-            with patch.object(windows_runner_guest.subprocess, "run", side_effect=run):
-                result = windows_runner_guest.prepare_sources(value)
-            if self.drop_setup:
-                self.drop_setup = False
-                raise subprocess.CalledProcessError(255, ["lost-source-setup-ack"])
-            return Mock(stdout=json.dumps(result).encode())
+            self.fail(f"Unexpected guest action {action}")
 
         self.vm.powershell = Mock(side_effect=transport)
         if install_helper:
@@ -864,24 +852,16 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(transfer["setupTransportRetries"], 1)
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 6)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 7)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
-        self.assertEqual(len(self.restored_mirrors), 2)
-        self.assertEqual(self.verified_mirrors, self.restored_mirrors)
-        self.assertEqual(
-            self.pack_operations,
-            ["--prepare-source-git-packs-windows-v1", "--verify-source-git-packs-windows-v1"],
-        )
         actions = [call[0] for call in self.source_calls]
         self.assertEqual(actions.count("initialize"), 1)
         self.assertEqual(actions.count("extract"), 1)
         self.assertEqual(actions.count("source-helper"), 1)
-        self.assertEqual(actions.count("sources"), 2)
+        self.assertEqual(actions.count("setup"), 2)
         self.assertLess(actions.index("source-helper"), actions.index("initialize"))
-        setup = [value for action, value, _ in self.source_calls if action == "sources"]
-        self.assertEqual(setup[0]["helperLease"], self.receipt["windowsHelper"]["lease"])
-        self.assertEqual(setup[0]["sourceHelperSHA256"], self.helper.sha256)
-        self.assertEqual([value["manifestSHA256"] for value in setup], [self.manifest_digest] * 2)
+        setup = [value for action, value, _ in self.source_calls if action == "setup"]
+        self.assertEqual(setup[0], setup[1])
         chunks = [call[1] for call in self.source_calls if call[0] == "chunk"]
         self.assertEqual(
             [chunk["offset"] for chunk in chunks], [0, 0, chunk_bytes, 2 * chunk_bytes]
@@ -889,20 +869,6 @@ class ParallelsTests(unittest.TestCase):
         self.assertEqual(chunks[0]["data"], chunks[1]["data"])
         self.assertTrue(
             all(len(base64.b64decode(chunk["data"])) <= chunk_bytes for chunk in chunks)
-        )
-        destination = self.guest_path(self.runner_directory)
-        self.assertTrue((destination / "sources/manifest.json").is_file())
-        self.assertTrue(all(mirror.is_dir() for mirror in self.restored_mirrors))
-        self.assertEqual(
-            [
-                line.strip()
-                for line in (destination / "gitconfig").read_text().splitlines()
-                if "insteadOf" in line
-            ],
-            [
-                "insteadOf = https://github.com/example/private.git",
-                "insteadOf = https://github.com/example/another.git",
-            ],
         )
         self.assertNotIn("guestRunner", self.receipt)
         self.assertFalse(any(action == "execute" for action in actions))
@@ -920,7 +886,7 @@ class ParallelsTests(unittest.TestCase):
         self.vm.powershell.side_effect = fail
         with self.assertRaises(subprocess.CalledProcessError):
             self.vm.install_windows_helper(self.runner_directory, self.helper)
-        self.assertFalse(any(action == "sources" for action, _, _ in self.source_calls))
+        self.assertFalse(any(action == "setup" for action, _, _ in self.source_calls))
         self.assertNotIn("sourceTransfer", self.receipt)
         self.assertNotIn("protocol", self.receipt["windowsHelper"])
 
@@ -946,13 +912,13 @@ class ParallelsTests(unittest.TestCase):
         transfer = self.receipt["sourceTransfer"]
         self.assertTrue(self.receipt["windowsHelperAcknowledgmentRecovered"])
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 6)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 7)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
 
     def test_old_source_helper_protocol_does_not_start_source_setup(self):
         self.source_archive(install_helper=False)
-        self.helper_protocol = b"4\r\n"
-        with self.assertRaisesRegex(ValueError, "must support protocol 6"):
+        self.helper_protocol = b"6\r\n"
+        with self.assertRaisesRegex(ValueError, "must support protocol 7"):
             self.vm.install_windows_helper(self.runner_directory, self.helper)
         self.assertNotIn("sourceTransfer", self.receipt)
         self.assertNotIn("protocol", self.receipt["windowsHelper"])
@@ -983,7 +949,6 @@ class ParallelsTests(unittest.TestCase):
         offsets = [call[1]["offset"] for call in self.source_calls if call[0] == "chunk"]
         self.assertEqual(len(offsets), len(set(offsets)))
         self.assertTrue(self.receipt["sourceTransfer"]["setupComplete"])
-        self.assertEqual(len(self.restored_mirrors), 1)
 
     def test_source_digest_failure_has_no_guest_effects_or_transfer_receipt(self):
         archive, _ = self.source_archive()
@@ -1110,16 +1075,17 @@ class ParallelsTests(unittest.TestCase):
             transfer["sourceArchive"], {"bytes": len(accepted), "sha256": digest, "complete": True}
         )
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(len(self.restored_mirrors), 1)
 
-    def test_dropped_source_setup_before_guest_body_recovers_with_one_clone(self):
+    def test_dropped_source_setup_before_guest_body_replays_the_same_request(self):
         archive, digest = self.source_archive()
         self.drop_setup_before = True
         with patch("vm_runner.parallels.time.sleep"):
             self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertTrue(self.receipt["sourceTransfer"]["setupComplete"])
         self.assertEqual(self.receipt["sourceTransfer"]["setupTransportRetries"], 1)
-        self.assertEqual(len(self.restored_mirrors), 1)
+        setup = [value for action, value, _ in self.source_calls if action == "setup"]
+        self.assertEqual(len(setup), 2)
+        self.assertEqual(setup[0], setup[1])
 
     def test_source_setup_transport_failures_are_bounded_and_keep_receipt_incomplete(self):
         archive, digest = self.source_archive()
@@ -1127,8 +1093,7 @@ class ParallelsTests(unittest.TestCase):
         attempts = []
 
         def lost(script, **options):
-            payload = options.get("input", b"")
-            if payload.startswith(b"{") and json.loads(payload)["action"] == "sources":
+            if WINDOWS_SOURCE_SETUP in script:
                 attempts.append(options["input"])
                 raise subprocess.CalledProcessError(255, ["lost-setup"])
             return normal(script, **options)
@@ -1140,15 +1105,13 @@ class ParallelsTests(unittest.TestCase):
         self.assertEqual(len(attempts), 3)
         self.assertTrue(all(payload == attempts[0] for payload in attempts))
         self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
-        self.assertEqual(len(self.restored_mirrors), 0)
 
     def test_source_setup_owner_error_never_retries_or_claims_completion(self):
         archive, digest = self.source_archive()
         transport = self.vm.powershell.side_effect
 
         def denied(script, **options):
-            payload = options.get("input", b"")
-            if payload.startswith(b"{") and json.loads(payload)["action"] == "sources":
+            if WINDOWS_SOURCE_SETUP in script:
                 raise subprocess.CalledProcessError(
                     1, ["foreign-owner"], stderr=b"private response"
                 )
@@ -1159,7 +1122,12 @@ class ParallelsTests(unittest.TestCase):
             self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertNotIn("private response", str(error.exception))
         self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
-        self.assertEqual(len(self.restored_mirrors), 0)
+        requests = [
+            request
+            for request in self.vm.powershell.call_args_list
+            if WINDOWS_SOURCE_SETUP in request.args[0]
+        ]
+        self.assertEqual(len(requests), 1)
 
     def test_source_setup_pending_is_bounded_without_product_execution(self):
         archive, digest = self.source_archive()
@@ -1174,7 +1142,7 @@ class ParallelsTests(unittest.TestCase):
                 self.install_sources(self.runner_directory, archive, digest, io.BytesIO())
         self.assertEqual(clock[0], 120)
         self.assertNotIn("setupComplete", self.receipt["sourceTransfer"])
-        self.assertEqual(len(self.restored_mirrors), 0)
+        self.assertNotIn("guestRunner", self.receipt)
 
     def install_runner(self, archive, digest):
         with archive.open("rb") as source:
@@ -1861,7 +1829,7 @@ class ParallelsTests(unittest.TestCase):
         self.profile["work_root"] = r"C:\CI worker's jobs"
         directory, lease = self.bind_windows_job()
         digest = self.vm.host["windows_source_helper_sha256"] = "a" * 64
-        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 6}
+        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 7}
         return directory, helper
 
     def test_artifact_only_recovery_retries_the_same_verified_native_collection(self):

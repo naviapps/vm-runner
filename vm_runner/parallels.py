@@ -30,9 +30,7 @@ from .windows_runner_guest import (
     RUNNER_OWNER_FIELDS,
     RUNNER_PROCESS_FIELDS,
     RUNNER_TERMINAL_PHASES,
-    SOURCE_PACK_HELPER,
     STATUS_BYTES_LIMIT,
-    WINDOWS_HELPER_DIRECTORY,
 )
 
 RUNNER_SOURCE = Path(__file__).with_name("windows_runner_guest.py")
@@ -42,7 +40,9 @@ ARTIFACT_RECOVERY_SECONDS = 180
 STOP_OBSERVATION_SECONDS = 180
 STOP_PROBE_SECONDS = 15
 SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
-WINDOWS_HELPER_PROTOCOL = 6
+SOURCE_PACK_HELPER = "vm-runner-source-pack.exe"
+WINDOWS_HELPER_DIRECTORY = ".windows-helper"
+WINDOWS_HELPER_PROTOCOL = 7
 
 
 class WindowsSourceHelperError(ValueError):
@@ -1131,7 +1131,6 @@ class Parallels:
         session._upload_snapshot(verified_archive, helper_args=helper_args)
 
         value = {
-            "action": "sources",
             "directory": directory,
             "work": session.work,
             "workspace": session.guest,
@@ -1147,7 +1146,9 @@ class Parallels:
             job,
             helper_lease,
             helper_digest,
-            python_stdin_script(self.profile, runner_source(), isolated=True),
+            "$OutputEncoding=[Text.UTF8Encoding]::new($false);"
+            "$data=[Console]::In.ReadToEnd();"
+            "$data | & $p '--setup-source-git-packs-windows-v1';exit $LASTEXITCODE",
         )
         deadline, failures = time.monotonic() + 120, 0
         while time.monotonic() < deadline:

@@ -1215,7 +1215,7 @@ class WindowsJobTests(unittest.TestCase):
             receipt["windowsHelper"] = {
                 "lease": receipt["lease"],
                 "sha256": helper.sha256,
-                "protocol": 6,
+                "protocol": 7,
             }
 
         self.vm.install_windows_helper.side_effect = install_windows_helper
@@ -1375,7 +1375,7 @@ class WindowsJobTests(unittest.TestCase):
                     base64.b64decode(options["input"], validate=True),
                     Path(self.host["windows_source_helper"]).read_bytes(),
                 )
-                return subprocess.CompletedProcess([], 0, stdout=b"6")
+                return subprocess.CompletedProcess([], 0, stdout=b"7")
             if "--archive-artifacts-windows-v1" in script:
                 self.events.append("transfer")
                 self.assertEqual(options["deadline"], 15)

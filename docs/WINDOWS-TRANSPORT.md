@@ -105,13 +105,12 @@ receipt records the transferred hash and completion state.
 
 Actions private Git sources use a distinct nested `sourceTransfer` name and lease.
 ZIP extraction uses the helper admitted under the outer job lease and the
-workspace authorized under the transfer lease. An exclusive source setup moves
-the leased upload to the runner's `sources` directory. One native helper call
-checks each pack's size and digest and verifies every restored mirror's shallow
-boundary and exact commit `HEAD`. The helper returns the ordered canonical Git
-URLs after all mirrors pass. The guest uses those URLs to publish Git
-configuration and a completion marker. When acknowledging a completed setup,
-one helper call verifies all retained packs and mirrors without rewriting them.
+workspace authorized under the transfer lease. One native helper call claims
+setup, moves the leased upload to the runner's `sources` directory, and checks
+each pack's size and digest. After verifying every restored mirror's shallow
+boundary and exact commit `HEAD`, it publishes Git configuration and a
+completion marker. When acknowledging a completed setup, it verifies the
+retained packs, mirrors and configuration without rewriting them.
 A repeated frame waits for an incomplete setup. Source setup allows three
 transport failures within a 120-second deadline. Partial ownership or setup
 fails closed and the existing VM cleanup discards the transfer directories.
@@ -121,7 +120,7 @@ fails closed and the existing VM cleanup discards the transfer directories.
 VM Runner captures the pinned ARM64 executable on the host and installs those
 exact bytes in a private `.windows-helper` directory under the job's work root. The
 `windowsHelper` receipt records the job lease and executable SHA-256. It records
-protocol 6 only after the uploaded executable answers the native probe.
+protocol 7 only after the uploaded executable answers the native probe.
 A lost upload response permits inspection of the same files and lease. A partial
 or foreign installation requires baseline restoration.
 

@@ -17,6 +17,8 @@ mod source_manifest;
 #[cfg(windows)]
 mod windows_artifacts;
 #[cfg(windows)]
+mod windows_source_setup;
+#[cfg(windows)]
 mod windows_source_upload;
 #[cfg(windows)]
 mod windows_source_zip;
@@ -38,8 +40,8 @@ fn main() -> std::process::ExitCode {
 #[cfg(windows)]
 mod windows {
     use super::{
-        Check, source_git_pack, source_manifest, windows_artifacts, windows_source_upload,
-        windows_source_zip,
+        Check, source_git_pack, source_manifest, windows_artifacts, windows_source_setup,
+        windows_source_upload, windows_source_zip,
     };
     use crate::archive_writer::MAXIMUM_BYTES;
     use crate::digest::hex_digest;
@@ -69,12 +71,16 @@ mod windows {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObject};
 
     const GIT_OUTPUT_LIMIT: u64 = 64 * 1024;
-    const SETUP_LIMIT_MS: u64 = 90_000;
 
     pub(super) fn run() -> Check<u8> {
         let arguments: Vec<_> = env::args_os().skip(1).collect();
         if arguments == [OsStr::new("--source-pack-protocol")] {
-            println!("6");
+            println!("7");
+            return Ok(0);
+        }
+        if arguments == [OsStr::new("--setup-source-git-packs-windows-v1")] {
+            let result = windows_source_setup::run(io::stdin().lock())?;
+            writeln!(io::stdout().lock(), "{}", serde_json::to_string(&result)?)?;
             return Ok(0);
         }
         if let [command, action, work, lease, digest, number, remaining @ ..] = arguments.as_slice()
@@ -122,29 +128,10 @@ mod windows {
             writeln!(io::stdout().lock(), "{}", serde_json::to_string(&result)?)?;
             return Ok(0);
         }
-        let [command, git, source, digest, timeout] = arguments.as_slice() else {
-            return Err("Expected --{prepare,verify}-source-git-packs-windows-v1 GIT SOURCES MANIFEST_SHA256 TIMEOUT_MS".into());
-        };
-        let prepare = match command.to_str() {
-            Some("--prepare-source-git-packs-windows-v1") => true,
-            Some("--verify-source-git-packs-windows-v1") => false,
-            _ => return Err("Unknown source pack command".into()),
-        };
-        let digest = digest
-            .to_str()
-            .ok_or("Expected a source manifest checksum")?;
-        let timeout: u64 = timeout.to_str().ok_or("Expected a timeout")?.parse()?;
-        if !(1..=SETUP_LIMIT_MS).contains(&timeout) {
-            return Err("Invalid source pack timeout".into());
-        }
-        let deadline = Instant::now() + Duration::from_millis(timeout);
-        protect_git_processes()?;
-        let urls = process_manifest(Path::new(git), Path::new(source), digest, deadline, prepare)?;
-        serde_json::to_writer(io::stdout().lock(), &urls)?;
-        Ok(0)
+        Err("Unknown Windows source helper command".into())
     }
 
-    fn process_manifest(
+    pub(super) fn process_manifest(
         git: &Path,
         source: &Path,
         digest: &str,
@@ -296,7 +283,7 @@ mod windows {
         Ok(())
     }
 
-    fn protect_git_processes() -> io::Result<()> {
+    pub(super) fn protect_git_processes() -> io::Result<()> {
         // SAFETY: A null security descriptor creates a non-inheritable unnamed job.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
@@ -409,7 +396,7 @@ mod windows {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
 
         const FIXTURE_IDENTITY: [&str; 4] = [
@@ -419,7 +406,7 @@ mod windows {
             "user.email=fixture@example.invalid",
         ];
 
-        fn fixture_pack(
+        pub(crate) fn fixture_pack(
             git: &Path,
             root: &Path,
             index: usize,
@@ -460,15 +447,19 @@ mod windows {
             (item, pack)
         }
 
-        #[test]
-        fn verifies_retained_pack_batch_and_mirrors() {
+        pub(crate) fn fixture_git() -> std::path::PathBuf {
             let path = env::var_os("PATH").expect("Git executable on PATH");
-            let git = env::split_paths(&path)
+            env::split_paths(&path)
                 .map(|directory| directory.join("git.exe"))
                 .find(|path| path.is_absolute() && path.is_file())
-                .expect("Git executable on PATH");
+                .expect("Git executable on PATH")
+        }
+
+        #[test]
+        fn verifies_retained_pack_batch_and_mirrors() {
+            let git = fixture_git();
             let root = tempfile::tempdir().unwrap();
-            let deadline = Instant::now() + Duration::from_millis(SETUP_LIMIT_MS);
+            let deadline = Instant::now() + Duration::from_secs(90);
             let (first, first_pack) = fixture_pack(&git, root.path(), 0, deadline);
             let (second, second_pack) = fixture_pack(&git, root.path(), 1, deadline);
             assert_ne!(first.revision, second.revision);

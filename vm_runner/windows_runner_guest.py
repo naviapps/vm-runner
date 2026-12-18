@@ -1,11 +1,10 @@
-"""Private Windows runner supervision and leased immutable source setup."""
+"""Private Windows runner supervision."""
 
 import base64
 import ctypes
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -13,13 +12,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 if __package__:
-    from .windows_guest_files import (
-        command_environment,
-        plain_metadata,
-        read_json,
-        require_leases,
-        source_owned,
-    )
+    from .windows_guest_files import command_environment, plain_metadata, read_json
 
 LOG_LIMIT = 64 * 1024 * 1024
 LOG_CHUNK = 1024 * 1024
@@ -30,8 +23,6 @@ RUNNER_EXIT_PHASES = ("exited", "failed")
 RUNNER_STATE_PHASES = ("starting", "running", *RUNNER_EXIT_PHASES)
 RUNNER_TERMINAL_PHASES = (*RUNNER_EXIT_PHASES, "lost")
 RUNNER_OBSERVED_PHASES = ("absent", *RUNNER_STATE_PHASES, "lost")
-SOURCE_PACK_HELPER = "vm-runner-source-pack.exe"
-WINDOWS_HELPER_DIRECTORY = ".windows-helper"
 _GIT_CONFIGURATION = "[core]\nlongpaths = true\nautocrlf = false\n"
 
 
@@ -259,138 +250,6 @@ def logs(spec):
     }
 
 
-def prepare_sources(spec):
-    """Publish one leased upload and prepare the job's local Git sources."""
-    manifest_digest = spec.get("manifestSHA256")
-    if not isinstance(manifest_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", manifest_digest):
-        raise ValueError("Verified source manifest checksum is required")
-    directory = plain(Path(spec["directory"]), True)
-    expected = {
-        key: spec[key]
-        for key in (
-            "work",
-            "workspace",
-            "lease",
-            "sha256",
-            "bytes",
-            "manifestSHA256",
-            "helperLease",
-            "sourceHelperSHA256",
-        )
-    }
-    control = directory / ".source-setup"
-
-    def publish_record(name, value):
-        temporary = control / (name + ".tmp")
-        with temporary.open("x", encoding="utf-8") as output:
-            json.dump(value, output)
-        os.replace(temporary, control / (name + ".json"))
-
-    try:
-        control.mkdir(mode=0o700)
-    except FileExistsError:
-        plain(control, True)
-        try:
-            recorded = read_json(control / "owner.json")
-        except FileNotFoundError:
-            return {"pending": True}
-        if recorded != expected:
-            raise ValueError("Source setup ownership changed")
-        if not (control / "complete.json").exists():
-            return {"pending": True}  # The first setup may still be running.
-        complete = read_json(control / "complete.json")
-    else:
-        publish_record("owner", expected)
-        complete = None
-
-    source = directory / "sources"
-    upload = {"lease": spec["lease"], "bytes": spec["bytes"], "sha256": spec["sha256"]}
-
-    def transferred(path):
-        message = "Source upload ownership or digest changed"
-        require_leases(spec["lease"], path, message=message)
-        if read_json(path / ".source-upload.json") != upload:
-            raise ValueError(message)
-
-    work = Path(spec["work"])
-    helper_directory = directory / WINDOWS_HELPER_DIRECTORY
-    helper = helper_directory / SOURCE_PACK_HELPER
-    git = Path(spec["git"])
-    if not helper.is_absolute() or not git.is_absolute():
-        raise ValueError("Source setup requires the leased helper and an absolute Git path")
-    require_leases(spec["lease"], work, message="Source transfer lease changed")
-    require_leases(spec["helperLease"], helper_directory, message="Windows helper lease changed")
-    deadline = time.monotonic() + 90
-    with plain(helper).open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != spec["sourceHelperSHA256"]:
-            raise ValueError("Source pack helper checksum changed")
-
-    if complete is None:
-        workspace = Path(spec["workspace"])
-        transferred(workspace)
-        if source.exists() or source.is_symlink():
-            raise FileExistsError("Runner sources already exist")
-        workspace.rename(source)
-    transferred(source)
-
-    environment = command_environment(
-        {"ACTIONS_RUNNER_INPUT_JITCONFIG": None, "GITHUB_TOKEN": None, "GH_TOKEN": None}, ()
-    )
-    if complete is None:
-        operation = "--prepare-source-git-packs-windows-v1"
-        failure = "Source pack preparation failed"
-    else:
-        operation = "--verify-source-git-packs-windows-v1"
-        failure = "Source pack verification failed"
-
-    remaining = deadline - time.monotonic()
-    # Leave the helper time to terminate Git and discard any staging area.
-    helper_timeout_ms = int((remaining - 0.5) * 1000)
-    if helper_timeout_ms < 1:
-        raise TimeoutError("Source mirror setup exceeded its deadline")
-    result = subprocess.run(
-        [str(helper), operation, str(git), str(source), manifest_digest, str(helper_timeout_ms)],
-        env=environment,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=remaining,
-        check=False,
-    )
-    if result.returncode:
-        raise RuntimeError(failure)
-    try:
-        urls = json.loads(result.stdout)
-    except ValueError:
-        raise ValueError("Invalid source pack helper response") from None
-    if not isinstance(urls, list) or not urls or any(not isinstance(url, str) for url in urls):
-        raise ValueError("Invalid source pack helper response")
-
-    configuration = _GIT_CONFIGURATION
-    for index, url in enumerate(urls):
-        mirror = source / f"{index}.git"
-        configuration += '[url "' + mirror.as_uri() + '"]\n insteadOf = ' + url + "\n"
-    content = configuration.encode("utf-8")
-    marker = dict(
-        upload,
-        manifestSHA256=manifest_digest,
-        configurationSHA256=hashlib.sha256(content).hexdigest(),
-    )
-    target = directory / "gitconfig"
-    if complete is None:
-        try:
-            plain(target)
-        except FileNotFoundError:
-            pass
-        temporary = control / "gitconfig"
-        with temporary.open("xb") as output:
-            output.write(content)
-        os.replace(temporary, target)
-        publish_record("complete", marker)
-    elif complete != marker or plain(target).read_bytes() != content:
-        raise ValueError("Completed source setup changed")
-    return {"complete": True}
-
-
 def main():
     try:
         spec = json.load(sys.stdin)
@@ -400,8 +259,6 @@ def main():
             "supervise": supervise,
             "status": system_status,
             "logs": logs,
-            "sources": prepare_sources,
-            "source-owned": source_owned,
         }[action](spec)
         if result is not None:
             print(json.dumps(result))
