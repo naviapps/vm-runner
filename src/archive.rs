@@ -1,6 +1,7 @@
 //! Pack source archives, inspect retained archives, and safely extract Tart artifacts.
 
 pub(super) mod committed_git;
+pub(super) mod gzip;
 pub(super) mod selected_zip;
 pub(super) mod sources;
 mod tart_helper;
@@ -69,6 +70,11 @@ pub(super) fn open_file_at(directory: &File, name: impl AsRef<Path>) -> io::Resu
         Mode::empty(),
     )?
     .into())
+}
+
+fn new_private_file(directory: &File, name: impl AsRef<Path>) -> io::Result<File> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    Ok(openat(directory, name.as_ref(), flags, Mode::RUSR | Mode::WUSR)?.into())
 }
 
 pub(super) fn file_identity(metadata: &Metadata) -> impl PartialEq {

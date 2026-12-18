@@ -58,6 +58,11 @@ absolute path when running VM Runner from a checkout or otherwise using a helper
 outside that environment. An owned Tart command can also use a guest-compatible
 copy for [offline source verification](docs/LOCAL-VERIFICATION.md#verify-source-inside-tart).
 
+Use `vm-runner-receipt restore-gzip INPUT OUTPUT SIZE SHA256` to restore an
+executable offline. Pass absolute paths without symbolic link components, an
+existing private output directory, and the expected expanded size and lowercase
+SHA-256. The command publishes a new file with mode `0700` after verification.
+
 ## Run an independent project
 
 [Configure and probe a profile](docs/OPERATIONS.md#configuration-and-first-probe)

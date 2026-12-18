@@ -8,8 +8,8 @@ use super::workspace_git::{fetch_source, offline_query};
 use super::writer::ZipWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file,
-    capture_pins, file_identity, hex_digest, invalid_source_zip, open_directory, open_member,
-    regular_zip_member, stat_identity, supported_zip_compression, visit_windows_zip,
+    capture_pins, file_identity, hex_digest, invalid_source_zip, new_private_file, open_directory,
+    open_member, regular_zip_member, stat_identity, supported_zip_compression, visit_windows_zip,
 };
 use crate::receipt::lower_hex;
 use crate::source_git_pack::{self, BRANCH_REF};
@@ -62,11 +62,6 @@ fn reply(output: &mut impl Write, message: impl Serialize) -> Result<()> {
     output.write_all(b"\n")?;
     output.flush()?;
     Ok(())
-}
-
-fn new_private_file(directory: &File, name: impl AsRef<Path>) -> io::Result<File> {
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-    Ok(openat(directory, name.as_ref(), flags, Mode::RUSR | Mode::WUSR)?.into())
 }
 
 fn private_directory(path: &Path) -> Result<File> {

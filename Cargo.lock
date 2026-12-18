@@ -427,6 +427,7 @@ name = "vm-runner-receipt"
 version = "0.1.0"
 dependencies = [
  "caseless",
+ "flate2",
  "rustix",
  "serde",
  "serde_json",

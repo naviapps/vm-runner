@@ -30,6 +30,7 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --prepare-source-git-pack-v1 mirror MIRROR REVISION SHA256 SIZE POLICY_JSON
        vm-runner-receipt --prepare-source-git-pack-v1 checkout CHECKOUT REVISION SHA256 SIZE POLICY_JSON [PROTECTED_DIRECTORY ...]
        vm-runner-receipt --validate-committed-git-tree-v1 REPOSITORY REVISION
+       vm-runner-receipt restore-gzip INPUT OUTPUT SIZE SHA256
 
 Summarize one existing local VM lease receipt without consulting the runner.
 
@@ -178,6 +179,22 @@ fn workspace_limit(limit: &OsStr) -> Check<u64> {
 fn run() -> Check<()> {
     let mut arguments = std::env::args_os().skip(1).peekable();
     match arguments.peek().and_then(|argument| argument.to_str()) {
+        Some("restore-gzip") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [input, output, size, sha256] = args.as_slice() else {
+                return Err("restore-gzip requires INPUT OUTPUT SIZE SHA256".into());
+            };
+            let size = size
+                .to_str()
+                .and_then(|size| size.parse::<u64>().ok())
+                .filter(|size| *size > 0)
+                .ok_or("Expected a positive expanded gzip size")?;
+            let sha256 = sha256
+                .to_str()
+                .filter(|digest| receipt::lower_hex(digest, &[64]))
+                .ok_or("Expected an expanded gzip SHA-256 in lowercase hexadecimal")?;
+            return archive::gzip::restore(Path::new(input), Path::new(output), size, sha256);
+        }
         Some("--list-selected-source-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [source, selection] = args.as_slice() else {
