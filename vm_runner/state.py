@@ -42,6 +42,29 @@ def interruptible(owner="Controller"):
             signal.signal(number, handler)
 
 
+@contextmanager
+def defer_termination():
+    """Finish an in-flight publication before applying the caller's signal handler."""
+    requested = None
+
+    def defer(number, _):
+        nonlocal requested
+        if requested is None:
+            requested = number
+
+    previous = {}
+    try:
+        for number in (signal.SIGTERM, signal.SIGINT):
+            previous[number] = signal.getsignal(number)
+            signal.signal(number, defer)
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        if requested is not None:
+            signal.raise_signal(requested)
+
+
 def controller_fingerprint(directory=None):
     """Identify the exact Python module bytes used by an Actions controller."""
     directory = Path(__file__).parent if directory is None else Path(directory)

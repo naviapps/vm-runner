@@ -22,7 +22,8 @@ pub(crate) use crate::archive_writer::MAXIMUM_BYTES;
 pub(super) use crate::digest::hex_digest;
 use crate::digest::{DigestReader, require_exact_end};
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, Stat, fstat, mkdirat, open, openat, readlinkat, statat,
+    AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fstat, mkdirat, open, openat, readlinkat,
+    renameat_with, statat,
 };
 use rustix::io::Errno;
 use rustix::process::RawUid;
@@ -518,18 +519,17 @@ impl<R: Read, W: Write> Read for RetainedTar<R, W> {
     }
 }
 
-// The caller owns staging and only publishes after this succeeds and Tart exits cleanly.
+const TART_COLLECTION_ARCHIVE: &str = "guest-results.tar";
+
+// The caller owns staging and supplies this receipt after Tart exits cleanly.
 pub(super) fn collect_tart(
     input: impl Read,
-    pending: &Path,
     staging: &Path,
     root: &str,
     limit: u64,
 ) -> Result<Value> {
-    if exact_parts(root)?.count() != 1 {
-        return Err("Guest artifact root must be a single path component".into());
-    }
-    stage_artifact(pending, |output| {
+    require_tart_collection_root(root)?;
+    let mut receipt = stage_artifact(&staging.join(TART_COLLECTION_ARCHIVE), |output| {
         let retained = RetainedTar {
             input,
             output: ArchiveStream::new(
@@ -543,7 +543,86 @@ pub(super) fn collect_tart(
         // The TAR reader stops at the end marker. Retain and hash the full transport.
         io::copy(&mut stream, &mut io::sink())?;
         stream.into_inner().output.finish()
-    })
+    })?;
+    let stage = open_root(staging)?;
+    receipt["stageIdentity"] = staged_identity(&fstat(&stage)?)?;
+    receipt["directoryIdentity"] =
+        staged_identity(&statat(&stage, root, AtFlags::SYMLINK_NOFOLLOW)?)?;
+    Ok(receipt)
+}
+
+fn require_tart_collection_root(root: &str) -> Result<()> {
+    if exact_parts(root)?.count() != 1 || root.eq_ignore_ascii_case(TART_COLLECTION_ARCHIVE) {
+        return Err("Guest artifact root must be a distinct single path component".into());
+    }
+    Ok(())
+}
+
+pub(super) fn publish_tart_collection(
+    staging: &Path,
+    root: &str,
+    input: impl Read,
+) -> Result<Value> {
+    const CHANGED: &str = "Guest artifact collection changed before publication";
+    const RECEIPT_BYTES: u64 = 4 * 1024;
+    require_tart_collection_root(root)?;
+    let mut encoded = Vec::new();
+    input.take(RECEIPT_BYTES + 1).read_to_end(&mut encoded)?;
+    if encoded.len() as u64 > RECEIPT_BYTES {
+        return Err(CHANGED.into());
+    }
+    let receipt: Value = serde_json::from_slice(&encoded).map_err(|_| CHANGED)?;
+    let destination = open_root(staging.parent().ok_or(CHANGED)?)?;
+    let stage: File = openat(
+        &destination,
+        staging.file_name().ok_or(CHANGED)?,
+        DIRECTORY_FLAGS,
+        Mode::empty(),
+    )?
+    .into();
+    let owner = rustix::process::geteuid().as_raw();
+    let stage_info = fstat(&stage)?;
+    let destination_info = fstat(&destination)?;
+    let directory = statat(&stage, root, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
+    let archive =
+        statat(&stage, TART_COLLECTION_ARCHIVE, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
+    if [stage_info, destination_info, directory, archive]
+        .iter()
+        .any(|info| info.st_uid != owner || info.st_mode & 0o077 != 0)
+        || FileType::from_raw_mode(directory.st_mode) != FileType::Directory
+        || FileType::from_raw_mode(archive.st_mode) != FileType::RegularFile
+        || archive.st_nlink != 1
+        || archive.st_size <= 0
+        || receipt["bytes"].as_u64() != Some(u64::try_from(archive.st_size)?)
+        || !receipt["sha256"]
+            .as_str()
+            .is_some_and(|digest| crate::receipt::lower_hex(digest, &[64]))
+        || receipt["stageIdentity"] != staged_identity(&stage_info)?
+        || receipt["directoryIdentity"] != staged_identity(&directory)?
+        || receipt["stagedIdentity"] != staged_identity(&archive)?
+    {
+        return Err(CHANGED.into());
+    }
+
+    let rename = RenameFlags::NOREPLACE;
+    let raw = TART_COLLECTION_ARCHIVE;
+    let conflict = |error| {
+        if error == Errno::EXIST {
+            "Guest artifact destination already exists".into()
+        } else {
+            Box::<dyn std::error::Error>::from(error)
+        }
+    };
+    renameat_with(&stage, raw, &destination, raw, rename).map_err(conflict)?;
+    if let Err(error) = renameat_with(&stage, root, &destination, root, rename) {
+        let current = statat(&destination, raw, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (current.st_dev, current.st_ino) != (archive.st_dev, archive.st_ino) {
+            return Err(CHANGED.into());
+        }
+        renameat_with(&destination, raw, &stage, raw, rename)?;
+        return Err(conflict(error));
+    }
+    Ok(json!({"bytes": receipt["bytes"], "sha256": receipt["sha256"]}))
 }
 
 // Hosted jobs retain an opaque ZIP. Admit the same guest TAR entries as local collection

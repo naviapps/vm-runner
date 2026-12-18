@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +25,7 @@ from .state import (
     ACTIVE_LOCAL_RECEIPT,
     ExecutionInterrupted,
     Lease,
+    defer_termination,
     digest_process_identity,
     interruptible,
     local_host_settings,
@@ -199,14 +200,21 @@ def collect_tart_archive(
     vm, command, tool, arguments, pending, limit, *, timeout, log, optional=False
 ):
     native_pending = pending.parent.resolve(strict=True) / pending.name
+    reply = _receive_tart_archive(
+        vm, command, tool, [*arguments, native_pending, str(limit)], timeout=timeout, log=log
+    )
+    return staged_artifact_receipt(pending, reply, limit, optional=optional)
+
+
+def _receive_tart_archive(vm, command, tool, arguments, *, timeout, log):
     with vm.execute_stream(*command, timeout=timeout, stderr=log) as (process, remaining):
         result = tool.run(
-            [*arguments, native_pending, str(limit)],
+            arguments,
             stdin=process.stdout,
             timeout=remaining(),
             failure="Guest artifact collection failed",
         )
-    return staged_artifact_receipt(pending, result.stdout, limit, optional=optional)
+    return result.stdout
 
 
 def validate_tart_paths(members):
@@ -534,35 +542,27 @@ class Session:
             raise FileExistsError("Guest artifact destination already exists")
         extractor = self.tart_extractor or _archive_tool()
         with tempfile.TemporaryDirectory(dir=self.directory, prefix=".guest-extract-") as staging:
-            extracted = Path(staging) / root
-            verified_archive = None
-            try:
-                with staged_output(retained, prefix=".guest-results-") as pending:
-                    archive = collect_tart_archive(
-                        self.vm,
-                        command,
-                        extractor,
-                        ["--collect-tart-v2", staging, root],
-                        pending,
-                        maximum_bytes,
-                        timeout=timeout,
-                        log=self.log,
-                    )
-                    verified_archive = pending.lstat()
-                _publish_directory(extracted, destination)
-            except BaseException:
-                # A completed rename makes both outputs available as verified diagnostics.
-                if verified_archive is not None and extracted.exists():
-                    with suppress(FileNotFoundError):
-                        if os.path.samestat(retained.lstat(), verified_archive):
-                            retained.unlink()
-                raise
-        self.receipt["artifactArchive"] = {
-            "file": retained.name,
-            "sha256": archive["sha256"],
-            "bytes": archive["bytes"],
-        }
-        self.receipt["artifactExtractorSHA256"] = extractor.sha256
+            staging = Path(staging).resolve(strict=True)
+            pending = _receive_tart_archive(
+                self.vm,
+                command,
+                extractor,
+                ["--collect-tart-v3", staging, root, str(maximum_bytes)],
+                timeout=timeout,
+                log=self.log,
+            )
+            with defer_termination():
+                result = extractor.run(
+                    ["--publish-tart-collection-v1", staging, root],
+                    input=pending,
+                    failure="Cannot publish guest artifacts",
+                    start_new_session=True,
+                )
+                self.receipt["artifactArchive"] = {
+                    "file": retained.name,
+                    **json.loads(result.stdout),
+                }
+                self.receipt["artifactExtractorSHA256"] = extractor.sha256
         return destination
 
 

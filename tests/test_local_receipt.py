@@ -115,13 +115,14 @@ class LocalReceiptTests(unittest.TestCase):
             archive.addfile(member, io.BytesIO(data))
         packed = raw.getvalue()
         retained = self.directory / "guest-results.tar"
+        staging = self.directory / "pending"
+        staging.mkdir(mode=0o700)
         result = subprocess.run(
             [
                 self.binary,
-                "--collect-tart-v2",
-                self.directory,
+                "--collect-tart-v3",
+                staging,
                 "artifacts",
-                retained,
                 str(len(packed)),
             ],
             input=packed,
@@ -130,16 +131,31 @@ class LocalReceiptTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(retained.read_bytes(), packed)
-        self.assertEqual(retained.stat().st_mode & 0o7777, 0o600)
+        expected = {"bytes": len(packed), "sha256": hashlib.sha256(packed).hexdigest()}
+        pending = staging / retained.name
+        self.assertEqual(pending.read_bytes(), packed)
+        self.assertFalse(retained.exists())
+        self.assertFalse((self.directory / "artifacts").exists())
         self.assertEqual(
             json.loads(result.stdout),
-            {
-                "bytes": len(packed),
-                "sha256": hashlib.sha256(packed).hexdigest(),
-                "stagedIdentity": list(_identity(retained.stat())),
+            expected
+            | {
+                "stagedIdentity": list(_identity(pending.stat())),
+                "directoryIdentity": list(_identity((staging / "artifacts").stat())),
+                "stageIdentity": list(_identity(staging.stat())),
             },
         )
+        published = subprocess.run(
+            [self.binary, "--publish-tart-collection-v1", staging, "artifacts"],
+            input=result.stdout,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(published.returncode, 0, published.stderr)
+        self.assertEqual(json.loads(published.stdout), expected)
+        self.assertEqual(retained.read_bytes(), packed)
+        self.assertEqual(retained.stat().st_mode & 0o7777, 0o600)
         extracted = self.directory / member.name
         self.assertEqual(extracted.read_bytes(), data)
         self.assertEqual(extracted.stat().st_mode & 0o7777, 0o700)

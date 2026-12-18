@@ -309,7 +309,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("44");
+            println!("45");
             return Ok(());
         }
         Some("--stage-artifact-transfer-v2") => {
@@ -337,10 +337,10 @@ fn run() -> Check<()> {
             writeln!(io::stdout().lock(), "{artifact}")?;
             return Ok(());
         }
-        Some("--collect-tart-v2") => {
+        Some("--collect-tart-v3") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [staging, root, pending, limit] = args.as_slice() else {
-                return Err("--collect-tart-v2 requires STAGING ROOT OUTPUT MAXIMUM_BYTES".into());
+            let [staging, root, limit] = args.as_slice() else {
+                return Err("--collect-tart-v3 requires STAGING ROOT MAXIMUM_BYTES".into());
             };
             let root = root.to_str().ok_or("Guest artifact root is not UTF-8")?;
             let limit = limit
@@ -348,12 +348,20 @@ fn run() -> Check<()> {
                 .and_then(|limit| limit.parse::<u64>().ok())
                 .filter(|limit| *limit > 0)
                 .ok_or("Invalid guest artifact size limit")?;
-            let artifact = archive::collect_tart(
-                io::stdin().lock(),
-                Path::new(pending),
+            let artifact =
+                archive::collect_tart(io::stdin().lock(), Path::new(staging), root, limit)?;
+            writeln!(io::stdout().lock(), "{artifact}")?;
+            return Ok(());
+        }
+        Some("--publish-tart-collection-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [staging, root] = args.as_slice() else {
+                return Err("--publish-tart-collection-v1 requires STAGING ROOT".into());
+            };
+            let artifact = archive::publish_tart_collection(
                 Path::new(staging),
-                root,
-                limit,
+                root.to_str().ok_or("Guest artifact root is not UTF-8")?,
+                io::stdin().lock(),
             )?;
             writeln!(io::stdout().lock(), "{artifact}")?;
             return Ok(());

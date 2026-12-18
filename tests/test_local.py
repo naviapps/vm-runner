@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 from tests._receipt_fixture import receipt_binary
 from vm_runner import local, state
+from vm_runner.archive_tool import _ArchiveTool
 from vm_runner.parallels import Parallels
 from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, write_json
 from vm_runner.vm import Runtime, TartVM
@@ -991,8 +992,8 @@ class LocalTests(unittest.TestCase):
                     try:
                         yield stream
                     finally:
-                        (staging,) = session.directory.glob(".guest-results-*")
-                        self.assertEqual(list(staging.iterdir()), [])
+                        (staging,) = session.directory.glob(".guest-extract-*")
+                        self.assertFalse((staging / "guest-results.tar").exists())
 
             session.vm.execute_stream = bounded_transfer
             session.collect_tar(["/usr/bin/tar", "-cf", "-"], maximum_bytes=limit, timeout=2)
@@ -1241,45 +1242,124 @@ class LocalTests(unittest.TestCase):
                     def transfer(*command, timeout, stderr):
                         with archive_stream(self.output, timeout) as stream:
                             yield stream
-                            (session.directory / collision).write_bytes(
-                                b"retained by another writer"
-                            )
+                            destination = session.directory / collision
+                            if collision == "results":
+                                destination.mkdir()
+                            else:
+                                destination.write_bytes(b"retained by another writer")
 
                     session.vm.execute_stream = transfer
                     session.collect_tar(["/usr/bin/tar", "-cf", "-"])
 
                 directory, receipt = self.run_job(operation, collect=collect)
                 self.assertEqual(receipt["exitCode"], 1)
-                self.assertNotIn("artifactArchive", receipt)
                 self.assertEqual(
-                    (directory / collision).read_bytes(), b"retained by another writer"
+                    receipt["artifactError"], "Guest artifact destination already exists"
                 )
-                other = "results" if collision == "guest-results.tar" else "guest-results.tar"
-                self.assertFalse((directory / other).exists())
+                self.assertNotIn("artifactArchive", receipt)
+                if collision == "results":
+                    self.assertEqual(list((directory / "results").iterdir()), [])
+                    self.assertFalse((directory / "guest-results.tar").exists())
+                else:
+                    self.assertEqual(
+                        (directory / "guest-results.tar").read_bytes(),
+                        b"retained by another writer",
+                    )
+                    self.assertFalse((directory / "results").exists())
                 self.assertFalse(list(directory.glob(".guest-*")))
 
-    def test_collection_interrupted_after_linking_archive_rolls_back_incomplete_publication(self):
+    def test_interrupted_guest_after_capture_does_not_publish_either_output(self):
         def operation(session):
             session.uploaded = True
 
-        staged_output = local.staged_output
+        def collect(session):
+            @contextmanager
+            def transfer(*command, timeout, stderr):
+                with archive_stream(self.output, timeout) as stream:
+                    yield stream
+                    (staging,) = session.directory.glob(".guest-extract-*")
+                    self.assertEqual((staging / "guest-results.tar").read_bytes(), self.output)
+                    self.assertEqual(
+                        (staging / "results/summary.json").read_bytes(), b'{"fixture":true}'
+                    )
+                    self.assertFalse((session.directory / "guest-results.tar").exists())
+                    self.assertFalse((session.directory / "results").exists())
+                    raise state.ExecutionInterrupted("interrupted before publication")
 
-        @contextmanager
-        def interrupt_after_linking(path, **options):
-            with staged_output(path, **options) as pending:
-                yield pending
-            self.assertTrue(path.is_file())
-            raise state.ExecutionInterrupted("interrupted before publication")
+            session.vm.execute_stream = transfer
+            session.collect_tar(["/usr/bin/tar", "-cf", "-"])
 
-        with patch.object(local, "staged_output", interrupt_after_linking):
-            directory, receipt = self.run_job(
-                operation, collect=lambda session: session.collect_tar(["/usr/bin/tar", "-cf", "-"])
-            )
+        directory, receipt = self.run_job(operation, collect=collect)
         self.assertEqual(receipt["artifactError"], "interrupted before publication")
         self.assertNotIn("artifactArchive", receipt)
         self.assertFalse((directory / "guest-results.tar").exists())
         self.assertFalse((directory / "results").exists())
         self.assertFalse(list(directory.glob(".guest-*")))
+
+    def test_interruption_during_publication_retains_both_outputs_and_receipt(self):
+        def operation(session):
+            session.uploaded = True
+
+        run = _ArchiveTool.run
+
+        def interrupt_at_publication(tool, arguments, **options):
+            if arguments[0] == "--publish-tart-collection-v1":
+                self.assertTrue(options["start_new_session"])
+                os.kill(os.getpid(), signal.SIGTERM)
+            return run(tool, arguments, **options)
+
+        with patch.object(_ArchiveTool, "run", interrupt_at_publication):
+            directory, receipt = self.run_job(
+                operation, collect=lambda session: session.collect_tar(["/usr/bin/tar", "-cf", "-"])
+            )
+
+        self.assertEqual(receipt["exitCode"], 1)
+        self.assertIn(f"received signal {signal.SIGTERM.value}", receipt["artifactError"])
+        self.assertEqual((directory / "guest-results.tar").read_bytes(), self.output)
+        self.assertEqual((directory / "results/summary.json").read_bytes(), b'{"fixture":true}')
+        self.assertEqual(
+            receipt["artifactArchive"],
+            {
+                "file": "guest-results.tar",
+                "bytes": len(self.output),
+                "sha256": hashlib.sha256(self.output).hexdigest(),
+            },
+        )
+        self.assertFalse(list(directory.glob(".guest-*")))
+        self.assertEqual(self.events[-1], "cleanup")
+
+    def test_collection_rejects_staged_outputs_replaced_after_capture(self):
+        def operation(session):
+            session.uploaded = True
+
+        for output in ("guest-results.tar", "results"):
+            with self.subTest(output=output):
+
+                def collect(session):
+                    @contextmanager
+                    def transfer(*command, timeout, stderr):
+                        with archive_stream(self.output, timeout) as stream:
+                            yield stream
+                            (staging,) = session.directory.glob(".guest-extract-*")
+                            captured = staging / output
+                            moved = captured.rename(self.root / f"original-{output}")
+                            if output == "results":
+                                shutil.copytree(moved, captured)
+                            else:
+                                shutil.copy2(moved, captured)
+
+                    session.vm.execute_stream = transfer
+                    session.collect_tar(["/usr/bin/tar", "-cf", "-"])
+
+                directory, receipt = self.run_job(operation, collect=collect)
+                self.assertEqual(receipt["exitCode"], 1)
+                self.assertEqual(
+                    receipt["artifactError"], "Guest artifact collection changed before publication"
+                )
+                self.assertNotIn("artifactArchive", receipt)
+                self.assertFalse((directory / "guest-results.tar").exists())
+                self.assertFalse((directory / "results").exists())
+                self.assertFalse(list(directory.glob(".guest-*")))
 
     def test_invalid_profile_or_host_is_rejected_before_provider_construction(self):
         for key, value in (("image", "mutable:latest"), ("cpu", 0), ("memory", 1)):

@@ -69,7 +69,7 @@ class TartArtifactTransferTests(unittest.TestCase):
         first = self.root.resolve() / "first"
         second = self.root.resolve() / "second"
         for executable in (first, second):
-            executable.write_text("#!/bin/sh\nprintf '44\\n'\n")
+            executable.write_text("#!/bin/sh\nprintf '45\\n'\n")
             executable.chmod(0o700)
 
         digest = archive_tool._archive_tool_digest
@@ -353,7 +353,7 @@ class RetainedArtifactTests(unittest.TestCase):
             executable = root / "stalled-companion"
             executable.write_text(
                 "#!/bin/sh\n"
-                "if [ \"$1\" = --tart-extractor-protocol ]; then printf '44\\n'; exit; fi\n"
+                "if [ \"$1\" = --tart-extractor-protocol ]; then printf '45\\n'; exit; fi\n"
                 'touch "$(dirname "$2")/.vm-runner-output-stalled"\n'
                 "exec /bin/sleep 30\n"
             )

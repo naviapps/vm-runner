@@ -388,7 +388,10 @@ Each local job has a UUID, private result directory, `vm.log` and durable
 ownership, VM identity, execution/cleanup outcomes and artifact hashes live in the
 execution record. Successful Tart collection records the host executable digest
 as `artifactExtractorSHA256`. It checks the digest at preflight and around
-extraction. A zero execution exit code means the caller's operation and
+extraction and publication. After the guest stream exits successfully, the
+companion confirms the staged TAR and extracted directory still match its
+receipt. If either destination already exists, it preserves that destination
+and discards the staged pair. A zero execution exit code means the caller's operation and
 collection completed; callers must assert their own result contract. Source/test
 acceptance is never inferred from cleanup success.
 
