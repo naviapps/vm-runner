@@ -149,25 +149,44 @@ impl SourceZip {
     }
 }
 
-fn capture_written_archive(
-    directory: &File,
-    name: &OsStr,
-    receipt: &Value,
-    output: impl Write,
-) -> Result<Stat> {
-    let changed = WRITTEN_ARCHIVE_CHANGED;
-    let expected = receipt["bytes"].as_u64().ok_or(changed)?;
-    let member = SourceMember::open_with_owner(
-        directory,
-        Path::new(name),
-        Some(rustix::process::geteuid().as_raw()),
-    )
-    .map_err(|_| changed)?;
-    let (bytes, digest) = member.capture(output, expected, changed, changed, changed)?;
-    if bytes != expected || receipt["sha256"] != digest {
-        return Err(changed.into());
+struct StagedSourceZip<'a> {
+    parent: &'a Path,
+    directory: File,
+    name: &'a OsStr,
+}
+
+impl<'a> StagedSourceZip<'a> {
+    fn open(path: &'a Path) -> Result<Self> {
+        let parent = path.parent().ok_or("Expected a source staging directory")?;
+        let name = path.file_name().ok_or("Expected a source ZIP name")?;
+        let directory = private_directory(parent)?;
+        Ok(Self {
+            parent,
+            directory,
+            name,
+        })
     }
-    Ok(member.before)
+
+    fn recheck_directory(&self) -> Result<()> {
+        require_directory_identity(self.parent, &self.directory)
+    }
+
+    fn capture_written(&self, receipt: &Value, output: impl Write) -> Result<Stat> {
+        let changed = WRITTEN_ARCHIVE_CHANGED;
+        let expected = receipt["bytes"].as_u64().ok_or(changed)?;
+        let member = SourceMember::open_with_owner(
+            &self.directory,
+            Path::new(self.name),
+            Some(rustix::process::geteuid().as_raw()),
+        )
+        .map_err(|_| changed)?;
+        let (bytes, digest) = member.capture(output, expected, changed, changed, changed)?;
+        if bytes != expected || receipt["sha256"] != digest {
+            return Err(changed.into());
+        }
+        self.recheck_directory()?;
+        Ok(member.before)
+    }
 }
 
 fn detach_upload(directory: &File, name: &OsStr) -> Result<File> {
@@ -259,19 +278,15 @@ fn write_actions_with_fetch(
         return Err("Source archive has too many entries".into());
     }
 
-    let parent = pending
-        .parent()
-        .ok_or("Expected a source staging directory")?;
-    let name = pending.file_name().ok_or("Expected a source ZIP name")?;
-    let directory = private_directory(parent)?;
+    let stage = StagedSourceZip::open(pending)?;
     let upload = match destination {
-        ActionsArchive::Windows(name) => Some(detach_upload(&directory, name)?),
+        ActionsArchive::Windows(name) => Some(detach_upload(&stage.directory, name)?),
         ActionsArchive::Tart(_) => None,
     };
-    let mut archive = SourceZip::create(&directory, name, limit)?;
+    let mut archive = SourceZip::create(&stage.directory, stage.name, limit)?;
     write_actions_packs(
-        parent,
-        &directory,
+        stage.parent,
+        &stage.directory,
         pins,
         &mut archive,
         &mut commands,
@@ -281,25 +296,26 @@ fn write_actions_with_fetch(
     let mut receipt = archive.finish(upload.is_some())?;
     if let Some(mut upload) = upload {
         reply(&mut output, ())?;
-        let retained = capture_written_archive(&directory, name, &receipt, &mut upload)?;
+        let retained = stage.capture_written(&receipt, &mut upload)?;
         let uploaded = fstat(&upload)?;
         if uploaded.st_size != retained.st_size || uploaded.st_nlink != 0 {
             return Err(WRITTEN_ARCHIVE_CHANGED.into());
         }
-        require_directory_identity(parent, &directory)?;
         receipt["retainedIdentity"] = staged_identity(&retained)?;
         receipt["uploadIdentity"] = staged_identity(&uploaded)?;
     }
     if let ActionsArchive::Tart(path) = destination {
         reply(&mut output, ())?;
-        let published_parent = path.parent().ok_or(WRITTEN_ARCHIVE_CHANGED)?;
-        let published_name = path.file_name().ok_or(WRITTEN_ARCHIVE_CHANGED)?;
-        let published = private_directory(published_parent)?;
-        require_directory_identity(parent, &directory)?;
-        renameat(&directory, name, &published, published_name)?;
+        let published = StagedSourceZip::open(path)?;
+        stage.recheck_directory()?;
+        renameat(
+            &stage.directory,
+            stage.name,
+            &published.directory,
+            published.name,
+        )?;
         // Bind the final identity after rename, which can change ctime.
-        let retained = capture_written_archive(&published, published_name, &receipt, io::sink())?;
-        require_directory_identity(published_parent, &published)?;
+        let retained = published.capture_written(&receipt, io::sink())?;
         receipt["retainedIdentity"] = staged_identity(&retained)?;
     }
     reply(&mut output, receipt)
@@ -435,12 +451,8 @@ pub(crate) fn write_local(
     if pins.len() >= MAXIMUM_ZIP_ENTRIES {
         return Err("Source archive has too many entries".into());
     }
-    let staging = pending
-        .parent()
-        .ok_or("Expected a source staging directory")?;
-    let name = pending.file_name().ok_or("Expected a source ZIP name")?;
-    let directory = private_directory(staging)?;
-    let mut archive = SourceZip::create(&directory, name, limit)?;
+    let stage = StagedSourceZip::open(pending)?;
+    let mut archive = SourceZip::create(&stage.directory, stage.name, limit)?;
     let origins = Arc::new(origins);
     let fetch = move |stage: &File, pin: &Pin| {
         let origin = Path::new(OsStr::from_bytes(&origins[&pin.url]));
@@ -452,19 +464,18 @@ pub(crate) fn write_local(
         if batch.is_empty() {
             break;
         }
-        let packs = fetch_batch(&directory, batch, &fetch, |pin, error| {
+        let packs = fetch_batch(&stage.directory, batch, &fetch, |pin, error| {
             format!(
                 "Cannot export the pinned local commit for {}: {error}",
                 pin.url
             )
         })?;
         for pack in packs {
-            pack.append(&mut archive, staging, &directory)?;
+            pack.append(&mut archive, stage.parent, &stage.directory)?;
         }
     }
     let mut receipt = archive.finish(true)?;
-    let staged = capture_written_archive(&directory, name, &receipt, io::sink())?;
-    require_directory_identity(staging, &directory)?;
+    let staged = stage.capture_written(&receipt, io::sink())?;
     receipt["stagedIdentity"] = staged_identity(&staged)?;
     receipt["pinIdentity"] = staged_identity(&pin_identity)?;
     Ok(receipt)
@@ -983,12 +994,8 @@ pub(crate) fn verify_offline(
     output.write_all(&u32::try_from(pins.len())?.to_be_bytes())?;
     output.flush()?;
 
-    let parent = staged
-        .parent()
-        .ok_or("Expected a source staging directory")?;
-    let directory = private_directory(parent)?;
-    let name = staged.file_name().ok_or("Expected a source ZIP name")?;
-    let mut sealed = new_private_file(&directory, name)?;
+    let stage = StagedSourceZip::open(staged)?;
+    let mut sealed = new_private_file(&stage.directory, stage.name)?;
     let mut receipt = capture_file(source, limit, &mut sealed).map_err(|error| {
         let text = error.to_string();
         format!(
@@ -1011,9 +1018,10 @@ pub(crate) fn verify_offline(
         return Err(CHANGED.into());
     }
     let recheck = |file: &File| -> Result<()> {
-        require_directory_identity(parent, &directory)?;
+        stage.recheck_directory()?;
         let current = fstat(file)?;
-        let named = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
+        let named =
+            statat(&stage.directory, stage.name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
         if stat_identity(&current) != stat_identity(&captured)
             || stat_identity(&named) != stat_identity(&captured)
         {
@@ -1027,15 +1035,10 @@ pub(crate) fn verify_offline(
     let (manifest, encoded) = read_manifest(&mut archive, limit, MAXIMUM_MANIFEST_BYTES)?;
     match_pins(&manifest, pins)?;
 
-    let mirror = parent.join("verify.git");
     for item in &manifest {
-        mkdirat(&directory, "verify.git", Mode::RWXU)?;
-        let result = (|| {
-            let mirror = openat(&directory, "verify.git", DIRECTORY_FLAGS, Mode::empty())?.into();
-            install_archive_pack(&mut archive, &directory, &mirror, item)
-        })();
-        fs::remove_dir_all(&mirror)?;
-        result?;
+        with_git_pack_repository(stage.parent, &stage.directory, |mirror| {
+            install_archive_pack(&mut archive, &stage.directory, mirror, item)
+        })?;
     }
     recheck(&archive.into_inner().into_inner())?;
     receipt["stagedIdentity"] = staged_identity(&captured)?;

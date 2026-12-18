@@ -29,6 +29,7 @@ MAXIMUM_SOURCE_ZIP_RESPONSE_BYTES = 4 * MAXIMUM_PIN_BYTES
 MAXIMUM_OFFLINE_RECEIPT_BYTES = 32 * 1024
 PIN_COUNT_BYTES = 4
 SOURCE_ZIP_TIMEOUT = 300
+_SOURCE_ARCHIVE_CHANGED = "Source archive: verified snapshot changed"
 
 
 def _upload_remaining(deadline):
@@ -323,22 +324,22 @@ class VerifiedSourceArchive:
     receipt: dict
     identity: tuple[int, ...]
 
-    def verify(self):
-        _require_source_identity(
-            self.stream, self.identity, "Source archive: verified snapshot changed", path=self.path
-        )
+    def verify(self, changed=_SOURCE_ARCHIVE_CHANGED):
+        _require_source_identity(self.stream, self.identity, changed, path=self.path)
 
 
 @contextmanager
-def _open_verified_source_archive(path, receipt, identity):
+def _open_verified_source_archive(path, receipt, identity, *, changed=_SOURCE_ARCHIVE_CHANGED):
+    if not isinstance(identity, (list, tuple)):
+        raise ValueError(changed)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         descriptor = os.open(path, flags)
     except OSError as error:
-        raise ValueError("Source archive: verified snapshot changed") from error
+        raise ValueError(changed) from error
     with os.fdopen(descriptor, "rb", buffering=0) as stream:
         verified = VerifiedSourceArchive(path, stream, receipt, tuple(identity))
-        verified.verify()
+        verified.verify(changed)
         yield verified
 
 

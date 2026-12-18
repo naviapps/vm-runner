@@ -10,7 +10,12 @@ from pathlib import Path
 from .archive_tool import _archive_tool
 from .artifacts import MAXIMUM_BYTES, staged_output
 from .local import _run_source_git
-from .sources import MAXIMUM_PIN_BYTES, SOURCE_ZIP_TIMEOUT, manifest_path
+from .sources import (
+    MAXIMUM_PIN_BYTES,
+    SOURCE_ZIP_TIMEOUT,
+    _open_verified_source_archive,
+    manifest_path,
+)
 from .state import state_directory
 from .workspace_source import _identity
 
@@ -82,7 +87,7 @@ def prepare_windows(
     ):
         after, check = _source_guard(output, stream)
         # Link publication and removal of the staging name update ctime.
-        if _identity(before)[:-1] != _identity(after)[:-1]:
+        if before[:-1] != _identity(after)[:-1]:
             raise ValueError("Windows source archive changed during publication")
         snapshot = _VerifiedGitSources(
             stream, info["bytes"], info["sha256"], check, manifest_sha256=info["manifestSHA256"]
@@ -114,21 +119,18 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
                 maximum_bytes=maximum_bytes,
                 companion=companion,
             )
-            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-            try:
-                descriptor = os.open(pending, flags)
-            except OSError as error:
-                raise ValueError("Source archive changed after writing") from error
-            stream = opened.enter_context(os.fdopen(descriptor, "rb", buffering=0))
-            initial = os.fstat(stream.fileno())
-            identity = _identity(initial)
-            if receipt.pop("stagedIdentity", None) != list(identity):
-                raise ValueError("Source archive changed after writing")
+            verified = opened.enter_context(
+                _open_verified_source_archive(
+                    pending,
+                    receipt,
+                    receipt.pop("stagedIdentity", None),
+                    changed="Source archive changed after writing",
+                )
+            )
             companion.verify()
             _require_pin_identity(workspace, source_manifest, receipt.pop("pinIdentity", None))
-            if _identity(pending.lstat()) != identity:
-                raise ValueError("Source archive changed while preparing offline sources")
-        yield receipt, stream, initial
+            verified.verify("Source archive changed while preparing offline sources")
+        yield receipt, verified.stream, verified.identity
 
 
 def main(argv=None):
