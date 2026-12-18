@@ -1034,27 +1034,24 @@ class LocalTests(unittest.TestCase):
         (source / "long-link").symlink_to(long_target)
         (source / "receipt.json").write_bytes(b"{}")
         file_digest = hashlib.sha256(b"{}").hexdigest()
+        trees = [
+            {
+                "root": str(source),
+                "prefix": "output",
+                "members": ["program", "current", "long-link", long_target],
+            },
+            {"root": str(source), "prefix": "", "members": ["receipt.json"]},
+        ]
+        files = [
+            {
+                "source": str(source / "receipt.json"),
+                "name": "private/manifest.json",
+                "sha256": file_digest,
+                "mode": 0o600,
+            }
+        ]
         with tempfile.TemporaryFile() as target:
-            receipt = local.write_tart_trees(
-                target,
-                [
-                    {
-                        "root": str(source),
-                        "prefix": "output",
-                        "members": ["program", "current", "long-link", long_target],
-                    },
-                    {"root": str(source), "prefix": "", "members": ["receipt.json"]},
-                ],
-                files=[
-                    {
-                        "source": str(source / "receipt.json"),
-                        "name": "private/manifest.json",
-                        "sha256": file_digest,
-                        "mode": 0o600,
-                    }
-                ],
-                include_members=True,
-            )
+            receipt = local.write_tart_trees(target, trees, files=files, include_members=True)
             target.seek(0)
             data = target.read()
         self.assertEqual(receipt["bytes"], len(data))
@@ -1110,6 +1107,73 @@ class LocalTests(unittest.TestCase):
                 "--read-tart-source-members-v1",
             ],
         )
+        with (
+            patch("subprocess.Popen", wraps=subprocess.Popen) as spawn,
+            local.write_tart_source_archive(trees, files=files) as (written, captured),
+        ):
+            self.assertEqual(
+                captured, {key: value for key, value in receipt.items() if key != "members"}
+            )
+            with written.open_verified() as stream:
+                self.assertEqual(stream.read(), data)
+            self.assertEqual(written.path.stat().st_mode & 0o777, 0o400)
+            members = local.read_tart_source_members(written)
+            self.assertEqual(members, receipt["members"])
+            members["output/program"]["offset"] = 0
+            self.assertEqual(local.read_tart_source_members(written), receipt["members"])
+        self.assertFalse(written.path.parent.exists())
+        self.assertEqual(
+            [call.args[0][1] for call in spawn.call_args_list],
+            ["--tart-extractor-protocol", "--write-tart-source-v1"],
+        )
+
+    def test_tart_source_writer_only_publishes_a_complete_archive_to_a_new_path(self):
+        directory = self.root.resolve() / "output"
+        directory.mkdir(mode=0o700)
+        destination = directory / "source.tar"
+        companion = local._archive_tool()
+        # An empty TAR still has two end blocks.
+        request = b'{"trees":[]}'
+        command = ["--write-tart-source-v1", destination]
+        with self.assertRaisesRegex(ValueError, "exceeds size limit"):
+            companion.run([*command, "512"], input=request, failure="Cannot write source")
+        self.assertEqual(list(directory.iterdir()), [])
+        companion.run([*command, "1024"], input=request, failure="Cannot write source")
+        original = destination.stat()
+        with self.assertRaisesRegex(ValueError, "File exists"):
+            companion.run([*command, "1024"], input=request, failure="Cannot write source")
+        self.assertTrue(os.path.samestat(original, destination.stat()))
+        self.assertEqual(destination.read_bytes(), bytes(1024))
+        self.assertEqual(list(directory.iterdir()), [destination])
+
+    def test_written_tart_source_rejects_replacement_before_admission(self):
+        run = local._ArchiveTool.run
+
+        def substitute(companion, arguments, **options):
+            result = run(companion, arguments, **options)
+            staged = arguments[1]
+            replacement = staged.with_name("replacement")
+            replacement.write_bytes(staged.read_bytes())
+            replacement.chmod(0o400)
+            replacement.replace(staged)
+            return result
+
+        with (
+            patch.object(local._ArchiveTool, "run", substitute),
+            self.assertRaisesRegex(ValueError, "changed after writing"),
+            local.write_tart_source_archive([]),
+        ):
+            self.fail("Replacement was offered to the caller")
+
+    def test_written_tart_source_rejects_changed_descriptor_before_reusing_members(self):
+        with local.write_tart_source_archive([]) as (source, _):
+            before = source.path.stat()
+            source.path.chmod(0o600)
+            source.path.write_bytes(b"!" + bytes(before.st_size - 1))
+            source.path.chmod(0o400)
+            os.utime(source.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, "changed after writing"):
+                local.read_tart_source_members(source)
 
     def test_staged_tart_archive_rejects_the_changed_companion_before_member_read(self):
         payload = self.root / "payload.tar"

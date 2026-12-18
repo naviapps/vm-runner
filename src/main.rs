@@ -182,6 +182,14 @@ fn workspace_limit(limit: &OsStr) -> Check<u64> {
         .ok_or("Invalid workspace size limit")?)
 }
 
+fn tart_tree_limit(limit: &OsStr) -> Check<u64> {
+    Ok(limit
+        .to_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|limit| *limit > 0)
+        .ok_or("Invalid tree TAR size limit")?)
+}
+
 const SNAPSHOT_USAGE: &str =
     "Usage: vm-runner-receipt snapshot-workspace WORKSPACE [--maximum-bytes BYTES]";
 
@@ -315,7 +323,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("46");
+            println!("47");
             return Ok(());
         }
         Some("--stage-artifact-transfer-v2") => {
@@ -473,17 +481,27 @@ fn run() -> Check<()> {
             let [limit] = args.as_slice() else {
                 return Err("--write-tart-trees-v1 requires MAXIMUM_BYTES".into());
             };
-            let limit = limit
-                .to_str()
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|limit| *limit > 0)
-                .ok_or("Invalid tree TAR size limit")?;
             let archive = archive::trees::write(
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),
-                limit,
+                tart_tree_limit(limit)?,
             )?;
             writeln!(io::stderr().lock(), "{}", serde_json::to_string(&archive)?)?;
+            return Ok(());
+        }
+        Some("--write-tart-source-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [output, limit] = args.as_slice() else {
+                return Err("--write-tart-source-v1 requires OUTPUT MAXIMUM_BYTES".into());
+            };
+            let receipt = archive::trees::write_sealed(
+                io::stdin().lock(),
+                Path::new(output),
+                tart_tree_limit(limit)?,
+            )?;
+            let mut output = BufWriter::new(io::stdout().lock());
+            serde_json::to_writer(&mut output, &receipt)?;
+            output.flush()?;
             return Ok(());
         }
         Some("--write-source-zip-v1") => {

@@ -1,12 +1,16 @@
 //! Write selected local files directly to a Tart source archive.
 
 use super::writer::TarWriter;
-use super::{Kind, MAXIMUM_BYTES, Paths, Result, SourceMember, exact_parts, open_root};
+use super::{
+    Kind, MAXIMUM_BYTES, Paths, Result, SourceMember, exact_parts, open_root, private_file,
+    staged_identity,
+};
 use crate::receipt::lower_hex;
-use rustix::fs::FileType;
+use rustix::fs::{FileType, Mode, fstat};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +51,14 @@ pub(crate) struct Archive {
     members: Option<Members>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct SealedArchive {
+    #[serde(flatten)]
+    archive: Archive,
+    #[serde(rename = "stagedIdentity")]
+    staged_identity: Value,
+}
+
 pub(super) type Members = BTreeMap<String, Member>;
 
 #[derive(Debug, Serialize)]
@@ -55,6 +67,32 @@ pub(super) enum Member {
     Directory,
     File { size: u64, offset: u64, mode: u32 },
     Symlink { target: String, destination: String },
+}
+
+#[derive(Default)]
+pub(super) struct MemberInventory {
+    members: Members,
+    bytes: u64,
+}
+
+impl MemberInventory {
+    pub(super) fn add(&mut self, path: String, member: Member) -> Result<()> {
+        // Include per-entry overhead so many tiny paths also count against the limit.
+        self.bytes += path.len() as u64 + 12;
+        if let Member::Symlink { target, .. } = &member {
+            self.bytes += target.len() as u64;
+        }
+        if self.bytes > MAXIMUM_BYTES {
+            return Err("Tart source TAR member inventory exceeds size limit".into());
+        }
+        self.members.insert(path, member);
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<Members> {
+        resolve_links(&mut self.members)?;
+        Ok(self.members)
+    }
 }
 
 fn link_destination(path: &str, members: &Members) -> Result<String> {
@@ -93,7 +131,7 @@ fn link_destination(path: &str, members: &Members) -> Result<String> {
     }
 }
 
-pub(super) fn resolve_links(members: &mut Members) -> Result<()> {
+fn resolve_links(members: &mut Members) -> Result<()> {
     let mut bytes = 0;
     let mut destinations = members
         .iter()
@@ -153,7 +191,7 @@ fn write_aliased_file(
     file: AliasedFile,
     paths: &mut Paths,
     archive: &mut TarWriter<impl Write>,
-    members: &mut Option<Members>,
+    members: &mut Option<MemberInventory>,
 ) -> Result<(String, String)> {
     let AliasedFile {
         source,
@@ -190,7 +228,7 @@ fn write_aliased_file(
         return Err("Tart source file SHA-256 does not match the expected digest".into());
     }
     if let Some(members) = members {
-        members.insert(name.clone(), entry);
+        members.add(name.clone(), entry)?;
     }
     Ok((name, digest))
 }
@@ -211,7 +249,7 @@ fn write_tree(
     tree: Tree,
     paths: &mut Paths,
     archive: &mut TarWriter<impl Write>,
-    inventory: &mut Option<Members>,
+    inventory: &mut Option<MemberInventory>,
 ) -> Result<BTreeMap<String, String>> {
     let Tree {
         root,
@@ -223,7 +261,7 @@ fn write_tree(
         paths.add(&prefix, true, Kind::Tar)?;
         archive.directory(&prefix, permission_bits(root.metadata()?.mode()))?;
         if let Some(inventory) = inventory {
-            inventory.insert(prefix.clone(), Member::Directory);
+            inventory.add(prefix.clone(), Member::Directory)?;
         }
     }
     members.sort_unstable();
@@ -264,23 +302,51 @@ fn write_tree(
             }
         };
         if let Some(inventory) = inventory {
-            inventory.insert(path, entry);
+            inventory.add(path, entry)?;
         }
     }
     Ok(states)
 }
 
-pub(crate) fn write(input: impl Read, output: impl Write, limit: u64) -> Result<Archive> {
+fn read_request(input: impl Read) -> Result<Request> {
     let mut inventory = Vec::new();
     input.take(MAXIMUM_BYTES + 1).read_to_end(&mut inventory)?;
     if inventory.len() as u64 > MAXIMUM_BYTES {
         return Err("Tart tree inventory exceeds size limit".into());
     }
-    let request: Request = serde_json::from_slice(&inventory)?;
-    drop(inventory);
+    Ok(serde_json::from_slice(&inventory)?)
+}
+
+pub(crate) fn write(input: impl Read, output: impl Write, limit: u64) -> Result<Archive> {
+    write_archive(read_request(input)?, output, limit)
+}
+
+pub(crate) fn write_sealed(
+    input: impl Read,
+    destination: &Path,
+    limit: u64,
+) -> Result<SealedArchive> {
+    let path_error = "Expected an absolute Tart source output file";
+    let parent = destination
+        .parent()
+        .filter(|path| path.is_absolute())
+        .ok_or(path_error)?;
+    let name = destination.file_name().ok_or(path_error)?;
+    let mut request = read_request(input)?;
+    request.include_members = true;
+    let (archive, file) = private_file::publish(parent, name, Mode::RUSR, "Tart source", |file| {
+        write_archive(request, BufWriter::new(file), limit)
+    })?;
+    Ok(SealedArchive {
+        archive,
+        staged_identity: staged_identity(&fstat(&file)?)?,
+    })
+}
+
+fn write_archive(request: Request, output: impl Write, limit: u64) -> Result<Archive> {
     let mut paths = Paths::default();
     let mut archive = TarWriter::new(output, limit);
-    let mut members = request.include_members.then(Members::new);
+    let mut members = request.include_members.then(MemberInventory::default);
     let trees = request
         .trees
         .into_iter()
@@ -291,9 +357,7 @@ pub(crate) fn write(input: impl Read, output: impl Write, limit: u64) -> Result<
         .into_iter()
         .map(|file| write_aliased_file(file, &mut paths, &mut archive, &mut members))
         .collect::<Result<_>>()?;
-    if let Some(members) = &mut members {
-        resolve_links(members)?;
-    }
+    let members = members.map(MemberInventory::finish).transpose()?;
     let (bytes, sha256) = archive.finish()?;
     Ok(Archive {
         bytes,

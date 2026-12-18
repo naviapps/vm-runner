@@ -1957,12 +1957,12 @@ class ParallelsTests(unittest.TestCase):
         directory, _ = self.native_artifact_transfer()
         metadata = json.dumps({"bytes": 1, "sha256": "a" * 64}).encode()
         self.vm.powershell = Mock(return_value=Mock(stdout=metadata))
-        old_helper.write_text("#!/bin/sh\nprintf '46\\n'\n")
+        old_helper.write_text("#!/bin/sh\nprintf '47\\n'\n")
         old_helper.chmod(0o700)
         with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(old_helper)):
             cache = set()
             _archive_tool(protocol_cache=cache)
-            old_helper.write_text("#!/bin/sh\nprintf '45\\n'\n")
+            old_helper.write_text("#!/bin/sh\nprintf '46\\n'\n")
             with self.assertRaisesRegex(ValueError, "incompatible archive protocol"):
                 self.vm.collect_artifacts(directory, destination, protocol_cache=cache)
         self.vm.powershell.assert_called_once()

@@ -15,7 +15,8 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .archive_tool import _archive_tool, _ArchiveTool
@@ -285,12 +286,23 @@ def _valid_tart_member(member, archive_size):
     return False
 
 
+@dataclass(frozen=True)
+class _WrittenTartSourceArchive(TartSourceArchive):
+    _writer_identity: tuple = field(kw_only=True, repr=False, compare=False)
+    _writer_members: dict = field(kw_only=True, repr=False, compare=False)
+
+
 def read_tart_source_members(source: TartSourceArchive) -> dict:
     """Index explicit members, file modes and ranges in a sealed, uncompressed source TAR."""
     if not isinstance(source, TartSourceArchive):
         raise ValueError("Tart source member validation requires a sealed TartSourceArchive")
     with source.open_verified() as stream:
         companion = source._companion or _archive_tool()
+        if isinstance(source, _WrittenTartSourceArchive):
+            companion.verify()
+            if _identity(os.fstat(stream.fileno())) != source._writer_identity:
+                raise ValueError("Tart source archive changed after writing")
+            return deepcopy(source._writer_members)
         result = companion.run(
             ["--read-tart-source-members-v1"],
             stdin=stream,
@@ -447,37 +459,73 @@ def write_tart_trees(output, trees, *, maximum_bytes=16 * 1024**3, files=(), inc
     target = os.fstat(descriptor)
     if not stat.S_ISREG(target.st_mode) or target.st_size or output.tell():
         raise ValueError("Tart archive output must be an empty ordinary file")
-    request = {"trees": trees}
-    files = list(files)
-    if files:
-        request["files"] = files
-    if include_members:
-        request["include_members"] = True
+    request = {"trees": trees, "files": list(files), "include_members": bool(include_members)}
     result = _archive_tool().run(
         ["--write-tart-trees-v1", str(maximum_bytes)],
         input=json.dumps(request, ensure_ascii=False).encode(),
         stdout=output,
         failure="Tart source archive creation failed",
     )
-    receipt = json.loads(result.stderr)
+    receipt = _tart_tree_receipt(result.stderr, request, maximum_bytes)
+    if receipt["bytes"] != os.fstat(descriptor).st_size:
+        raise ValueError("Invalid Tart source archive receipt")
+    return receipt
+
+
+@contextmanager
+def write_tart_source_archive(trees, *, maximum_bytes=16 * 1024**3, files=()):
+    """Capture trees into a private sealed TAR and yield its source handle and writer receipt."""
+    request = {"trees": trees, "files": list(files), "include_members": True}
+    with tempfile.TemporaryDirectory(prefix="tart-source-") as temporary:
+        staged = Path(temporary).resolve(strict=True) / "source.tar"
+        companion = _archive_tool()
+        result = companion.run(
+            ["--write-tart-source-v1", staged, str(maximum_bytes)],
+            input=json.dumps(request, ensure_ascii=False).encode(),
+            failure="Tart source archive creation failed",
+        )
+        receipt = _tart_tree_receipt(result.stdout, request, maximum_bytes)
+        identity = receipt.pop("stagedIdentity", None)
+        if not isinstance(identity, list) or any(type(value) is not int for value in identity):
+            raise ValueError("Invalid Tart source archive receipt")
+        archive = _WrittenTartSourceArchive(
+            staged,
+            receipt["sha256"],
+            _companion=companion,
+            _writer_identity=tuple(identity),
+            _writer_members=receipt.pop("members"),
+        )
+        with archive.open_verified() as stream:
+            if receipt["bytes"] != archive.size or archive._writer_identity != _identity(
+                os.fstat(stream.fileno())
+            ):
+                raise ValueError("Tart source archive changed after writing")
+        yield archive, receipt
+
+
+def _tart_tree_receipt(reply, request, maximum_bytes):
+    invalid = "Invalid Tart source archive receipt"
+    try:
+        receipt = json.loads(reply)
+    except ValueError as error:
+        raise ValueError(invalid) from error
     if (
         not isinstance(receipt, dict)
         or type(size := receipt.get("bytes")) is not int
         or not 0 < size <= maximum_bytes
-        or size != os.fstat(descriptor).st_size
         or not isinstance(digest := receipt.get("sha256"), str)
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
         or not isinstance(states := receipt.get("trees"), list)
-        or len(states) != len(trees)
+        or len(states) != len(request["trees"])
         or any(not isinstance(state, dict) for state in states)
-        or receipt.get("files", {}) != {file["name"]: file["sha256"] for file in files}
-        or include_members
+        or receipt.get("files", {}) != {file["name"]: file["sha256"] for file in request["files"]}
+        or request["include_members"]
         and (
             not isinstance(members := receipt.get("members"), dict)
             or not all(_valid_tart_member(member, size) for member in members.values())
         )
     ):
-        raise ValueError("Invalid Tart source archive receipt")
+        raise ValueError(invalid)
     receipt.setdefault("files", {})
     return receipt
 

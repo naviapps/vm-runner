@@ -1,6 +1,6 @@
 //! Stage and inspect the raw TAR used for a sealed Tart source upload.
 
-use super::trees::{Member, Members, resolve_links, validate_link_target};
+use super::trees::{Member, MemberInventory, Members, validate_link_target};
 use super::{
     Kind, MAXIMUM_BYTES, Paths, Result, capture_file, file_identity, private_file, staged_identity,
 };
@@ -243,10 +243,9 @@ fn scan(mut input: BufReader<&File>, bytes: u64) -> Result<Members> {
         return Err("Tart sources require a complete uncompressed TAR".into());
     }
     let mut paths = Paths::default();
-    let mut members = Members::new();
+    let mut members = MemberInventory::default();
     let mut extensions = Extensions::default();
     let mut offset = 0;
-    let mut inventory_bytes = 0;
     loop {
         if bytes - offset < BLOCK {
             return Err("Missing Tart source TAR end marker".into());
@@ -285,16 +284,8 @@ fn scan(mut input: BufReader<&File>, bytes: u64) -> Result<Members> {
         } else {
             let (path, member) =
                 std::mem::take(&mut extensions).member(header, kind, size, offset)?;
-            // Include per-entry overhead so many tiny paths also count against the limit.
-            inventory_bytes += path.len() as u64 + 12;
-            if let Member::Symlink { target, .. } = &member {
-                inventory_bytes += target.len() as u64;
-            }
-            if inventory_bytes > MAXIMUM_BYTES {
-                return Err("Tart source TAR member inventory exceeds size limit".into());
-            }
             paths.add(&path, matches!(member, Member::Directory), Kind::Tar)?;
-            members.insert(path, member);
+            members.add(path, member)?;
             if size != 0 {
                 // Keep the buffered bytes when the next header is nearby.
                 input.seek_relative(i64::try_from(size)?)?;
@@ -307,8 +298,7 @@ fn scan(mut input: BufReader<&File>, bytes: u64) -> Result<Members> {
         )?;
         offset = end + padding;
     }
-    resolve_links(&mut members)?;
-    Ok(members)
+    members.finish()
 }
 
 pub(crate) fn read(mut input: File) -> Result<impl serde::Serialize> {
