@@ -1084,7 +1084,7 @@ class LocalTests(unittest.TestCase):
     def test_tart_reader_resolves_pax_names_and_reads_exact_ranges(self):
         payload = self.root / "payload.tar"
         name = '説明 "report"'
-        data = b"file contents"
+        data = b"file contents" * 8192
         with tarfile.open(payload, "w") as archive:
             directory = tarfile.TarInfo("reports")
             directory.type = tarfile.DIRTYPE

@@ -4,7 +4,7 @@ use super::trees::{Member, Members, resolve_links, validate_link_target};
 use super::{Kind, MAXIMUM_BYTES, Paths, Result, file_identity};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek};
 use std::str;
 use tar::Header;
 
@@ -195,7 +195,7 @@ impl Extensions {
     }
 }
 
-fn scan(mut input: impl Read + Seek, bytes: u64) -> Result<Members> {
+fn scan(mut input: BufReader<&File>, bytes: u64) -> Result<Members> {
     if !bytes.is_multiple_of(BLOCK) || bytes < BLOCK * 2 {
         return Err("Tart sources require a complete uncompressed TAR".into());
     }
@@ -253,7 +253,8 @@ fn scan(mut input: impl Read + Seek, bytes: u64) -> Result<Members> {
             paths.add(&path, matches!(member, Member::Directory), Kind::Tar)?;
             members.insert(path, member);
             if size != 0 {
-                input.seek(SeekFrom::Start(end))?;
+                // Keep the buffered bytes when the next header is nearby.
+                input.seek_relative(i64::try_from(size)?)?;
             }
         }
         require_zeros(
@@ -273,7 +274,7 @@ pub(crate) fn read(mut input: File) -> Result<impl serde::Serialize> {
         return Err("Tart source TAR must be an ordinary file".into());
     }
     input.rewind()?;
-    let members = scan(&mut input, before.len())?;
+    let members = scan(BufReader::new(&input), before.len())?;
     if file_identity(&input.metadata()?) != file_identity(&before) {
         return Err("Tart source TAR changed during validation".into());
     }
