@@ -9,6 +9,7 @@ use super::{
     Kind, MAXIMUM_ZIP_ENTRIES, Paths, Result, SourceMember, case_fold, exact_parts, hex_digest,
     open_root,
 };
+use crate::archive_policy::windows_source_record;
 use rustix::fs::{AtFlags, Dir, FileType, statat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -24,11 +25,6 @@ use std::path::Path;
 
 const SELECTION_LIMIT: usize = 16 * 1024 * 1024;
 const SELECTION_NAME: &str = ".vm-runner-source-files.json";
-const WINDOWS_RESERVED_ROOTS: &[&str] = &[
-    "lease.json",
-    ".source-upload.json",
-    ".source-upload.json.pending",
-];
 
 #[derive(Serialize, PartialEq, Eq)]
 struct CapturedMember {
@@ -808,13 +804,7 @@ fn write(
         let mut parts = source_parts(name)?;
         paths.add_parts(name, parts.clone(), false, kind)?;
         expanded = expanded.saturating_add(record.member.bytes);
-        if kind == Kind::Zip
-            && parts.next().is_some_and(|part| {
-                WINDOWS_RESERVED_ROOTS
-                    .iter()
-                    .any(|root| case_fold(part.chars()).eq(root.chars()))
-            })
-        {
+        if kind == Kind::Zip && parts.next().is_some_and(windows_source_record) {
             return Err("Source archive collides with a workspace ownership record".into());
         }
     }

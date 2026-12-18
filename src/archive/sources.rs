@@ -9,7 +9,8 @@ use super::writer::ZipWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file,
     capture_pins, file_identity, hex_digest, invalid_source_zip, new_private_file, open_directory,
-    open_member, regular_zip_member, stat_identity, supported_zip_compression, visit_windows_zip,
+    open_member, regular_zip_member, staged_identity, stat_identity, supported_zip_compression,
+    visit_windows_zip,
 };
 use crate::receipt::lower_hex;
 use crate::source_git_pack::{self, BRANCH_REF};
@@ -80,19 +81,6 @@ fn require_directory_identity(path: &Path, directory: &File) -> Result<()> {
         return Err("Source staging directory changed during Git verification".into());
     }
     Ok(())
-}
-
-fn staged_identity(metadata: &Stat) -> Result<Value> {
-    let nanoseconds =
-        |seconds: i128, fraction: i128| i64::try_from(seconds * 1_000_000_000 + fraction);
-    Ok(json!([
-        metadata.st_dev,
-        metadata.st_ino,
-        metadata.st_mode,
-        metadata.st_size,
-        nanoseconds(metadata.st_mtime.into(), metadata.st_mtime_nsec.into())?,
-        nanoseconds(metadata.st_ctime.into(), metadata.st_ctime_nsec.into())?,
-    ]))
 }
 
 struct SourceZip {

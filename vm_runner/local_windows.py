@@ -37,7 +37,6 @@ from .parallels import (
 from .sources import _require_source_identity, _upload_remaining
 from .state import _private_file, state_directory
 from .vm import DEFAULT_JOB_TIMEOUT
-from .windows_guest_files import SOURCE_RECORDS
 from .workspace_source import _identity
 
 REQUIRED_GUEST_PATHS = ("python", "work_root", "workspace_root")
@@ -109,7 +108,7 @@ def _source_snapshot(payload, *, deadline):
                 companion,
                 label="Source archive",
                 timeout=_upload_remaining(deadline),
-                options=["--source-zip", *sorted(SOURCE_RECORDS)],
+                options=["--source-zip"],
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("Source archive preflight exceeded its deadline") from None
@@ -136,14 +135,13 @@ def _source_guard(path, stream):
     return initial, check
 
 
-def _prepare_source_zip(stream, size, read_members):
+def _prepare_source_zip(path, stream, read_members):
     try:
         result = _archive_tool().run(
             [
-                "--prepare-source-zip-v1",
+                "--prepare-owned-source-zip-v1",
+                path,
                 str(MAXIMUM_BYTES),
-                *sorted(SOURCE_RECORDS),
-                "--",
                 *read_members,
             ],
             stdin=stream,
@@ -152,8 +150,7 @@ def _prepare_source_zip(stream, size, read_members):
         )
     except subprocess.TimeoutExpired:
         raise TimeoutError("Source archive preflight exceeded its deadline") from None
-    finally:
-        stream.seek(0)
+    stream.seek(0)
     invalid = "Invalid prepared source ZIP receipt"
     try:
         receipt = json.loads(result.stderr)
@@ -161,8 +158,8 @@ def _prepare_source_zip(stream, size, read_members):
         raise ValueError(invalid) from error
     if (
         not isinstance(receipt, dict)
-        or type(receipt.get("bytes")) is not int
-        or receipt["bytes"] != size
+        or type(size := receipt.get("bytes")) is not int
+        or not 0 < size <= MAXIMUM_BYTES
         or not isinstance(digest := receipt.get("sha256"), str)
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
         or not isinstance(sizes := receipt.get("sizes"), list)
@@ -170,6 +167,10 @@ def _prepare_source_zip(stream, size, read_members):
         or any(type(value) is not int or value < 0 for value in sizes)
         or sum(sizes) != len(result.stdout)
         or len(result.stdout) > MAXIMUM_SELECTED_ZIP_BYTES
+        or not isinstance(identity := receipt.get("stagedIdentity"), list)
+        or len(identity) != 6
+        or any(type(value) is not int for value in identity)
+        or identity[3] != size
     ):
         raise ValueError(invalid)
     members = {}
@@ -177,7 +178,15 @@ def _prepare_source_zip(stream, size, read_members):
     for name, length in zip(read_members, sizes, strict=True):
         members[name] = result.stdout[offset : offset + length]
         offset += length
-    return members, digest
+    check = partial(
+        _require_source_identity,
+        stream,
+        tuple(identity),
+        "Owned Windows source archive changed after opening",
+        path=path,
+    )
+    check()
+    return members, _ValidatedSource(stream, size, digest, check)
 
 
 @contextmanager
@@ -194,9 +203,7 @@ def prepare_owned_source_archive(payload, *, read_members=()):
     read_members = tuple(islice(read_members, MAXIMUM_SELECTED_ZIP_NAMES + 1))
     if len(read_members) > MAXIMUM_SELECTED_ZIP_NAMES:
         raise ValueError("Source ZIP member selection exceeds size limit")
-    if any(not isinstance(name, str) or "\0" in name for name in read_members) or len(
-        set(read_members)
-    ) != len(read_members):
+    if any(not isinstance(name, str) or "\0" in name for name in read_members):
         raise ValueError("Select distinct source ZIP files by exact path")
     if sum(len(name.encode()) for name in read_members) > MAXIMUM_SELECTED_ZIP_NAME_BYTES:
         raise ValueError("Source ZIP member selection exceeds size limit")
@@ -206,11 +213,7 @@ def prepare_owned_source_archive(payload, *, read_members=()):
         state_directory(None, path.parent, owned=True, private=True) as (directory, _),
         os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream,
     ):
-        initial, check = _source_guard(path, stream)
-        size = initial.st_size
-        members, digest = _prepare_source_zip(stream, size, read_members)
-        check()
-        yield members, _ValidatedSource(stream, size, digest, check)
+        yield _prepare_source_zip(path, stream, read_members)
 
 
 def validate(host, profile):

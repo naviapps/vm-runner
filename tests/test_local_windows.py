@@ -321,6 +321,78 @@ class WindowsSessionTests(unittest.TestCase):
         self.assertNotIn("sourceArchive", self.receipt)
         self.vm.powershell.assert_not_called()
 
+    def test_owned_source_archive_binds_the_companion_receipt_to_the_retained_descriptor(self):
+        self.payload.chmod(0o600)
+        original_run = local._ArchiveTool.run
+
+        def replace_after_preflight(tool, arguments, **options):
+            result = original_run(tool, arguments, **options)
+            replacement = self.root / "replacement.zip"
+            replacement.write_bytes(self.payload.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(self.payload)
+            return result
+
+        with (
+            patch.object(local._ArchiveTool, "run", replace_after_preflight),
+            self.assertRaisesRegex(ValueError, "source archive changed"),
+            local_windows.prepare_owned_source_archive(self.payload),
+        ):
+            self.fail("A different file passed the companion handoff")
+        self.assertNotIn("sourceArchive", self.receipt)
+        self.vm.powershell.assert_not_called()
+
+    def test_owned_source_archive_requires_a_private_parent_and_a_single_regular_file(self):
+        shared = self.root / "shared"
+        shared.mkdir(mode=0o755)
+        shared_zip = shared / self.payload.name
+        write_zip(shared_zip)
+        shared_zip.chmod(0o600)
+        self.payload.chmod(0o600)
+        alias = self.root / "alias.zip"
+        alias.hardlink_to(self.payload)
+        fifo = self.root / "fifo.zip"
+        os.mkfifo(fifo, mode=0o600)
+        for path, diagnostic in (
+            (shared_zip, "Unsafe state directory"),
+            (alias, "private regular"),
+            (fifo, "private regular"),
+        ):
+            with (
+                self.subTest(path=path.name),
+                self.assertRaisesRegex(ValueError, diagnostic),
+                local_windows.prepare_owned_source_archive(path),
+            ):
+                self.fail("A source with unsafe ownership or file type passed admission")
+        self.vm.powershell.assert_not_called()
+
+    def test_owned_source_companion_checks_its_path_and_descriptor(self):
+        self.payload.chmod(0o600)
+        other_directory = self.root / "other"
+        other_directory.mkdir(mode=0o755)
+        other = other_directory / "copy.zip"
+        other.write_bytes(self.payload.read_bytes())
+        other.chmod(0o600)
+        for path, diagnostic in (
+            (other, "Unsafe state directory"),
+            (self.payload, "source archive changed"),
+        ):
+            with self.subTest(path=path.name), other.open("rb") as descriptor:
+                result = subprocess.run(
+                    [
+                        receipt_binary(),
+                        "--prepare-owned-source-zip-v1",
+                        path,
+                        str(self.payload.stat().st_size),
+                    ],
+                    stdin=descriptor,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(diagnostic, result.stderr.decode())
+
     def test_owned_source_archive_rejects_same_inode_edits_during_upload(self):
         self.payload.chmod(0o600)
 

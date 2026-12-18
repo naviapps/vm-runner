@@ -11,25 +11,20 @@ use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 use zip::ZipArchive;
 
-pub(super) fn extract_members(input: File, destination: &Path, reserved: &[String]) -> Check<()> {
+pub(super) fn extract_members(input: File, destination: &Path) -> Check<()> {
     let mut archive = ZipArchive::new(BufReader::new(input)).map_err(invalid_source_zip)?;
     let mut members = Vec::new();
-    visit_source_zip(
-        &mut archive,
-        MAXIMUM_BYTES,
-        reserved,
-        |index, name, directory, _| {
-            let mut target = destination.to_path_buf();
-            target.extend(name.split('/'));
-            match fs::symlink_metadata(target) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-                Ok(_) => return Err("Source archive would replace workspace data".into()),
-            }
-            members.push((index, name.to_owned(), directory));
-            Ok(())
-        },
-    )?;
+    visit_source_zip(&mut archive, MAXIMUM_BYTES, |index, name, directory, _| {
+        let mut target = destination.to_path_buf();
+        target.extend(name.split('/'));
+        match fs::symlink_metadata(target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err("Source archive would replace workspace data".into()),
+        }
+        members.push((index, name.to_owned(), directory));
+        Ok(())
+    })?;
 
     let mut created = HashSet::new();
     for (index, name, directory) in members {
@@ -101,7 +96,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("payload.zip");
         let workspace = directory.path().join("workspace");
-        let reserved = ["lease.json".to_owned()];
         fs::create_dir(&workspace).unwrap();
         fs::write(workspace.join("lease.json"), b"owner").unwrap();
         let archive = fixture(&[
@@ -109,12 +103,7 @@ mod tests {
             ("one/other.bin", b"stored"),
         ]);
         fs::write(&source, archive).unwrap();
-        extract_members(
-            File::open(source).unwrap(),
-            &verbatim(&workspace).unwrap(),
-            &reserved,
-        )
-        .unwrap();
+        extract_members(File::open(source).unwrap(), &verbatim(&workspace).unwrap()).unwrap();
         assert_eq!(
             fs::read(workspace.join("one/nested.txt")).unwrap(),
             b"some text"
@@ -132,7 +121,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("payload.zip");
         let workspace = directory.path().join("workspace");
-        let reserved = ["lease.json".to_owned()];
         fs::create_dir(&workspace).unwrap();
         fs::write(workspace.join("lease.json"), b"owner").unwrap();
         fs::create_dir(workspace.join("existing")).unwrap();
@@ -144,14 +132,10 @@ mod tests {
             let archive = fixture(&[("new.txt", b"some text"), (member, b"replacement")]);
             fs::write(&source, archive).unwrap();
             assert!(
-                extract_members(
-                    File::open(&source).unwrap(),
-                    &verbatim(&workspace).unwrap(),
-                    &reserved,
-                )
-                .unwrap_err()
-                .to_string()
-                .contains(error)
+                extract_members(File::open(&source).unwrap(), &verbatim(&workspace).unwrap())
+                    .unwrap_err()
+                    .to_string()
+                    .contains(error)
             );
             assert!(!workspace.join("new.txt").exists());
             assert!(!workspace.join("empty").exists());
@@ -177,12 +161,7 @@ mod tests {
         archive[start] ^= 1;
         fs::write(&source, archive).unwrap();
         assert!(
-            extract_members(
-                File::open(source).unwrap(),
-                &verbatim(&workspace).unwrap(),
-                &[]
-            )
-            .is_err()
+            extract_members(File::open(source).unwrap(), &verbatim(&workspace).unwrap()).is_err()
         );
     }
 }

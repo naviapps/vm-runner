@@ -106,10 +106,7 @@ mod windows {
                     if action == "extracted" {
                         return upload.state();
                     }
-                    let reserved = windows_source_upload::RESERVED_ROOTS.map(str::to_owned);
-                    upload.extract(|archive, workspace| {
-                        windows_source_zip::extract_members(archive, workspace, &reserved)
-                    })
+                    upload.extract(windows_source_zip::extract_members)
                 }
                 _ => Err("Unknown source upload action".into()),
             };

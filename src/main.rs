@@ -308,7 +308,7 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("38");
+            println!("39");
             return Ok(());
         }
         Some("--verify-artifact-transfer-v1") => {
@@ -423,18 +423,9 @@ fn run() -> Check<()> {
                     output.flush()?;
                     input
                 }
-                [mode, reserved @ ..] if mode == "--source-zip" => {
-                    let reserved = reserved
-                        .iter()
-                        .map(|name| {
-                            name.to_str()
-                                .filter(|name| !name.starts_with("--"))
-                                .map(str::to_owned)
-                                .ok_or("Expected a UTF-8 reserved ZIP root after --source-zip")
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                [mode] if mode == "--source-zip" => {
                     let snapshot = File::from(rustix::io::dup(io::stdout())?);
-                    archive::capture_source_zip(Path::new(path), limit, &reserved, snapshot)?
+                    archive::windows_source::capture(Path::new(path), limit, snapshot)?
                 }
                 [mode, os_major] if mode == "--tart-helper" => {
                     let os_major = os_major
@@ -534,28 +525,29 @@ fn run() -> Check<()> {
             output.flush()?;
             return Ok(());
         }
-        Some("--prepare-source-zip-v1") => {
-            let mut arguments = arguments.skip(1);
-            let maximum_bytes = arguments
-                .next()
-                .and_then(|value| value.to_str()?.parse().ok())
+        Some("--prepare-owned-source-zip-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [path, limit, names @ ..] = args.as_slice() else {
+                return Err(
+                    "--prepare-owned-source-zip-v1 requires PATH MAXIMUM_BYTES [MEMBER ...]".into(),
+                );
+            };
+            let maximum_bytes = limit
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .filter(|&limit| limit > 0)
                 .ok_or("Invalid source ZIP size limit")?;
-            let names = arguments
-                .map(|name| {
-                    name.into_string()
-                        .map_err(|_| "Windows ZIP name is not UTF-8")
-                })
+            let names = names
+                .iter()
+                .map(|name| name.to_str().ok_or("Windows ZIP name is not UTF-8"))
                 .collect::<Result<Vec<_>, _>>()?;
             let input = File::from(rustix::io::dup(io::stdin())?);
-            let delimiter = names.iter().position(|name| name == "--").ok_or(
-                "--prepare-source-zip-v1 requires MAXIMUM_BYTES [RESERVED_ROOT ...] -- [MEMBER ...]",
-            )?;
             let mut output = BufWriter::new(io::stdout().lock());
-            let receipt = archive::prepare_source_zip(
+            let receipt = archive::windows_source::prepare_owned(
+                Path::new(path),
                 input,
                 maximum_bytes,
-                &names[..delimiter],
-                &names[delimiter + 1..],
+                &names,
                 &mut output,
             )?;
             output.flush()?;

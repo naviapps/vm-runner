@@ -1,6 +1,7 @@
 //! Store and acknowledge a leased Windows source upload.
 
 use crate::Check;
+use crate::archive_policy::{LEASE_NAME, UPLOAD_PENDING, UPLOAD_RECORD};
 use crate::archive_writer::MAXIMUM_BYTES;
 use crate::digest::{DigestReader, hex_digest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -11,13 +12,8 @@ use std::path::{Path, PathBuf};
 
 const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const RECORD_BYTES: u64 = 16 * 1024;
-const LEASE_NAME: &str = "lease.json";
 const ARCHIVE_NAME: &str = "payload.zip";
 const EXTRACTION_CLAIM: &str = ".source-extract.json";
-const UPLOAD_RECORD: &str = ".source-upload.json";
-const UPLOAD_PENDING: &str = ".source-upload.json.pending";
-#[cfg(windows)]
-pub(super) const RESERVED_ROOTS: [&str; 3] = [LEASE_NAME, UPLOAD_RECORD, UPLOAD_PENDING];
 
 pub(super) const COMPLETE: u8 = 0;
 pub(super) const NOT_STARTED: u8 = 75;

@@ -79,12 +79,13 @@ recorded checksum before restoring the pinned packs. Before the VM boots, the
 hosted Windows ZIP writer enforces the same 16 KiB manifest limit as offline
 verification.
 
-For a caller-owned local ZIP, `prepare_owned_source_archive` uses the same open
-private file for validation, SHA-256 and upload. It can read up to 64 exact
-archive-relative paths supplied in `read_members`, with at most 16 KiB of UTF-8
-path names in total. Selected members must be regular Stored or Deflated files.
-The Rust companion checks their declared lengths and checksums before returning
-up to 4 MiB of combined member bytes.
+For a caller-owned local ZIP, `prepare_owned_source_archive` passes the open
+file to the Rust companion. The companion checks that the private directory still
+names that same single-link file, validates the ZIP, and hashes its exact bytes.
+The caller holds the validated file open through upload. `read_members` accepts
+up to 64 exact archive-relative paths and 16 KiB of UTF-8 path names. The
+companion checks the lengths and checksums of the selected regular Stored or
+Deflated files and returns up to 4 MiB of combined member bytes.
 
 Workspace initialization permits at most three creation submissions. After
 exit 255, read-only inspection can acknowledge a complete empty workspace or

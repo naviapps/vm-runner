@@ -6,9 +6,6 @@ import stat
 from pathlib import Path
 
 LEASE_RECORD = "lease.json"
-SOURCE_UPLOAD_RECORD = ".source-upload.json"
-SOURCE_UPLOAD_PENDING = SOURCE_UPLOAD_RECORD + ".pending"
-SOURCE_RECORDS = frozenset({LEASE_RECORD, SOURCE_UPLOAD_RECORD, SOURCE_UPLOAD_PENDING})
 MAXIMUM_RECORD_BYTES = 16384
 
 

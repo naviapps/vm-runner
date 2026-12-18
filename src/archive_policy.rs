@@ -8,6 +8,15 @@ use unicode_normalization::UnicodeNormalization;
 use zip::{CompressionMethod, ZipArchive};
 
 pub(crate) const MAXIMUM_ZIP_ENTRIES: usize = 100_000;
+pub(crate) const LEASE_NAME: &str = "lease.json";
+pub(crate) const UPLOAD_RECORD: &str = ".source-upload.json";
+pub(crate) const UPLOAD_PENDING: &str = ".source-upload.json.pending";
+
+pub(crate) fn windows_source_record(name: &str) -> bool {
+    [LEASE_NAME, UPLOAD_RECORD, UPLOAD_PENDING]
+        .into_iter()
+        .any(|record| case_fold(name.chars()).eq(record.chars()))
+}
 
 pub(crate) fn exact_parts(name: &str) -> Check<impl Iterator<Item = &str> + Clone> {
     let parts = name.split('/');
@@ -192,7 +201,6 @@ pub(crate) fn regular_zip_member(
 pub(crate) fn visit_source_zip<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     maximum_bytes: u64,
-    reserved: &[String],
     mut visit: impl FnMut(usize, &str, bool, &zip::read::ZipFile<'_, R>) -> Check<()>,
 ) -> Check<()> {
     visit_windows_zip(
@@ -207,10 +215,7 @@ pub(crate) fn visit_source_zip<R: Read + Seek>(
                 .split('/')
                 .next()
                 .expect("validated relative member path");
-            if reserved
-                .iter()
-                .any(|reserved| case_fold(root.chars()).eq(reserved.chars()))
-            {
+            if windows_source_record(root) {
                 return Err("Source archive collides with a workspace ownership record".into());
             }
             visit(index, name, directory, entry)
