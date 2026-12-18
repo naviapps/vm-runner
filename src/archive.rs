@@ -343,11 +343,11 @@ pub(super) fn validate_tart_paths(input: impl Read) -> Result<()> {
 
 fn read_tar<'a, R: Read + 'a>(
     entries: io::Result<tar::Entries<'a, R>>,
-    expected_root: Option<&str>,
-    mut consume: impl FnMut(&str, &mut tar::Entry<'_, R>) -> Result<()>,
-) -> Result<bool> {
+    mut collection: Option<(&str, u64)>,
+    mut consume: impl FnMut(&str, bool, &mut tar::Entry<'_, R>) -> Result<()>,
+) -> Result<()> {
     let invalid = |error| Kind::Tar.invalid_archive(error);
-    let mut root = expected_root.map(str::to_owned);
+    let mut root = collection.map(|(root, _)| root.to_owned());
     let mut seen = false;
     let mut paths = Paths::default();
     for entry in entries.map_err(invalid)? {
@@ -406,18 +406,26 @@ fn read_tar<'a, R: Read + 'a>(
             return Err("Retained Tart archive root must be a directory".into());
         }
         paths.add_parts(name, parts, directory, Kind::Tar)?;
-        consume(name, &mut entry)?;
+        if let Some((_, remaining)) = &mut collection {
+            *remaining = remaining
+                .checked_sub(size)
+                .ok_or("Expanded guest artifacts exceed size limit")?;
+        }
+        consume(name, directory, &mut entry)?;
         seen = true;
     }
-    Ok(seen)
+    if collection.is_some() && !seen {
+        return Err("Guest artifact root must be a directory".into());
+    }
+    Ok(())
 }
 
 fn tar_member_digests(reader: impl Read, requested: &HashSet<&str>) -> Result<Digests> {
     let mut archive = tar::Archive::new(reader);
     let mut found = Digests::new();
-    read_tar(archive.entries(), None, |name, entry| {
+    read_tar(archive.entries(), None, |name, directory, entry| {
         if requested.contains(name) {
-            if entry.header().entry_type().is_dir() {
+            if directory {
                 return Err("Expected a regular Tart artifact member".into());
             }
             let size = entry.size();
@@ -479,13 +487,9 @@ pub(super) fn archive_tart_artifacts(
     }
     let mut zip = ZipWriter::new(output, limit, "Guest artifact ZIP exceeds size limit");
     let mut archive = tar::Archive::new(&mut input);
-    let mut remaining = limit;
-    let seen = read_tar(archive.entries(), Some("artifacts"), |name, entry| {
-        let size = entry.size();
-        remaining = remaining
-            .checked_sub(size)
-            .ok_or("Expanded guest artifacts exceed size limit")?;
-        if entry.header().entry_type().is_dir() {
+    let collection = Some(("artifacts", limit));
+    read_tar(archive.entries(), collection, |name, directory, entry| {
+        if directory {
             zip.directory(name, 0o755)?;
         } else {
             let mode = if entry.header().mode()? & 0o100 != 0 {
@@ -493,15 +497,13 @@ pub(super) fn archive_tart_artifacts(
             } else {
                 0o644
             };
+            let size = entry.size();
             if zip.file(name, mode, entry)? != size {
                 return Err("Guest artifact TAR member is truncated".into());
             }
         }
         Ok(())
     })?;
-    if !seen {
-        return Err("Guest artifact root must be a directory".into());
-    }
     loop {
         let bytes = input.fill_buf()?;
         if bytes.is_empty() {
@@ -523,15 +525,9 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
     let stage = open_directory(staging)?;
     mkdirat(&stage, root, Mode::RWXU)?;
     let root_directory: File = openat(&stage, root, DIRECTORY_FLAGS, Mode::empty())?.into();
-    let mut expanded = 0u64;
     let mut archive = tar::Archive::new(input);
-    let seen = read_tar(archive.entries(), Some(root), |name, entry| {
-        let size = entry.size();
-        expanded = expanded
-            .checked_add(size)
-            .filter(|total| *total <= limit)
-            .ok_or("Expanded guest artifacts exceed size limit")?;
-        let directory = entry.header().entry_type().is_dir();
+    let collection = Some((root, limit));
+    read_tar(archive.entries(), collection, |name, directory, entry| {
         let mut parent = root_directory.try_clone()?;
         let mut portions = name.split('/').skip(1).peekable();
         while let Some(part) = portions.next() {
@@ -550,16 +546,13 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
             };
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
             let mut output: File = openat(&parent, part, flags, mode)?.into();
+            let size = entry.size();
             if io::copy(entry, &mut output)? != size {
                 return Err("Guest artifact TAR member is truncated".into());
             }
         }
         Ok(())
-    })?;
-    if !seen {
-        return Err("Guest artifact root must be a directory".into());
-    }
-    Ok(())
+    })
 }
 
 fn validate_source_zip(file: File, maximum_bytes: u64, reserved: &[String]) -> Result<()> {
