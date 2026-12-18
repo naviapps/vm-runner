@@ -208,7 +208,7 @@ def main(argv=None):
         parser.error("RUN_ID must be a positive integer")
     try:
         config = load(args.config)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except OSError, ValueError, TypeError, KeyError, AttributeError:
         parser.error("Cannot read a valid controller configuration")
     if not config["repositories"].get(args.repository, {}).get("enabled"):
         parser.error("Repository is not enabled in the supplied controller configuration")
@@ -222,7 +222,7 @@ def main(argv=None):
             file=sys.stderr,
         )
         return 1
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+    except OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError:
         print(
             "Queue diagnosis failed: could not verify GitHub identity or read a valid snapshot",
             file=sys.stderr,

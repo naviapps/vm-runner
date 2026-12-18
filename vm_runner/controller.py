@@ -294,7 +294,7 @@ def _recover_terminal_windows_job(config, github, expected, vm, directory):
             return
     except InterruptedError:
         raise
-    except (RuntimeError, OSError, ValueError):
+    except RuntimeError, OSError, ValueError:
         # Optional evidence must not block recovery of a known VM and runner.
         return
 

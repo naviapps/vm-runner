@@ -1378,7 +1378,7 @@ class Parallels:
             except subprocess.CalledProcessError as error:
                 attempt.update(outcome="exit", exitStatus=error.returncode)
                 raise
-            except (ExecutionInterrupted, InterruptedError, KeyboardInterrupt):
+            except ExecutionInterrupted, InterruptedError, KeyboardInterrupt:
                 attempt["outcome"] = "interrupted"
                 raise
             except OSError:

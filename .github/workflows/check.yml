@@ -23,8 +23,8 @@ jobs:
           version: "2026.11.14"
           cache: false
           add_shims_to_path: false
-      - name: Check source and install the same wheel on both Python versions
-        run: mise run check-supported-python
+      - name: Check source and installed CLI
+        run: mise run check
   windows-helper:
     name: Check the Windows ARM64 helper
     runs-on: windows-11-arm

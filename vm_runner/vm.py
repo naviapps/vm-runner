@@ -576,7 +576,7 @@ class TartVM:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-            except (subprocess.SubprocessError, OSError):
+            except subprocess.SubprocessError, OSError:
                 remaining = deadline - self.runtime.monotonic()
                 if remaining > 0:
                     self.runtime.sleep(min(2, remaining))
@@ -696,7 +696,7 @@ class TartVM:
                     stderr=self.log,
                     timeout=30,
                 )
-            except (subprocess.SubprocessError, OSError):
+            except subprocess.SubprocessError, OSError:
                 # Shutdown may close the agent before its response arrives.
                 # Only observed clean VM termination permits publication.
                 self.receipt["shutdownAcknowledgementLost"] = True

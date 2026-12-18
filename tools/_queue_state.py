@@ -56,7 +56,7 @@ def _positive_int(value):
 def _observed_process(pid):
     try:
         return process_identity(pid, require_observation=True, timeout=2)
-    except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
+    except OSError, RuntimeError, subprocess.SubprocessError, UnicodeError:
         return _UNKNOWN_PROCESS
 
 

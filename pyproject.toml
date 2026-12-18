@@ -7,7 +7,7 @@ name = "vm-runner"
 version = "0.1.0"
 description = "Isolated local verification and GitHub Actions workers in disposable VMs"
 readme = "README.md"
-requires-python = ">=3.11.4"
+requires-python = ">=3.15"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Navi Apps LLC" }]
@@ -28,6 +28,8 @@ Repository = "https://github.com/naviapps/vm-runner"
 
 [tool.ruff]
 line-length = 100
+# Transport scripts use the Windows profile's configured interpreter.
+per-file-target-version = { "vm_runner/windows_*.py" = "py311" }
 
 [tool.ruff.lint]
 # Ruff defaults, import hygiene and a mutable-default bug check.

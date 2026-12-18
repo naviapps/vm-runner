@@ -44,7 +44,7 @@ def main(argv=None):
             raise ValueError("The idle-switch guard needs an interactive terminal")
         config = load(args.config)
         hold_idle(config, GitHub(config["host"].get("gh", "gh")), input)
-    except (EOFError, KeyboardInterrupt):
+    except EOFError, KeyboardInterrupt:
         parser.exit(1, "Idle-switch guard interrupted; execution lease released.\n")
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
         parser.error(str(error))

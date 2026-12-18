@@ -4,12 +4,12 @@ Run a project's explicit commands in a Tart macOS VM or a dedicated Parallels
 Windows VM on Apple Silicon. VM Runner handles source transport, isolation,
 artifact collection and cleanup. GitHub Actions can use one-job workers for
 enrolled workflows, with GitHub owning the queue and conclusions. Each project
-owns its build, test and dependency policy. The runtime requires Python 3.11.4
+owns its build, test and dependency policy. The runtime requires Python 3.15
 or later and uses the standard library.
 
 ## Install
 
-Create a virtual environment with Python 3.11.4 or later.
+Create a virtual environment with Python 3.15 or later.
 
 ```sh
 vm_runner_environment="/absolute/path/to/vm-runner-environment"
@@ -93,10 +93,9 @@ mise run check
 The checks use pinned public tools and run independently of controller settings,
 private checkouts and VMs. Keep host configuration and VM data outside the checkout.
 `mise run check-package` builds an sdist and its wheel, then tests the installed CLI
-outside the checkout. `mise run check-minimum-python` checks Python 3.11, and
-[CI](.github/workflows/check.yml) runs `mise run check-supported-python` on both
-interpreters with the same wheel. Use `mise run lint` for source checks and
-`mise run format` to format owned files. In a captured Tart workspace, set
+outside the checkout. [CI](.github/workflows/check.yml) runs `mise run check` with
+the Python version pinned in [`mise.toml`](mise.toml). Use `mise run lint` for
+source checks and `mise run format` to format owned files. In a captured Tart workspace, set
 `VM_RUNNER_RECEIPT_BIN` to the absolute path of the guest-compatible helper built
 from the same reviewed revision so it can check the captured file list.
 For a base build or controller deployment, use `git switch --detach FULL_COMMIT_SHA`

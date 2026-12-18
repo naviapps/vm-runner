@@ -11,9 +11,6 @@ dprint = "0.65.0"
 uv = { version = "0.13.10", os = ["macos", "linux"] }
 "pypi:pyflakes" = { version = "4.1.0", os = ["macos", "linux"], depends = ["uv"] }
 
-[vars]
-minimum_python = "3.11.18"
-
 [tasks.check]
 description = "Check the source, lifecycle boundaries, and installed CLI"
 run = [
@@ -25,24 +22,6 @@ run = [
 [tasks.check-package]
 description = "Build and accept an installed VM Runner CLI outside its checkout"
 run = "mise exec -- python3 -B tools/check-package.py"
-
-[tasks.check-minimum-python]
-description = "Run the tests and installed CLI check on Python 3.11"
-env = { MISE_PYTHON_VERSION = "{{ vars.minimum_python }}", MISE_ACTIVATE_AGGRESSIVE = "1" }
-run = "mise exec -- python3 -B tools/check-package.py --test-source"
-
-[tasks.check-supported-python]
-description = "Test both Python versions and install one verified wheel in both"
-run = [
-  { task = "lint" },
-  { task = "check-rust" },
-  '''
-set -eu
-current_python="$(mise which python3)"
-export MISE_PYTHON_VERSION="{{ vars.minimum_python }}" MISE_ACTIVATE_AGGRESSIVE=1
-mise exec -- python3 -B tools/check-package.py --test-source --also-python "$current_python"
-''',
-]
 
 [tasks.check-rust]
 description = "Check the offline receipt verifier"

@@ -100,7 +100,7 @@ def _main():
     if args.command == "serve":
         try:
             directory = serve(config, args.once)
-        except (ExecutionInterrupted, InterruptedError):
+        except ExecutionInterrupted, InterruptedError:
             if args.once:
                 raise SystemExit(130) from None
             return
