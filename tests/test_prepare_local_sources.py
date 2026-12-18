@@ -1,11 +1,10 @@
-import contextlib
 import hashlib
-import io
 import json
 import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -15,12 +14,11 @@ from unittest.mock import patch
 from tests._git_fixtures import git as fixture_git
 from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import receipt_binary
-from vm_runner.prepare_local_sources import _pack, main, prepare, prepare_windows
+from vm_runner.prepare_local_sources import _pack, prepare, prepare_windows
 from vm_runner.sources import (
     MAXIMUM_PIN_BYTES,
     validate_archive,
 )
-from vm_runner.state import run_cancellable
 
 
 class PrepareLocalSourcesTests(unittest.TestCase):
@@ -74,6 +72,19 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             *[part for mapping in mappings for part in ("--repository", mapping)],
         ]
 
+    def run_cli(self, *mappings, legacy=False):
+        command = (
+            [sys.executable, "-B", "-m", "vm_runner.prepare_local_sources"]
+            if legacy
+            else [receipt_binary(), "prepare-local-sources"]
+        )
+        return subprocess.run(
+            [*command, *self.arguments(*mappings)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
     def git_metadata(self):
         git = self.source / ".git"
         return {
@@ -82,13 +93,10 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
     def test_exports_the_pinned_commit_without_reading_dirty_or_replaced_content(self):
         metadata = self.git_metadata()
-        stdout = io.StringIO()
-        with (
-            contextlib.redirect_stdout(stdout),
-            patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "", "GIT_CONFIG_COUNT": "5"}),
-        ):
-            main(self.arguments(f"{self.tooling_url}={self.source}"))
-        self.assertEqual(stdout.getvalue().strip(), str(self.output))
+        with patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "", "GIT_CONFIG_COUNT": "5"}):
+            cli = self.run_cli(f"{self.tooling_url}={self.source}")
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(cli.stdout.strip(), str(self.output))
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.git_metadata(), metadata)
         self.assertEqual(
@@ -114,6 +122,12 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         self.assertEqual(self.git(mirror, "show", "HEAD:payload.txt"), "pinned bytes")
         self.assertEqual(self.git(mirror, "rev-list", "--all"), self.revision + "\n")
         self.assertEqual(self.git(mirror, "rev-parse", "--is-shallow-repository").strip(), "true")
+
+    def test_legacy_module_command_invokes_the_native_cli(self):
+        cli = self.run_cli(f"{self.tooling_url}={self.source}", legacy=True)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(cli.stdout.strip(), str(self.output))
+        self.assertTrue(self.output.is_file())
 
     def test_prepare_returns_a_receipt_for_the_published_archive(self):
         repositories = {self.tooling_url: self.source}
@@ -199,11 +213,9 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         pins[self.tooling_url] = "a" * 40
         self.pin.write_text(json.dumps(pins), encoding="utf-8")
         metadata = self.git_metadata()
-        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            main(self.arguments(*(f"{url}={self.source}" for url in pins)))
-        self.assertIn(
-            "Cannot export the pinned local commit for " + self.tooling_url, stderr.getvalue()
-        )
+        cli = self.run_cli(*(f"{url}={self.source}" for url in pins))
+        self.assertEqual(cli.returncode, 2)
+        self.assertIn("Cannot export the pinned local commit for " + self.tooling_url, cli.stderr)
         self.assertEqual(self.git_metadata(), metadata)
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
@@ -262,11 +274,14 @@ class PrepareLocalSourcesTests(unittest.TestCase):
 
         with (
             patch("vm_runner.prepare_local_sources._pack", side_effect=add_member),
-            contextlib.redirect_stderr(io.StringIO()) as stderr,
-            self.assertRaises(SystemExit),
+            self.assertRaisesRegex(ValueError, "Source archive changed after writing"),
         ):
-            main(self.arguments(f"{self.tooling_url}={self.source}"))
-        self.assertIn("Source archive changed after writing", stderr.getvalue())
+            prepare(
+                self.workspace,
+                {self.tooling_url: self.source},
+                self.output,
+                source_manifest=self.source_manifest,
+            )
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
@@ -337,8 +352,8 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         outside = self.root / "unrelated-dependencies"
         self.pin.parent.rename(outside)
         self.pin.parent.symlink_to(outside, target_is_directory=True)
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            main(self.arguments(f"{self.tooling_url}={self.source}"))
+        cli = self.run_cli(f"{self.tooling_url}={self.source}")
+        self.assertEqual(cli.returncode, 2)
         self.assertFalse(self.output.exists())
 
     def test_oversized_pin_file_is_rejected_before_git_export(self):
@@ -424,21 +439,9 @@ class PrepareLocalSourcesTests(unittest.TestCase):
         (self.workspace / "Cargo.lock").write_text("unrelated project file")
         metadata = self.git_metadata()
 
-        def build(command, *args, **options):
-            result = run_cancellable(command, *args, **options)
-            pending = command[2]
-            self.assertEqual(list(pending.parent.iterdir()), [pending])
-            return result
-
-        with (
-            contextlib.redirect_stdout(io.StringIO()) as stdout,
-            patch("vm_runner.local.run_cancellable", side_effect=build) as source_git,
-        ):
-            main(self.arguments(*(f"{url}={path}" for url, path in repositories.items())))
-        source_git.assert_called_once()
-        self.assertEqual(source_git.call_args.args[0][1], "--write-local-source-zip-v3")
-        self.assertTrue(source_git.call_args.kwargs["kill_group_on_failure"])
-        self.assertEqual(stdout.getvalue().strip(), str(self.output))
+        cli = self.run_cli(*(f"{url}={path}" for url, path in repositories.items()))
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(cli.stdout.strip(), str(self.output))
         self.assertEqual(self.git_metadata(), metadata)
         self.assertFalse(list(self.root.glob(".local-sources-*")))
         destination = self.root / "verified.zip"
@@ -506,12 +509,15 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             return result
 
         with (
-            contextlib.redirect_stderr(io.StringIO()) as stderr,
             patch("vm_runner.prepare_local_sources._pack", side_effect=change_manifest),
-            self.assertRaises(SystemExit),
+            self.assertRaisesRegex(ValueError, "Workspace pins changed"),
         ):
-            main(self.arguments(f"{self.tooling_url}={self.source}"))
-        self.assertIn("Workspace pins changed", stderr.getvalue())
+            prepare(
+                self.workspace,
+                {self.tooling_url: self.source},
+                self.output,
+                source_manifest=self.source_manifest,
+            )
         self.assertFalse(self.output.exists())
         self.assertFalse(list(self.root.glob(".local-sources-*")))
 
@@ -570,36 +576,36 @@ class PrepareLocalSourcesTests(unittest.TestCase):
             ),
             ((mapping, mapping), "Supply each local source once"),
         ):
-            with (
-                self.subTest(error=error),
-                contextlib.redirect_stderr(io.StringIO()) as stderr,
-                self.assertRaises(SystemExit),
-            ):
-                main(self.arguments(*mappings))
-            self.assertIn(error, stderr.getvalue())
-            self.assertFalse(self.output.exists())
+            with self.subTest(error=error):
+                cli = self.run_cli(*mappings)
+                self.assertEqual(cli.returncode, 2)
+                self.assertIn(error, cli.stderr)
+                self.assertFalse(self.output.exists())
 
         self.output.write_bytes(b"previous archive")
-        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            main(self.arguments(mapping))
-        self.assertIn("output already exists", stderr.getvalue())
+        cli = self.run_cli(mapping)
+        self.assertEqual(cli.returncode, 2)
+        self.assertIn("output already exists", cli.stderr)
         self.assertEqual(self.output.read_bytes(), b"previous archive")
 
+        self.output.unlink()
+        self.output.symlink_to("absent")
+        cli = self.run_cli(mapping)
+        self.assertEqual(cli.returncode, 2)
+        self.assertIn("output already exists", cli.stderr)
+        self.assertEqual(os.readlink(self.output), "absent")
+
     def test_rejects_outputs_in_checkouts_before_creating_any_staging(self):
-        for directory in (self.workspace, self.source):
+        alias = self.root / "checkout alias"
+        alias.symlink_to(self.source, target_is_directory=True)
+        for directory in (self.workspace, self.source, alias):
             self.output = directory / "untracked-sources.zip"
-            with (
-                self.subTest(directory=directory),
-                contextlib.redirect_stderr(io.StringIO()) as stderr,
-                patch("vm_runner.prepare_local_sources.staged_output") as staging,
-                self.assertRaises(SystemExit),
-            ):
-                main(self.arguments(f"{self.tooling_url}={self.source}"))
-            self.assertIn(
-                "output must be outside the workspace and dependencies", stderr.getvalue()
-            )
-            staging.assert_not_called()
-            self.assertFalse(self.output.exists())
+            with self.subTest(directory=directory):
+                previous = list(directory.iterdir())
+                cli = self.run_cli(f"{self.tooling_url}={self.source}")
+                self.assertEqual(cli.returncode, 2)
+                self.assertIn("output must be outside the workspace and dependencies", cli.stderr)
+                self.assertCountEqual(directory.iterdir(), previous)
 
 
 if __name__ == "__main__":

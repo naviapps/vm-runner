@@ -1,6 +1,7 @@
 //! Write dependency ZIPs and verify offline intake before publication.
 
 pub(crate) mod guest;
+pub(crate) mod local;
 mod pins;
 pub(crate) mod tart;
 
@@ -31,7 +32,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use zip::ZipArchive;
 
@@ -69,11 +70,16 @@ fn reply(output: &mut impl Write, message: impl Serialize) -> Result<()> {
 
 fn private_directory(path: &Path) -> Result<File> {
     let directory = open_directory(path)?;
-    let metadata = fstat(&directory)?;
+    require_private_directory(&directory)?;
+    Ok(directory)
+}
+
+fn require_private_directory(directory: &File) -> Result<()> {
+    let metadata = fstat(directory)?;
     if metadata.st_uid != rustix::process::geteuid().as_raw() || metadata.st_mode & 0o077 != 0 {
         return Err("Expected a private source staging directory".into());
     }
-    Ok(directory)
+    Ok(())
 }
 
 fn require_directory_identity(path: &Path, directory: &File) -> Result<()> {
@@ -354,7 +360,7 @@ fn write_actions_packs(
         if approved != permit {
             return Err(INVALID.into());
         }
-        let packs = fetch_batch(directory, batch, &fetch, hosted_git_failure)?;
+        let packs = fetch_batch(directory, batch, &fetch, hosted_git_failure, false)?;
         reply(output, ())?;
         for pack in packs {
             pack.append(archive, parent, directory)?;
@@ -397,88 +403,58 @@ fn fetch_batch(
     batch: Vec<(usize, Pin)>,
     fetch: &(impl Fn(&File, &Pin) -> Result<PathBuf> + Clone + Send + 'static),
     failure: fn(&Pin, Box<dyn std::error::Error>) -> String,
+    wait_on_failure: bool,
 ) -> Result<Vec<VerifiedGitPack>> {
     let mut packs: Vec<_> = batch.iter().map(|_| None).collect();
     let (send, receive) = mpsc::channel();
-    for (offset, (index, pin)) in batch.into_iter().enumerate() {
-        let stage = GitPackRepository::create(directory, format!(".git-pack-{index}"))?;
-        let fetch = fetch.clone();
-        let send = send.clone();
-        thread::Builder::new().spawn(move || {
-            let pack = (|| -> Result<_> {
-                let path = fetch(&stage.directory, &pin)?;
-                let before = check_git_pack(&stage.directory, &path)?.before;
-                Ok((path, before))
-            })()
-            .map_err(|error| failure(&pin, error))
-            .map(|(path, before)| VerifiedGitPack {
-                pin,
-                stage,
-                path,
-                before,
-            });
-            let _ = send.send((offset, pack));
-        })?;
-    }
+    let start = || -> Result<()> {
+        for (offset, (index, pin)) in batch.into_iter().enumerate() {
+            let stage = GitPackRepository::create(directory, format!(".git-pack-{index}"))?;
+            let fetch = fetch.clone();
+            let send = send.clone();
+            thread::Builder::new().spawn(move || {
+                let pack = (|| -> Result<_> {
+                    let path = fetch(&stage.directory, &pin)?;
+                    let before = check_git_pack(&stage.directory, &path)?.before;
+                    Ok((path, before))
+                })()
+                .map_err(|error| failure(&pin, error))
+                .map(|(path, before)| VerifiedGitPack {
+                    pin,
+                    stage,
+                    path,
+                    before,
+                });
+                let _ = send.send((offset, pack));
+            })?;
+        }
+        Ok(())
+    };
+    let mut error = if wait_on_failure {
+        start().err()
+    } else {
+        start()?;
+        None
+    };
     drop(send);
     for (offset, result) in receive {
-        // On failure the helper exits without joining other workers. The caller
-        // kills the shared process group, including any Git and credential helpers.
-        packs[offset] = Some(result?);
+        match result {
+            Ok(pack) => packs[offset] = Some(pack),
+            // Hosted callers kill the shared process group, including credential helpers.
+            Err(failure) if !wait_on_failure => return Err(failure.into()),
+            // A standalone caller cleans the directory after every local worker stops using it.
+            Err(failure) => {
+                error.get_or_insert_with(|| failure.into());
+            }
+        }
+    }
+    if let Some(error) = error {
+        return Err(error);
     }
     packs
         .into_iter()
         .map(|pack| pack.ok_or("Source Git pack batch did not finish".into()))
         .collect()
-}
-
-pub(crate) fn write_local(
-    pending: &Path,
-    limit: u64,
-    workspace: &Path,
-    manifest: &str,
-    pin_limit: u64,
-    input: impl Read,
-) -> Result<Value> {
-    let mut pin_bytes = Vec::new();
-    let pin_identity = capture_pins(workspace, manifest, pin_limit, &mut pin_bytes)?;
-    let mut pins = pins::read(&pin_bytes, None)?;
-    pins.sort_unstable_by(|left, right| left.url.cmp(&right.url));
-    let origins: BTreeMap<String, Vec<u8>> = serde_json::from_reader(input)?;
-    if pins.iter().map(|pin| &pin.url).ne(origins.keys()) {
-        return Err("Local repositories must match the source manifest exactly".into());
-    }
-    if pins.len() >= MAXIMUM_ZIP_ENTRIES {
-        return Err("Source archive has too many entries".into());
-    }
-    let stage = StagedSourceZip::open(pending)?;
-    let mut archive = SourceZip::create(&stage.directory, stage.name, limit)?;
-    let origins = Arc::new(origins);
-    let fetch = move |stage: &File, pin: &Pin| {
-        let origin = Path::new(OsStr::from_bytes(&origins[&pin.url]));
-        fetch_git_pack(stage, SourceOrigin::Local(origin), &pin.revision)
-    };
-    let mut pins = pins.into_iter().enumerate();
-    loop {
-        let batch: Vec<_> = pins.by_ref().take(SOURCE_PACK_WORKERS).collect();
-        if batch.is_empty() {
-            break;
-        }
-        let packs = fetch_batch(&stage.directory, batch, &fetch, |pin, error| {
-            format!(
-                "Cannot export the pinned local commit for {}: {error}",
-                pin.url
-            )
-        })?;
-        for pack in packs {
-            pack.append(&mut archive, stage.parent, &stage.directory)?;
-        }
-    }
-    let mut receipt = archive.finish(true)?;
-    let staged = stage.capture_written(&receipt, io::sink())?;
-    receipt["stagedIdentity"] = staged_identity(&staged)?;
-    receipt["pinIdentity"] = staged_identity(&pin_identity)?;
-    Ok(receipt)
 }
 
 fn read_manifest(
@@ -1209,6 +1185,7 @@ mod tests {
             vec![(0, pin)],
             &move |stage, pin| fetch_git_pack(stage, SourceOrigin::Local(&path), &pin.revision),
             hosted_git_failure,
+            false,
         )
         .unwrap();
         let pack = packs.pop().unwrap();
@@ -1259,6 +1236,7 @@ mod tests {
                 Err("fixture credential output".into())
             },
             hosted_git_failure,
+            false,
         );
         assert!(
             resume.send(()).is_ok(),

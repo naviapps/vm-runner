@@ -194,19 +194,18 @@ must contain its pinned commit, which can be unpublished. VM Runner exports
 the pinned commit and its tree offline, including when the working tree has edits.
 
 ```sh
-python3 -B -m vm_runner.prepare_local_sources /absolute/path/to/sdk \
+vm-runner-receipt prepare-local-sources /absolute/path/to/sdk \
   --source-manifest ci/git-pins.json \
   --repository https://git.example.org/platform/build-tools.git=/absolute/path/to/build-tools \
   --repository https://forge.example.net/widgets/core.git=/absolute/path/to/core \
   --output /absolute/path/to/sources.zip
 ```
 
-The matching Rust host companion captures the pin file, validates the repository
-mapping, verifies Git packs in bounded batches, and writes them to the ZIP in URL
-order. It then rechecks the staged checksum. The command checks that the staged
-archive and the captured pin file still have the identities recorded by the
-companion before publishing to a new path outside the workspace and dependency
-repositories. Keep archives containing private source in private storage.
+The command captures the pin file, validates the repository mapping, verifies Git
+packs in bounded batches, and writes them to the ZIP in URL order. It verifies the
+staged checksum and rechecks the pin file's identity before publishing to a new
+path outside the workspace and dependency repositories. It prints the published
+path. Keep archives containing private source in private storage.
 
 Python callers that prepare sources locally can call
 `vm_runner.prepare_local_sources.prepare(workspace, repositories, output, source_manifest=...)`.

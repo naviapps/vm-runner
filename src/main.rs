@@ -34,6 +34,7 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --prepare-guest-git-sources-v1 WORKSPACE < PLAN_JSON
        vm-runner-receipt --validate-committed-git-tree-v1 REPOSITORY REVISION
        vm-runner-receipt snapshot-workspace WORKSPACE [--maximum-bytes BYTES]
+       vm-runner-receipt prepare-local-sources WORKSPACE --source-manifest PATH --repository URL=LOCAL_PATH ... --output SOURCES_ZIP
        vm-runner-receipt capture-gzip INPUT OUTPUT MAXIMUM_BYTES IDENTITY_JSON
        vm-runner-receipt restore-gzip INPUT OUTPUT SIZE SHA256
 
@@ -215,6 +216,9 @@ fn snapshot_arguments(
 fn run() -> Check<()> {
     let mut arguments = std::env::args_os().skip(1).peekable();
     match arguments.peek().and_then(|argument| argument.to_str()) {
+        Some("prepare-local-sources") => {
+            return archive::sources::local::command(arguments.skip(1), io::stdout().lock());
+        }
         Some("snapshot-workspace") => {
             if let Some((source, limit)) = snapshot_arguments(arguments.skip(1))? {
                 let snapshot = archive::workspace::snapshot(&source, limit)?;
@@ -814,7 +818,7 @@ fn run() -> Check<()> {
                 .to_str()
                 .and_then(|value| value.parse::<u64>().ok())
                 .ok_or("Invalid source ZIP size limit")?;
-            let receipt = archive::sources::write_local(
+            let receipt = archive::sources::local::write_staged(
                 Path::new(pending),
                 limit,
                 Path::new(workspace),

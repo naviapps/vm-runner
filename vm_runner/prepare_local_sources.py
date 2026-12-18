@@ -1,11 +1,10 @@
 """Prepare an offline verification ZIP from pinned commits in local Git repositories."""
 
-import argparse
 import json
 import os
 import subprocess
+import sys
 from contextlib import ExitStack, contextmanager
-from pathlib import Path
 
 from .archive_tool import _archive_tool
 from .artifacts import MAXIMUM_BYTES, staged_output
@@ -133,32 +132,14 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
         yield receipt, verified.stream, verified.identity
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("workspace", type=Path, help="Project workspace")
-    parser.add_argument("--repository", required=True, action="append", metavar="URL=LOCAL_PATH")
-    parser.add_argument(
-        "--source-manifest",
-        required=True,
-        metavar="RELATIVE_PATH",
-        help="Workspace-relative JSON file mapping HTTPS repository URLs to full commit SHAs",
-    )
-    parser.add_argument("--output", type=Path, required=True, help="New ZIP path outside sources")
-    args = parser.parse_args(argv)
-    repositories = {}
-    for mapping in args.repository:
-        url, separator, path = mapping.partition("=")
-        if not separator or not url or not path or url in repositories:
-            parser.error("Supply each local source once as URL=LOCAL_PATH")
-        repositories[url] = Path(path)
+def main():
+    """Keep the installed Python module command as an alias for the native CLI."""
     try:
-        output = args.output.parent.resolve(strict=True) / args.output.name
-        prepare(args.workspace, repositories, output, source_manifest=args.source_manifest)
-        print(output)
-    except subprocess.TimeoutExpired:
-        parser.error("Source preparation timed out")
-    except (OSError, RuntimeError, ValueError) as error:
-        parser.error(str(error))
+        companion = _archive_tool()
+        os.execv(companion.path, [companion.path, "prepare-local-sources", *sys.argv[1:]])
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f"vm-runner-receipt: {error}", file=sys.stderr)
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":

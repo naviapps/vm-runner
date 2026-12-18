@@ -282,7 +282,7 @@ fn check_collision(root: &File) -> Result<()> {
     Ok(())
 }
 
-fn reject_private_name(name: &str) -> Result<()> {
+pub(super) fn reject_private_name(name: &str) -> Result<()> {
     const PRIVATE: &[&str] = &[
         ".git",
         ".jj",
