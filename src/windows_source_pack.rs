@@ -198,25 +198,20 @@ mod windows {
         let mut urls = Vec::with_capacity(packs.len());
         for item in packs {
             remaining(deadline)?;
-            let (input, _) = windows_artifacts::open_plain(&pinned.join(&item.pack))?;
+            let (mut input, _) = windows_artifacts::open_plain(&pinned.join(&item.pack))?;
             let size = input.metadata()?.len();
             total = total
                 .checked_add(size)
                 .filter(|total| *total <= MAXIMUM_BYTES)
                 .ok_or("Expanded source archive exceeds size limit")?;
-            let input = verify_pack(input, size, &item.revision, &item.sha256)?;
+            require_ordinary_file(&input)?;
+            source_git_pack::check_input(&mut input, size, &item.revision, &item.sha256)?;
+            source_git_pack::verify_digest(&input, size, &item.sha256)?;
             let mirror = source.join(Path::new(&item.pack).with_extension("git"));
             remaining(deadline)?;
             if prepare {
-                install_mirror(
-                    input,
-                    git,
-                    &mirror,
-                    &item.revision,
-                    &item.sha256,
-                    size,
-                    deadline,
-                )?;
+                input.rewind()?;
+                install_mirror(input, git, &mirror, &item.revision, size, deadline)?;
             } else {
                 verify_mirror(git, &mirror, &item.revision, deadline)?;
             }
@@ -226,34 +221,26 @@ mod windows {
         Ok(urls)
     }
 
-    fn verify_pack(mut input: File, size: u64, revision: &str, digest: &str) -> Check<File> {
-        require_ordinary_file(&input)?;
-        source_git_pack::check_input(&mut input, size, revision, digest)?;
-        source_git_pack::verify_digest(&input, size, digest)?;
-        Ok(input)
-    }
-
     fn install_mirror(
-        mut input: File,
+        input: File,
         git: &Path,
         mirror: &Path,
         revision: &str,
-        digest: &str,
         size: u64,
         deadline: Instant,
     ) -> Check<()> {
-        input.rewind()?;
         let parent = mirror.parent().ok_or("Expected a source mirror parent")?;
         // This sibling inherits the lease's ACL and keeps publication on one volume.
         let stage = tempfile::Builder::new()
             .prefix(".git-pack-")
             .tempdir_in(parent)?;
         let directory = stage.path();
+        // Git indexes the same handle that denied writes and deletion during SHA-256 verification.
         source_git_pack::install(
             input,
             size,
             revision,
-            Some(digest),
+            None,
             |arguments, input| git_query(git, directory, deadline, arguments, input),
             || {
                 File::options()
@@ -540,6 +527,12 @@ mod windows {
             fs::write(source.join("1.pack"), &second_pack).unwrap();
             assert_eq!(run(&digest, true).unwrap(), urls);
             let mirror = source.join("1.git");
+            let installed = fs::read_dir(mirror.join("objects/pack"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension() == Some(OsStr::new("pack")))
+                .unwrap();
+            assert_eq!(fs::read(installed).unwrap(), second_pack);
             let head = fs::read(mirror.join("HEAD")).unwrap();
             let shallow = fs::read(mirror.join("shallow")).unwrap();
             assert_eq!(run(&digest, false).unwrap(), urls);
