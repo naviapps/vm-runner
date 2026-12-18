@@ -46,7 +46,7 @@ fn digest(data: &[u8]) -> String {
 #[cfg(not(windows))]
 #[test]
 fn host_frames_use_the_open_archive_and_match_the_guest_receiver() {
-    use crate::archive::windows_source::{upload_chunk, upload_chunks};
+    use crate::archive::windows_source::upload_chunks;
 
     let fixture = Fixture::new();
     let mut input = tempfile::tempfile().unwrap();
@@ -54,23 +54,17 @@ fn host_frames_use_the_open_archive_and_match_the_guest_receiver() {
     input.write_all(data).unwrap();
     let work = fixture.work.to_str().unwrap();
     let size = data.len() as u64;
-    let mut frame = Vec::new();
-    upload_chunk(&input, work, "fixture", 0, size, &mut frame).unwrap();
     let mut stream = Vec::new();
     upload_chunks(&input, work, "fixture", size, &mut stream).unwrap();
+    let frame = &stream[4..];
     assert_eq!(&stream[..4], &(frame.len() as u32).to_be_bytes());
-    assert_eq!(&stream[4..], frame.as_slice());
     assert_eq!(input.stream_position().unwrap(), size);
-    assert_eq!(
-        receive(frame.as_slice(), |_, _| unreachable!()).unwrap(),
-        COMPLETE
-    );
+    assert_eq!(receive(frame, |_, _| unreachable!()).unwrap(), COMPLETE);
     assert_eq!(fs::read(fixture.work.join(ARCHIVE_NAME)).unwrap(), data);
 
-    frame.clear();
-    assert!(upload_chunk(&input, work, "fixture", 1, size, &mut frame).is_err());
-    assert!(upload_chunk(&input, work, "fixture", 0, size + 1, &mut frame).is_err());
-    assert!(frame.is_empty());
+    stream.clear();
+    assert!(upload_chunks(&input, work, "fixture", size + 1, &mut stream).is_err());
+    assert!(stream.is_empty());
 }
 
 #[cfg(not(windows))]

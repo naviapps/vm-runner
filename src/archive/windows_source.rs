@@ -10,8 +10,9 @@ use crate::archive_policy::{
 use crate::archive_writer::MAXIMUM_BYTES;
 use crate::digest::{DigestReader, hex_digest};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use rustix::fs::{Stat, fstat};
+use rustix::fs::fstat;
 use rustix::process::getuid;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -43,17 +44,14 @@ fn check_source_zip_size(metadata: &Metadata, maximum_bytes: u64) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn upload_chunk(
-    file: &File,
-    work: &str,
-    lease: &str,
+#[derive(Serialize)]
+struct UploadFrame<'a> {
+    action: &'static str,
+    work: &'a str,
+    lease: &'a str,
     offset: u64,
-    size: u64,
-    mut output: impl Write,
-) -> Result<()> {
-    let source = UploadSource::open(file, size)?;
-    output.write_all(&source.frame(work, lease, offset)?)?;
-    Ok(())
+    sha256: String,
+    data: &'a str,
 }
 
 pub(crate) fn upload_chunks(
@@ -63,57 +61,46 @@ pub(crate) fn upload_chunks(
     size: u64,
     mut output: impl Write,
 ) -> Result<()> {
-    let source = UploadSource::open(file, size)?;
+    let before = fstat(file)?;
+    check_source_zip_size(&file.metadata()?, MAXIMUM_BYTES)?;
+    if before.st_size as u64 != size {
+        return Err("Windows source archive size changed during upload".into());
+    }
+    let verify = || -> Result<()> {
+        if stat_identity(&fstat(file)?) != stat_identity(&before) {
+            return Err("Windows source archive changed during upload".into());
+        }
+        Ok(())
+    };
+
+    let mut chunk = Vec::new();
+    let mut encoded = String::new();
+    let mut frame = Vec::new();
     for offset in (0..size).step_by(WINDOWS_SOURCE_CHUNK_BYTES as usize) {
-        let frame = source.frame(work, lease, offset)?;
+        let bytes = (size - offset).min(WINDOWS_SOURCE_CHUNK_BYTES);
+        chunk.resize(usize::try_from(bytes)?, 0);
+        // Keep the controller's retained descriptor position unchanged.
+        file.read_exact_at(&mut chunk, offset)?;
+        verify()?;
+        encoded.clear();
+        BASE64_STANDARD.encode_string(&chunk, &mut encoded);
+        frame.clear();
+        serde_json::to_writer(
+            &mut frame,
+            &UploadFrame {
+                action: "chunk",
+                work,
+                lease,
+                offset,
+                sha256: hex_digest(&Sha256::digest(&chunk)),
+                data: &encoded,
+            },
+        )?;
         output.write_all(&u32::try_from(frame.len())?.to_be_bytes())?;
         output.write_all(&frame)?;
         output.flush()?;
     }
-    source.verify()
-}
-
-struct UploadSource<'a> {
-    file: &'a File,
-    before: Stat,
-    size: u64,
-}
-
-impl<'a> UploadSource<'a> {
-    fn open(file: &'a File, size: u64) -> Result<Self> {
-        let before = fstat(file)?;
-        check_source_zip_size(&file.metadata()?, MAXIMUM_BYTES)?;
-        if before.st_size as u64 != size {
-            return Err("Windows source archive size changed during upload".into());
-        }
-        Ok(Self { file, before, size })
-    }
-
-    fn verify(&self) -> Result<()> {
-        if stat_identity(&fstat(self.file)?) != stat_identity(&self.before) {
-            return Err("Windows source archive changed during upload".into());
-        }
-        Ok(())
-    }
-
-    fn frame(&self, work: &str, lease: &str, offset: u64) -> Result<Vec<u8>> {
-        if !offset.is_multiple_of(WINDOWS_SOURCE_CHUNK_BYTES) || offset >= self.size {
-            return Err("Invalid Windows source upload offset".into());
-        }
-        let bytes = (self.size - offset).min(WINDOWS_SOURCE_CHUNK_BYTES);
-        let mut chunk = vec![0; usize::try_from(bytes)?];
-        // Keep the controller's retained descriptor position unchanged.
-        self.file.read_exact_at(&mut chunk, offset)?;
-        self.verify()?;
-        Ok(serde_json::to_vec(&json!({
-            "action": "chunk",
-            "work": work,
-            "lease": lease,
-            "offset": offset,
-            "sha256": hex_digest(&Sha256::digest(&chunk)),
-            "data": BASE64_STANDARD.encode(&chunk),
-        }))?)
-    }
+    verify()
 }
 
 pub(crate) fn prepare_owned(
