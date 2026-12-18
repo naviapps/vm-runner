@@ -10,7 +10,6 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -28,7 +27,7 @@ from vm_runner import (
 from vm_runner import (
     windows_local_guest as guest,
 )
-from vm_runner.artifacts import TRANSFER_BYTES, store_chunks, synced_artifact_output
+from vm_runner.artifacts import TRANSFER_BYTES, store_chunks
 from vm_runner.config import load
 from vm_runner.local_windows import WindowsSession
 from vm_runner.parallels import Parallels
@@ -829,7 +828,7 @@ class WindowsSessionTests(unittest.TestCase):
             raise KeyboardInterrupt("collection interrupted")
 
         def collect(work, path, *, deadline):
-            return store_chunks(path, chunks(), size=16, digest="unused")
+            return store_chunks(path, chunks(), size=16, digest="0" * 64)
 
         self.vm.collect_artifacts.side_effect = collect
         with self.assertRaises(KeyboardInterrupt):
@@ -1389,18 +1388,21 @@ class WindowsJobTests(unittest.TestCase):
                 return subprocess.CompletedProcess([], 0, stdout=base64.b64encode(data))
             return subprocess.CompletedProcess([], 0)
 
-        @contextmanager
-        def sync(pending, **options):
+        communicate = subprocess.Popen.communicate
+
+        def complete(process, *arguments, **options):
             nonlocal clock
-            with synced_artifact_output(pending, **options) as stream:
-                yield stream
-            clock = 15
+            result = communicate(process, *arguments, **options)
+            if process.args[1] == "--stage-artifact-transfer-v1":
+                self.assertEqual(process.returncode, 0)
+                clock = 15
+            return result
 
         self.use_parallels_transport(powershell)
         operation = Mock(side_effect=lambda session: self.events.append("caller"))
         with (
             patch("vm_runner.local_windows.time.monotonic", side_effect=lambda: clock),
-            patch("vm_runner.artifacts.synced_artifact_output", sync),
+            patch.object(subprocess.Popen, "communicate", complete),
         ):
             directory, receipt = self.run_job(
                 operation, collect=lambda session: session.collect_artifacts(timeout=5)

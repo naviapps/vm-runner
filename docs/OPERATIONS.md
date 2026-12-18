@@ -335,8 +335,9 @@ Hosted TAR input and retained ZIP output may each use up to 64 MiB.
 Windows collection uses the reviewed ARM64 Rust helper. It supports long paths
 and hidden files, rejects reparse points and transfers bounded chunks. It clamps
 timestamps in the ZIP while preserving the originals and checks the 64 MiB
-uncompressed limit before packing. The matching Rust host companion checks the
-staged ZIP's exact length and SHA-256 before publication. Keep build caches
+uncompressed limit before packing. The matching Rust host companion writes and
+verifies the ZIP's exact length and SHA-256 in the same pass. The host syncs
+the staged ZIP and checks the collection deadline before publication. Keep build caches
 outside the artifact directory. The guest helper runs under the job's lease.
 The ZIP comment binds the artifact and archive paths, and the archive hash
 covers all bytes including the final directory. A retry after a lost response

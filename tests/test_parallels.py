@@ -1974,12 +1974,12 @@ class ParallelsTests(unittest.TestCase):
         directory, _ = self.native_artifact_transfer()
         metadata = json.dumps({"bytes": 1, "sha256": "a" * 64}).encode()
         self.vm.powershell = Mock(return_value=Mock(stdout=metadata))
-        old_helper.write_text("#!/bin/sh\nprintf '40\\n'\n")
+        old_helper.write_text("#!/bin/sh\nprintf '41\\n'\n")
         old_helper.chmod(0o700)
         with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(old_helper)):
             cache = set()
             _archive_tool(protocol_cache=cache)
-            old_helper.write_text("#!/bin/sh\nprintf '34\\n'\n")
+            old_helper.write_text("#!/bin/sh\nprintf '40\\n'\n")
             with self.assertRaisesRegex(ValueError, "incompatible archive protocol"):
                 self.vm.collect_artifacts(directory, destination, protocol_cache=cache)
         self.vm.powershell.assert_called_once()
@@ -2002,10 +2002,10 @@ class ParallelsTests(unittest.TestCase):
         output = Path(self.temporary.name) / "artifacts.zip"
         cache = set()
         _archive_tool(protocol_cache=cache)
-        with patch("subprocess.run", wraps=subprocess.run) as run:
+        with patch("subprocess.Popen", wraps=subprocess.Popen) as run:
             self.vm.collect_artifacts(directory, output, protocol_cache=cache)
         self.assertEqual(
-            [call.args[0][1] for call in run.call_args_list], ["--verify-artifact-transfer-v1"]
+            [call.args[0][1] for call in run.call_args_list], ["--stage-artifact-transfer-v1"]
         )
         self.assertEqual(output.read_bytes(), data)
         output.unlink()

@@ -621,6 +621,30 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
     })
 }
 
+pub(super) fn stage_artifact_transfer(
+    input: impl Read,
+    mut output: File,
+    size: u64,
+    expected: &str,
+) -> Result<()> {
+    let metadata = output.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.len() != 0
+        || output.stream_position()? != 0
+    {
+        return Err("Guest artifact transfer requires a new staging file".into());
+    }
+    let mismatch = "Guest artifact size or checksum differs";
+    let mut content = DigestReader::new(input, size);
+    io::copy(&mut content, &mut output)?;
+    if content.finish_consumed().map_err(|_| mismatch)? != expected {
+        return Err(mismatch.into());
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
 pub(super) fn capture_tart_helper(
     path: &Path,
     maximum_bytes: u64,

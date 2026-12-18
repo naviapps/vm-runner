@@ -26,17 +26,18 @@ class _ArchiveTool:
         if _archive_tool_digest(self.path) != self.sha256:
             raise ValueError("VM Runner archive executable changed after preflight")
 
+    def require_success(self, returncode, stderr, *, failure):
+        self.verify()
+        if returncode:
+            diagnostic = stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
+            raise ValueError(diagnostic or failure)
+
     def run(self, arguments, *, failure, stdout=subprocess.PIPE, **options):
         self.verify()
         result = subprocess.run(
             [self.path, *arguments], stdout=stdout, stderr=subprocess.PIPE, check=False, **options
         )
-        self.verify()
-        if result.returncode:
-            diagnostic = (
-                result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
-            )
-            raise ValueError(diagnostic or failure)
+        self.require_success(result.returncode, result.stderr, failure=failure)
         return result
 
 
@@ -57,7 +58,7 @@ def _archive_tool(*, timeout=5, protocol_cache=None):
         timeout=min(timeout, 5),
         check=False,
     )
-    if result.returncode or result.stdout.strip() != b"40":
+    if result.returncode or result.stdout.strip() != b"41":
         raise ValueError(f"{hint}: incompatible archive protocol")
     helper.verify()
     if protocol_cache is not None:

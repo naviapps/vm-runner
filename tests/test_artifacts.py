@@ -69,7 +69,7 @@ class TartArtifactTransferTests(unittest.TestCase):
         first = self.root.resolve() / "first"
         second = self.root.resolve() / "second"
         for executable in (first, second):
-            executable.write_text("#!/bin/sh\nprintf '40\\n'\n")
+            executable.write_text("#!/bin/sh\nprintf '41\\n'\n")
             executable.chmod(0o700)
 
         digest = archive_tool._archive_tool_digest
@@ -298,6 +298,8 @@ class RetainedArtifactTests(unittest.TestCase):
                 store_chunks(path, [data], size=len(data) + 1, digest=digest)
             with self.assertRaisesRegex(RuntimeError, "size or checksum"):
                 store_chunks(path, [data], size=len(data) - 1, digest=digest)
+            with self.assertRaisesRegex(RuntimeError, "size or checksum"):
+                store_chunks(path, [data, b"x" * (2 * 1024**2)], size=len(data), digest=digest)
             with self.assertRaisesRegex(RuntimeError, "size limit"):
                 store_chunks(path, [data], size=MAXIMUM_BYTES + 1, digest=digest)
             self.assertEqual(list(Path(directory).iterdir()), [])
@@ -324,3 +326,43 @@ class RetainedArtifactTests(unittest.TestCase):
                 )
             self.assertFalse(foreign.exists())
             self.assertEqual(list(Path(directory).iterdir()), [destination])
+
+    def test_stalled_host_companion_is_reaped_at_the_transfer_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = root / "stalled-companion"
+            executable.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = --tart-extractor-protocol ]; then printf '41\\n'; exit; fi\n"
+                "exec /bin/sleep 30\n"
+            )
+            executable.chmod(0o700)
+            child = None
+            start = subprocess.Popen
+            clock = 0
+
+            def spawn(command, **options):
+                nonlocal child, clock
+                process = start(command, **options)
+                if command[1] == "--stage-artifact-transfer-v1":
+                    child = process
+                    clock = 0.9
+                return process
+
+            data = b"x" * (2 * 1024**2)
+            with (
+                patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(executable)),
+                patch("subprocess.Popen", side_effect=spawn),
+                patch("vm_runner.artifacts.time.monotonic", side_effect=lambda: clock),
+                self.assertRaisesRegex(TimeoutError, "collection exceeded its deadline"),
+            ):
+                store_chunks(
+                    root / "artifacts.zip",
+                    [data],
+                    size=len(data),
+                    digest=hashlib.sha256(data).hexdigest(),
+                    deadline=1,
+                )
+            self.assertIsNotNone(child)
+            self.assertIsNotNone(child.returncode)
+            self.assertEqual(list(root.iterdir()), [executable])

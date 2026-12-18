@@ -14,6 +14,7 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -308,13 +309,13 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("40");
+            println!("41");
             return Ok(());
         }
-        Some("--verify-artifact-transfer-v1") => {
+        Some("--stage-artifact-transfer-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [size, expected] = args.as_slice() else {
-                return Err("--verify-artifact-transfer-v1 requires EXACT_BYTES SHA256".into());
+                return Err("--stage-artifact-transfer-v1 requires EXACT_BYTES SHA256".into());
             };
             let size = size
                 .to_str()
@@ -325,14 +326,8 @@ fn run() -> Check<()> {
                 .to_str()
                 .filter(|digest| receipt::lower_hex(digest, &[64]))
                 .ok_or("Unexpected Windows artifact collection checksum")?;
-            let mismatch = "Guest artifact size or checksum differs";
-            let digest = digest::DigestReader::new(io::stdin().lock(), size)
-                .finish()
-                .map_err(|_| mismatch)?;
-            if digest != expected {
-                return Err(mismatch.into());
-            }
-            return Ok(());
+            let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+            return archive::stage_artifact_transfer(io::stdin().lock(), output, size, expected);
         }
         Some("--collect-tart-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
