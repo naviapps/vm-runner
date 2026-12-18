@@ -307,6 +307,50 @@ def export_source_git_pack(repository, destination, revision) -> str:
     return _export_source_git_pack(repository, destination, revision)
 
 
+def export_source_git_packs(destination, entries, *, policies=None) -> dict[str, str]:
+    """Publish a directory of packs and return the verified SHA-256 by filename.
+
+    Each entry contains a filename, repository and exact revision. Supply any
+    committed tree policies by filename. The destination must be a new directory
+    inside a private staging directory. The caller owns cleanup of that staging
+    directory, including after timeouts and interruption. Packs become visible
+    at the destination together after the verified batch receipt is written.
+    """
+    policies = dict(policies or {})
+    request = [
+        {
+            "name": name,
+            "origin": list(os.fsencode(Path(repository).resolve(strict=True))),
+            "revision": revision,
+            "policy": json.dumps(policies.pop(name)) if name in policies else None,
+        }
+        for name, repository, revision in entries
+    ]
+    if policies:
+        raise ValueError("Source tree policies must match requested pack names")
+    response = _run_source_git(
+        _archive_tool(),
+        ["--export-source-git-packs-v1", os.fspath(destination)],
+        input=json.dumps(request).encode(),
+        timeout=300,
+        failure="Cannot export the pinned local commits",
+    )
+    try:
+        digests = json.loads(response)
+    except ValueError as error:
+        raise ValueError("Invalid source Git pack export receipt") from error
+    if (
+        not isinstance(digests, dict)
+        or digests.keys() != {entry["name"] for entry in request}
+        or any(
+            not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            for digest in digests.values()
+        )
+    ):
+        raise ValueError("Invalid source Git pack export receipt")
+    return digests
+
+
 def _export_source_git_pack(repository, destination, revision, *, cancel=None, companion=None):
     origin = Path(repository).resolve(strict=True)
     companion = _archive_tool() if companion is None else companion

@@ -21,6 +21,7 @@ use crate::archive_policy::{
 pub(crate) use crate::archive_writer::MAXIMUM_BYTES;
 pub(super) use crate::digest::hex_digest;
 use crate::digest::{DigestReader, require_exact_end};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fstat, mkdirat, open, openat, readlinkat,
     renameat_with, statat,
@@ -726,6 +727,50 @@ pub(super) fn stage_artifact_transfer(
         let digest = content.finish_consumed().map_err(|_| mismatch)?;
         if digest != expected {
             return Err(mismatch.into());
+        }
+        Ok((size, digest))
+    })
+}
+
+pub(super) fn stage_windows_artifact_transfer(
+    mut input: impl Read,
+    pending: &Path,
+    size: u64,
+    expected: &str,
+) -> Result<Value> {
+    const CHUNK_BYTES: u64 = 1024 * 1024;
+    const TRUNCATED: &str = "Guest artifact transfer truncated";
+    const MISMATCH: &str = "Guest artifact size or checksum differs";
+    stage_artifact(pending, |output| {
+        let mut output = ArchiveStream::new(output, size, MISMATCH);
+        let mut remaining = size;
+        let mut encoded = Vec::new();
+        while remaining != 0 {
+            // Each response from the guest is one length-prefixed Base64 frame.
+            let mut frame_size = [0; 8];
+            input.read_exact(&mut frame_size).map_err(|_| TRUNCATED)?;
+            let frame_size = u64::from_le_bytes(frame_size);
+            let count = remaining.min(CHUNK_BYTES);
+            if frame_size > count.div_ceil(3) * 4 {
+                return Err("Guest artifact exceeds encoded chunk size limit".into());
+            }
+            encoded.resize(usize::try_from(frame_size)?, 0);
+            input.read_exact(&mut encoded).map_err(|_| TRUNCATED)?;
+            let chunk = STANDARD
+                .decode(&encoded)
+                .map_err(|_| "Guest artifact contains invalid Base64")?;
+            if chunk.len() as u64 != count {
+                return Err(TRUNCATED.into());
+            }
+            output.write_all(&chunk)?;
+            remaining -= count;
+        }
+        if input.read(&mut [0])? != 0 {
+            return Err(MISMATCH.into());
+        }
+        let (size, digest) = output.finish()?;
+        if digest != expected {
+            return Err(MISMATCH.into());
         }
         Ok((size, digest))
     })

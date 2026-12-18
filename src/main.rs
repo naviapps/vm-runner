@@ -27,6 +27,7 @@ const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --install-tart-sources-v1 DIRECTORY EXACT_BYTES SHA256 < SOURCES_ZIP
        vm-runner-receipt --export-source-git-pack-v1 local ORIGIN_PATH DESTINATION REVISION
        vm-runner-receipt --export-source-git-pack-v1 github HTTPS_URL DESTINATION REVISION GH_EXECUTABLE
+       vm-runner-receipt --export-source-git-packs-v1 DESTINATION < PLAN_JSON
        vm-runner-receipt --restore-tart-source-git-pack-v1 MIRROR REVISION SHA256 OFFSET SIZE POLICY_JSON < SOURCE_TAR
        vm-runner-receipt --prepare-source-git-pack-v1 mirror MIRROR REVISION SHA256 SIZE POLICY_JSON
        vm-runner-receipt --prepare-source-git-pack-v1 checkout CHECKOUT REVISION SHA256 SIZE POLICY_JSON [PROTECTED_DIRECTORY ...]
@@ -310,14 +311,14 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("45");
+            println!("46");
             return Ok(());
         }
         Some("--stage-artifact-transfer-v2") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [pending, size, expected] = args.as_slice() else {
+            let [pending, size, expected, mode @ ..] = args.as_slice() else {
                 return Err(
-                    "--stage-artifact-transfer-v2 requires OUTPUT EXACT_BYTES SHA256".into(),
+                    "--stage-artifact-transfer-v2 requires OUTPUT EXACT_BYTES SHA256 [--windows-base64-frames]".into(),
                 );
             };
             let size = size
@@ -329,12 +330,15 @@ fn run() -> Check<()> {
                 .to_str()
                 .filter(|digest| receipt::lower_hex(digest, &[64]))
                 .ok_or("Unexpected Windows artifact collection checksum")?;
-            let artifact = archive::stage_artifact_transfer(
-                io::stdin().lock(),
-                Path::new(pending),
-                size,
-                expected,
-            )?;
+            let input = io::stdin().lock();
+            let output = Path::new(pending);
+            let artifact = match mode {
+                [] => archive::stage_artifact_transfer(input, output, size, expected)?,
+                [mode] if mode == "--windows-base64-frames" => {
+                    archive::stage_windows_artifact_transfer(input, output, size, expected)?
+                }
+                _ => return Err("Invalid artifact transfer mode".into()),
+            };
             writeln!(io::stdout().lock(), "{artifact}")?;
             return Ok(());
         }
@@ -686,6 +690,17 @@ fn run() -> Check<()> {
                 archive::sources::export_git_pack(origin, Path::new(destination), revision)?;
             writeln!(io::stdout().lock(), "{digest}")?;
             return Ok(());
+        }
+        Some("--export-source-git-packs-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [destination] = args.as_slice() else {
+                return Err("--export-source-git-packs-v1 requires DESTINATION".into());
+            };
+            return archive::sources::export_git_packs(
+                Path::new(destination),
+                io::stdin().lock(),
+                &mut io::stdout().lock(),
+            );
         }
         Some("--restore-source-git-pack-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();

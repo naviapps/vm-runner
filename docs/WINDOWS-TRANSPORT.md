@@ -137,8 +137,9 @@ operation. Local jobs with source upload alone capture the helper on first
 upload and install it after workspace initialization, within the upload
 deadline. Each helper invocation checks the exact job lease and pins the
 executable against writes and deletion while checking its SHA-256 and running
-the command. The host streams bounded artifact chunks to its matching Rust
-companion, which checks the ZIP's exact size and digest as it stages the bytes.
+the command. The host frames each Base64 artifact response for its matching Rust
+companion, which checks each chunk's exact length and the complete ZIP's size
+and digest as it stages the decoded bytes.
 The host publishes the synced archive only within the collection deadline.
 Actions recovery uses the recorded producer only if its digest still matches
 the host pin. Complete pending recoveries with

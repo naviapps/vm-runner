@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 import os
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from tests._receipt_fixture import receipt_binary
 from vm_runner import archive_tool, local
-from vm_runner.artifacts import MAXIMUM_BYTES, store_chunks
+from vm_runner.artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_windows_chunks
 from vm_runner.tart import Tart
 from vm_runner.vm import Runtime
 from vm_runner.workspace_source import copy_with_digest
@@ -69,7 +70,7 @@ class TartArtifactTransferTests(unittest.TestCase):
         first = self.root.resolve() / "first"
         second = self.root.resolve() / "second"
         for executable in (first, second):
-            executable.write_text("#!/bin/sh\nprintf '45\\n'\n")
+            executable.write_text("#!/bin/sh\nprintf '46\\n'\n")
             executable.chmod(0o700)
 
         digest = archive_tool._archive_tool_digest
@@ -311,26 +312,36 @@ class RetainedArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "artifact.zip"
             data = b"opaque bytes"
+            encoded = base64.b64encode(data)
             digest = hashlib.sha256(data).hexdigest()
             with self.assertRaisesRegex(RuntimeError, "checksum"):
-                store_chunks(path, [data], size=len(data), digest="0" * 64)
-            with self.assertRaisesRegex(RuntimeError, "size or checksum"):
-                store_chunks(path, [data], size=len(data) + 1, digest=digest)
-            with self.assertRaisesRegex(RuntimeError, "size or checksum"):
-                store_chunks(path, [data], size=len(data) - 1, digest=digest)
-            with self.assertRaisesRegex(RuntimeError, "size or checksum"):
-                store_chunks(path, [data, b"x" * (2 * 1024**2)], size=len(data), digest=digest)
+                store_windows_chunks(path, [encoded], size=len(data), digest="0" * 64)
+            for chunks, size, error in (
+                ([encoded], len(data) + 1, "truncated"),
+                ([encoded], len(data) - 1, "truncated"),
+                ([encoded + b"AAAA"], len(data), "encoded chunk size limit"),
+                ([encoded[:-1] + b"\n"], len(data), "invalid Base64"),
+                ([encoded, encoded], len(data), "size or checksum"),
+            ):
+                with (
+                    self.subTest(error=error, size=size),
+                    self.assertRaisesRegex(RuntimeError, error),
+                ):
+                    store_windows_chunks(path, chunks, size=size, digest=digest)
             with self.assertRaisesRegex(RuntimeError, "size limit"):
-                store_chunks(path, [data], size=MAXIMUM_BYTES + 1, digest=digest)
+                store_windows_chunks(path, [encoded], size=MAXIMUM_BYTES + 1, digest=digest)
             self.assertEqual(list(Path(directory).iterdir()), [])
             self.assertEqual(
-                store_chunks(path, [b"", data, b""], size=len(data), digest=digest)["bytes"],
+                store_windows_chunks(path, [encoded], size=len(data), digest=digest)["bytes"],
                 len(data),
             )
             changed = b"changed"
             with self.assertRaisesRegex(RuntimeError, "replace"):
-                store_chunks(
-                    path, [changed], size=len(changed), digest=hashlib.sha256(changed).hexdigest()
+                store_windows_chunks(
+                    path,
+                    [base64.b64encode(changed)],
+                    size=len(changed),
+                    digest=hashlib.sha256(changed).hexdigest(),
                 )
             self.assertEqual(path.read_bytes(), data)
 
@@ -341,8 +352,11 @@ class RetainedArtifactTests(unittest.TestCase):
             destination.symlink_to(foreign)
             data = b"verified guest artifact"
             with self.assertRaisesRegex(RuntimeError, "replace"):
-                store_chunks(
-                    destination, [data], size=len(data), digest=hashlib.sha256(data).hexdigest()
+                store_windows_chunks(
+                    destination,
+                    [base64.b64encode(data)],
+                    size=len(data),
+                    digest=hashlib.sha256(data).hexdigest(),
                 )
             self.assertFalse(foreign.exists())
             self.assertEqual(list(Path(directory).iterdir()), [destination])
@@ -353,7 +367,7 @@ class RetainedArtifactTests(unittest.TestCase):
             executable = root / "stalled-companion"
             executable.write_text(
                 "#!/bin/sh\n"
-                "if [ \"$1\" = --tart-extractor-protocol ]; then printf '45\\n'; exit; fi\n"
+                "if [ \"$1\" = --tart-extractor-protocol ]; then printf '46\\n'; exit; fi\n"
                 'touch "$(dirname "$2")/.vm-runner-output-stalled"\n'
                 "exec /bin/sleep 30\n"
             )
@@ -370,16 +384,16 @@ class RetainedArtifactTests(unittest.TestCase):
                     clock = 0.9
                 return process
 
-            data = b"x" * (2 * 1024**2)
+            data = b"x" * TRANSFER_BYTES
             with (
                 patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(executable)),
                 patch("subprocess.Popen", side_effect=spawn),
                 patch("vm_runner.artifacts.time.monotonic", side_effect=lambda: clock),
                 self.assertRaisesRegex(TimeoutError, "collection exceeded its deadline"),
             ):
-                store_chunks(
+                store_windows_chunks(
                     root / "artifacts.zip",
-                    [data],
+                    [base64.b64encode(data)],
                     size=len(data),
                     digest=hashlib.sha256(data).hexdigest(),
                     deadline=1,

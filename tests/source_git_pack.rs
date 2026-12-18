@@ -154,6 +154,23 @@ impl Fixture {
             .unwrap()
     }
 
+    fn export_batch(&self, destination: &Path, plan: Value) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
+            .arg("--export-source-git-packs-v1")
+            .arg(destination)
+            .stdin(self.stage(&serde_json::to_vec(&plan).unwrap()))
+            .output()
+            .unwrap()
+    }
+
+    fn pack_export(&self, name: &str, revision: &str) -> Value {
+        json!({
+            "name": name,
+            "origin": self.repository.as_os_str().as_encoded_bytes(),
+            "revision": revision,
+        })
+    }
+
     fn install_tart(&self, directory: &Path, archive: &[u8], size: usize, digest: &str) -> Output {
         Command::new(env!("CARGO_BIN_EXE_vm-runner-receipt"))
             .arg("--install-tart-sources-v1")
@@ -548,6 +565,83 @@ fn export_requires_private_staging_and_preserves_existing_destinations() {
     rejected(fixture.export(&destination, &fixture.revision), "");
     assert_eq!(destination.read_link().unwrap(), Path::new("missing"));
     assert_eq!(fixture.staging.read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn batch_export_matches_single_pack_bytes_and_digests() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let older = git(&other.repository, &["rev-parse", "HEAD~1"], b"");
+    let older = str::from_utf8(&older).unwrap().trim();
+    let mut recent = fixture.pack_export("recent.pack", &fixture.revision);
+    recent["policy"] = json!(r#"{"label":"Fixture"}"#);
+
+    let destination = fixture.staging.join("packs");
+    let output = fixture.export_batch(
+        &destination,
+        json!([recent, other.pack_export("older.pack", older)]),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let digests: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 1);
+    assert_eq!(destination.read_dir().unwrap().count(), 2);
+    for (source, name, revision) in [
+        (&fixture, "recent.pack", fixture.revision.as_str()),
+        (&other, "older.pack", older),
+    ] {
+        let single = source.staging.join("single.pack");
+        let output = source.export(&single, revision);
+        assert!(output.status.success(), "{output:?}");
+        let pack = fs::read(destination.join(name)).unwrap();
+        assert_eq!(pack, fs::read(single).unwrap());
+        assert_eq!(digests[name], sha256(&pack));
+        let metadata = fs::symlink_metadata(destination.join(name)).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.nlink(), 1);
+    }
+}
+
+#[test]
+fn batch_export_preserves_destination_on_policy_fetch_and_name_failures() {
+    let fixture = Fixture::new();
+    let destination = fixture.staging.join("packs");
+    let first = fixture.pack_export("first.pack", &fixture.revision);
+    let missing = fixture.pack_export("missing.pack", &"1".repeat(40));
+    let mut denied = fixture.pack_export("denied.pack", &fixture.revision);
+    denied["policy"] = json!(r#"{"label":"Fixture","reservedBasenames":["source.txt"]}"#);
+
+    for (plan, diagnostic) in [
+        (
+            json!([missing, denied]),
+            "Unsafe captured Fixture source path: source.txt",
+        ),
+        (json!([first, missing]), "Source Git fetch failed"),
+        (
+            json!([first, fixture.pack_export("FIRST.pack", &fixture.revision)]),
+            "Invalid or duplicate source pack name",
+        ),
+        (
+            json!([fixture.pack_export("../escape.pack", &fixture.revision)]),
+            "Invalid or duplicate source pack name",
+        ),
+        (json!([]), "Invalid number of source Git pack exports"),
+    ] {
+        rejected(fixture.export_batch(&destination, plan), diagnostic);
+        assert_eq!(fixture.staging.read_dir().unwrap().count(), 0);
+    }
+
+    fs::create_dir(&destination).unwrap();
+    fs::write(destination.join("keep"), b"existing data").unwrap();
+    rejected(
+        fixture.export_batch(&destination, json!([first])),
+        "Source pack destination already exists",
+    );
+    assert_eq!(fixture.staging.read_dir().unwrap().count(), 1);
+    assert_eq!(destination.read_dir().unwrap().count(), 1);
+    assert_eq!(
+        fs::read(destination.join("keep")).unwrap(),
+        b"existing data"
+    );
 }
 
 #[test]

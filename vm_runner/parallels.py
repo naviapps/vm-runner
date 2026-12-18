@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 from .archive_tool import _archive_tool
-from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_chunks
+from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_windows_chunks
 from .guest_environment import (
     guest_environment,
     windows_path,
@@ -1274,15 +1274,9 @@ class Parallels:
                     "$r=$s.Read($b,$n,$b.Length-$n);if($r -eq 0){throw 'Artifact transfer truncated'};$n+=$r};"
                     "[Console]::Out.Write([Convert]::ToBase64String($b))} finally {$s.Dispose()}"
                 )
-                encoded = execute(script)
-                if len(encoded) > (count + 2) // 3 * 4:
-                    raise RuntimeError("Guest artifact exceeds encoded chunk size limit")
-                chunk = base64.b64decode(encoded, validate=True)
-                if len(chunk) != count:
-                    raise RuntimeError("Guest artifact transfer truncated")
-                yield chunk
+                yield execute(script)
 
-        return store_chunks(
+        return store_windows_chunks(
             destination,
             chunks(),
             size=size,

@@ -20,7 +20,7 @@ from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import hosted_source_zip, receipt_binary
 from vm_runner import sources as source_inputs
 from vm_runner.config import load
-from vm_runner.local import _export_source_git_pack
+from vm_runner.local import _export_source_git_pack, export_source_git_packs
 from vm_runner.sources import (
     _source_zip,
     _write_archive,
@@ -92,6 +92,43 @@ def source_config(allowed):
 
 
 class LocalSourcePackAdapterTests(unittest.TestCase):
+    def test_adapter_submits_the_batch_and_returns_digests_by_filename(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            destination = root / "packs"
+            revision = "a" * 40
+            digests = {"app.pack": "b" * 64, "dependency.pack": "c" * 64}
+            policy = {"label": "App", "reservedRoots": ["secrets"]}
+            with (
+                patch("vm_runner.local._archive_tool") as tool,
+                patch("vm_runner.local._run_source_git", return_value=json.dumps(digests)) as run,
+            ):
+                self.assertEqual(
+                    export_source_git_packs(
+                        destination,
+                        [(name, root, revision) for name in digests],
+                        policies={"app.pack": policy},
+                    ),
+                    digests,
+                )
+            run.assert_called_once()
+            self.assertEqual(
+                run.call_args.args,
+                (tool.return_value, ["--export-source-git-packs-v1", str(destination)]),
+            )
+            self.assertEqual(
+                json.loads(run.call_args.kwargs["input"]),
+                [
+                    {
+                        "name": name,
+                        "origin": list(os.fsencode(root)),
+                        "revision": revision,
+                        "policy": json.dumps(policy) if name == "app.pack" else None,
+                    }
+                    for name in digests
+                ],
+            )
+
     def test_cancelled_successful_export_does_not_publish_a_pack(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

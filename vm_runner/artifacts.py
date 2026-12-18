@@ -60,8 +60,8 @@ def staged_artifact_receipt(path, reply, limit, *, optional=False):
     return {"bytes": size, "sha256": digest}
 
 
-def store_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=None):
-    """Keep a bounded, opaque transfer private until its full digest is verified."""
+def store_windows_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=None):
+    """Keep encoded Windows responses private until the companion verifies the ZIP."""
     timeout = "Windows artifact collection exceeded its deadline"
 
     def remaining():
@@ -88,6 +88,7 @@ def store_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=No
             staged.parent.resolve(strict=True) / staged.name,
             str(size),
             digest,
+            "--windows-base64-frames",
         ]
         reader, writer = socket.socketpair()
         try:
@@ -106,7 +107,7 @@ def store_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=No
                         for chunk in chunks:
                             writer.settimeout(remaining())
                             try:
-                                writer.sendall(chunk)
+                                writer.sendall(len(chunk).to_bytes(8, "little") + chunk)
                             except BrokenPipeError, ConnectionResetError:
                                 # Read the native diagnostic when it rejects the stream early.
                                 complete = False

@@ -29,7 +29,7 @@ from vm_runner import (
 from vm_runner import (
     windows_local_guest as guest,
 )
-from vm_runner.artifacts import TRANSFER_BYTES, store_chunks
+from vm_runner.artifacts import TRANSFER_BYTES, store_windows_chunks
 from vm_runner.config import load
 from vm_runner.local_windows import WindowsSession
 from vm_runner.parallels import Parallels
@@ -913,8 +913,11 @@ class WindowsSessionTests(unittest.TestCase):
             self.assertEqual(work, self.session.work)
             self.assertEqual(deadline, 310)
             self.assertEqual(path, self.root / "artifacts.zip")
-            return store_chunks(
-                path, [data], size=len(data), digest=hashlib.sha256(data).hexdigest()
+            return store_windows_chunks(
+                path,
+                [base64.b64encode(data)],
+                size=len(data),
+                digest=hashlib.sha256(data).hexdigest(),
             )
 
         self.vm.collect_artifacts.side_effect = collect
@@ -936,11 +939,11 @@ class WindowsSessionTests(unittest.TestCase):
 
     def test_partial_collection_is_discarded_without_claiming_a_retained_archive(self):
         def chunks():
-            yield b"partial"
+            yield base64.b64encode(b"partial")
             raise KeyboardInterrupt("collection interrupted")
 
         def collect(work, path, *, deadline):
-            return store_chunks(path, chunks(), size=16, digest="0" * 64)
+            return store_windows_chunks(path, chunks(), size=16, digest="0" * 64)
 
         self.vm.collect_artifacts.side_effect = collect
         with self.assertRaises(KeyboardInterrupt):

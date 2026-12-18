@@ -20,7 +20,7 @@ use rustix::fs::{
     openat, renameat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -37,6 +37,7 @@ use zip::ZipArchive;
 
 pub(super) const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
+const MAXIMUM_GIT_PACK_EXPORTS: usize = 256;
 const SOURCE_PACK_WORKERS: usize = 4;
 const ZIP_LIMIT: &str = "Source archive exceeds size limit";
 const WRITTEN_ARCHIVE_CHANGED: &str = "Source archive changed after writing";
@@ -710,19 +711,106 @@ pub(crate) fn export_git_pack(
         .file_name()
         .ok_or("Expected a source pack name")?;
     let directory = private_directory(parent)?;
-    with_git_pack_repository(parent, &directory, |stage| {
+    export_git_pack_into(origin, revision, parent, &directory, name)
+}
+
+fn require_new_pack_destination(directory: &File, name: &OsStr) -> Result<()> {
+    match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Err("Source pack destination already exists".into()),
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn export_git_pack_into(
+    origin: SourceOrigin<'_>,
+    revision: &str,
+    parent: &Path,
+    directory: &File,
+    name: &OsStr,
+) -> Result<String> {
+    with_git_pack_repository(parent, directory, |stage| {
         // Also reject names that alias the scratch directory on case-insensitive filesystems.
-        match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => return Err("Source pack destination already exists".into()),
-            Err(Errno::NOENT) => {}
-            Err(error) => return Err(error.into()),
-        }
+        require_new_pack_destination(directory, name)?;
         let path = fetch_git_pack(stage, origin, revision)?;
         let pack = check_git_pack(stage, &path)?;
         let (_, digest) = pack.read_file("Source pack changed while hashing", |_, _| Ok(()))?;
-        require_directory_identity(parent, &directory)?;
-        linkat(&pack.parent, pack.leaf, &directory, name, AtFlags::empty())?;
+        require_directory_identity(parent, directory)?;
+        linkat(&pack.parent, pack.leaf, directory, name, AtFlags::empty())?;
         Ok(digest)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitPackExport {
+    name: String,
+    origin: Vec<u8>,
+    revision: String,
+    policy: Option<String>,
+}
+
+impl GitPackExport {
+    fn origin(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.origin))
+    }
+}
+
+pub(crate) fn export_git_packs(
+    destination: &Path,
+    input: impl Read,
+    output: &mut impl Write,
+) -> Result<()> {
+    let mut bytes = Vec::new();
+    input
+        .take(MAXIMUM_PIN_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAXIMUM_PIN_BYTES {
+        return Err("Source Git pack export plan exceeds size limit".into());
+    }
+    let entries: Vec<GitPackExport> = serde_json::from_slice(&bytes)?;
+    if entries.is_empty() || entries.len() > MAXIMUM_GIT_PACK_EXPORTS {
+        return Err("Invalid number of source Git pack exports".into());
+    }
+    let mut names = HashSet::new();
+    for entry in &entries {
+        let name = &entry.name;
+        if name.is_empty()
+            || name.len() > 255
+            || name.starts_with('.')
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            || !names.insert(name.to_ascii_lowercase())
+        {
+            return Err("Invalid or duplicate source pack name".into());
+        }
+        if !entry.origin().is_absolute() || entry.origin.contains(&0) {
+            return Err("Local source origin must be an absolute path".into());
+        }
+        if !lower_hex(&entry.revision, &[40]) {
+            return Err("Source pack requires a full SHA-1 commit".into());
+        }
+    }
+    for entry in &entries {
+        if let Some(policy) = &entry.policy {
+            committed_git::validate(entry.origin(), &entry.revision, policy.as_bytes())?;
+        }
+    }
+    publish_source_directory(destination, |parent, directory| {
+        let mut digests = BTreeMap::new();
+        for entry in &entries {
+            let digest = export_git_pack_into(
+                SourceOrigin::Local(entry.origin()),
+                &entry.revision,
+                parent,
+                directory,
+                OsStr::new(&entry.name),
+            )?;
+            digests.insert(&entry.name, digest);
+        }
+        // A failed receipt write must leave the destination unpublished.
+        reply(output, digests)
     })
 }
 
@@ -734,7 +822,7 @@ pub(crate) fn restore_git_pack(
     sha256: &str,
 ) -> Result<()> {
     let before = source_git_pack::check_input(&mut input, size, revision, sha256)?;
-    publish_restored_pack(mirror, |_, staged| {
+    publish_source_directory(mirror, |_, staged| {
         restore_pack_in(staged, &input, &before, size, revision, sha256)
     })
 }
@@ -760,7 +848,7 @@ pub(crate) fn restore_tart_git_pack(
             "Expected an ordinary Tart source archive with a bounded Git pack range".into(),
         );
     }
-    publish_restored_pack(mirror, |path, staged| {
+    publish_source_directory(mirror, |path, staged| {
         let git = |args: &[&str], range: Option<(u64, u64)>| {
             if let Some((offset, size)) = range {
                 offline_query_with_input(
@@ -808,15 +896,18 @@ fn copy_pack_range(
     Ok(())
 }
 
-fn publish_restored_pack<T>(
-    mirror: &Path,
-    restore: impl FnOnce(&Path, &File) -> Result<T>,
+fn publish_source_directory<T>(
+    destination: &Path,
+    prepare: impl FnOnce(&Path, &File) -> Result<T>,
 ) -> Result<T> {
-    let parent = mirror
+    let parent = destination
         .parent()
         .ok_or("Expected a source staging directory")?;
-    let name = mirror.file_name().ok_or("Expected a source mirror name")?;
+    let name = destination
+        .file_name()
+        .ok_or("Expected a source directory name")?;
     let directory = private_directory(parent)?;
+    require_new_pack_destination(&directory, name)?;
     let require_parent = || require_directory_identity(parent, &directory);
     // Avoid case-folding aliases of the destination on case-insensitive filesystems.
     let mut staged_name = format!(".{}.0", std::process::id());
@@ -826,7 +917,7 @@ fn publish_restored_pack<T>(
     let stage = GitPackRepository::create(&directory, staged_name)?;
     let staged = parent.join(&stage.name);
     let result = (|| {
-        let restored = restore(&staged, &stage.directory)?;
+        let prepared = prepare(&staged, &stage.directory)?;
         require_parent()?;
         require_directory_identity(&staged, &stage.directory)?;
         renameat_with(
@@ -836,7 +927,7 @@ fn publish_restored_pack<T>(
             name,
             RenameFlags::NOREPLACE,
         )?;
-        Ok(restored)
+        Ok(prepared)
     })();
     if result.is_err() && require_parent().is_ok() {
         stage.remove(parent, &directory)?;
