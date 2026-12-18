@@ -129,9 +129,10 @@ operation. Local jobs with source upload alone capture the helper on first
 upload and install it after workspace initialization, within the upload
 deadline. Each helper invocation checks the exact job lease and pins the
 executable against writes and deletion while checking its SHA-256 and running
-the command. The host verifies the artifact ZIP's size and digest before
-retaining it. Actions recovery uses the recorded producer
-only if its digest still matches the host pin. Complete pending recoveries with
+the command. The host stages the bounded artifact chunks and uses the matching
+Rust companion to verify the ZIP's exact size and digest before retaining it.
+Actions recovery uses the recorded producer only if its digest still matches
+the host pin. Complete pending recoveries with
 their original controller before upgrading. The current controller restores the
 baseline when an earlier or incomplete receipt cannot authorize collection.
 

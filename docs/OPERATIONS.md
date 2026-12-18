@@ -18,7 +18,7 @@ Install only the host tools for the jobs you will run:
 | Checkout and checks                          | Git and `mise` for Python and check tools.   |
 | Actions management and private source export | Authenticated `gh`.                          |
 | macOS workers                                | Native Tart on Apple Silicon.                |
-| Local workspace runs and Tart artifacts      | [`vm-runner-receipt`](../README.md#install). |
+| Local workspace runs and artifact collection | [`vm-runner-receipt`](../README.md#install). |
 | Windows workers                              | Parallels Desktop and `prlctl`.              |
 
 Set `host.tart` to the native [Tart executable](https://github.com/openai/tart/releases/tag/2.41.1).
@@ -335,11 +335,12 @@ Hosted TAR input and retained ZIP output may each use up to 64 MiB.
 Windows collection uses the reviewed ARM64 Rust helper. It supports long paths
 and hidden files, rejects reparse points and transfers bounded chunks. It clamps
 timestamps in the ZIP while preserving the originals and checks the 64 MiB
-uncompressed limit before packing. Keep build caches outside the artifact
-directory. The helper runs under the job's lease. The ZIP comment binds the
-artifact and archive paths, and the archive hash covers all bytes including the
-final directory. A retry after a lost response accepts an existing ZIP only
-when it matches the archive regenerated within that job.
+uncompressed limit before packing. The matching Rust host companion checks the
+staged ZIP's exact length and SHA-256 before publication. Keep build caches
+outside the artifact directory. The guest helper runs under the job's lease.
+The ZIP comment binds the artifact and archive paths, and the archive hash
+covers all bytes including the final directory. A retry after a lost response
+accepts an existing ZIP only when it matches the archive regenerated within that job.
 
 The receipt preserves GitHub's terminal conclusion even if artifact retention fails;
 the overall controller outcome and VM cleanup are recorded separately. The Tart

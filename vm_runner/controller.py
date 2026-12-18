@@ -12,7 +12,6 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from .artifacts import copy_with_digest
 from .config import DEFAULT_POLL_SECONDS, match_profile
 from .github import GitHub, GitHubError, GitHubPaginationChanged, queued_job_reason
 from .parallels import (
@@ -45,6 +44,7 @@ from .vm import (
     require_native_tart,
     require_tart_volume,
 )
+from .workspace_source import copy_with_digest
 
 
 def _archive_version(stream):
@@ -78,7 +78,7 @@ def archive(config, platform):
         temporary = Path(staging) / path.name
         with temporary.open("x+b", buffering=0) as stream:
             with urllib.request.urlopen(asset["url"], timeout=60) as source:
-                _, actual = copy_with_digest(source, stream)
+                actual = copy_with_digest(source, stream)
             if actual != digest:
                 raise RuntimeError("Official runner archive checksum mismatch")
             stream.seek(0)

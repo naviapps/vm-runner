@@ -11,10 +11,11 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests._receipt_fixture import receipt_binary
-from vm_runner import local
-from vm_runner.artifacts import MAXIMUM_BYTES, copy_with_digest, store_chunks
+from vm_runner import archive_tool, local
+from vm_runner.artifacts import MAXIMUM_BYTES, store_chunks
 from vm_runner.tart import Tart
 from vm_runner.vm import Runtime
+from vm_runner.workspace_source import copy_with_digest
 
 
 class TartArtifactTransferTests(unittest.TestCase):
@@ -68,10 +69,10 @@ class TartArtifactTransferTests(unittest.TestCase):
         first = self.root.resolve() / "first"
         second = self.root.resolve() / "second"
         for executable in (first, second):
-            executable.write_text("#!/bin/sh\nprintf '34\\n'\n")
+            executable.write_text("#!/bin/sh\nprintf '35\\n'\n")
             executable.chmod(0o700)
 
-        digest = local._archive_tool_digest
+        digest = archive_tool._archive_tool_digest
 
         def revoke_execute(path):
             sha256 = digest(path)
@@ -83,18 +84,18 @@ class TartArtifactTransferTests(unittest.TestCase):
             patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(first)),
             patch("subprocess.run", wraps=subprocess.run) as run,
         ):
-            local._archive_tool(protocol_cache=cache)
-            local._archive_tool(protocol_cache=cache)
+            archive_tool._archive_tool(protocol_cache=cache)
+            archive_tool._archive_tool(protocol_cache=cache)
             with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(second)):
-                local._archive_tool(protocol_cache=cache)
-            with patch.object(local, "_archive_tool_digest", side_effect=revoke_execute):
+                archive_tool._archive_tool(protocol_cache=cache)
+            with patch.object(archive_tool, "_archive_tool_digest", side_effect=revoke_execute):
                 with self.assertRaises(PermissionError):
-                    local._archive_tool(protocol_cache=cache)
+                    archive_tool._archive_tool(protocol_cache=cache)
             first.chmod(0o700)
             first.write_text("#!/bin/sh\nprintf 'wrong protocol\\n'\n")
             for _ in range(2):
                 with self.assertRaisesRegex(ValueError, "incompatible archive protocol"):
-                    local._archive_tool(protocol_cache=cache)
+                    archive_tool._archive_tool(protocol_cache=cache)
 
         self.assertEqual(
             [call.args[0][0] for call in run.call_args_list], [first, second, first, first, first]
@@ -234,7 +235,7 @@ class TartArtifactTransferTests(unittest.TestCase):
             save=Mock(),
             vm=self.vm,
             log=self.vm.log,
-            tart_extractor=local._ArchiveTool(
+            tart_extractor=archive_tool._ArchiveTool(
                 companion, hashlib.sha256(companion.read_bytes()).hexdigest()
             ),
         )
@@ -277,6 +278,9 @@ class TartArtifactTransferTests(unittest.TestCase):
 
 
 class RetainedArtifactTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary())))
+
     def test_copied_stream_requires_complete_staging_writes(self):
         output = Mock()
         output.write.return_value = 1
@@ -290,6 +294,10 @@ class RetainedArtifactTests(unittest.TestCase):
             digest = hashlib.sha256(data).hexdigest()
             with self.assertRaisesRegex(RuntimeError, "checksum"):
                 store_chunks(path, [data], size=len(data), digest="0" * 64)
+            with self.assertRaisesRegex(RuntimeError, "size or checksum"):
+                store_chunks(path, [data], size=len(data) + 1, digest=digest)
+            with self.assertRaisesRegex(RuntimeError, "size or checksum"):
+                store_chunks(path, [data], size=len(data) - 1, digest=digest)
             with self.assertRaisesRegex(RuntimeError, "size limit"):
                 store_chunks(path, [data], size=MAXIMUM_BYTES + 1, digest=digest)
             self.assertEqual(list(Path(directory).iterdir()), [])

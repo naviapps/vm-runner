@@ -7,8 +7,9 @@ import subprocess
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from .archive_tool import _archive_tool
 from .artifacts import MAXIMUM_BYTES, staged_output
-from .local import _archive_tool, _run_source_git
+from .local import _run_source_git
 from .sources import MAXIMUM_PIN_BYTES, SOURCE_ZIP_TIMEOUT, manifest_path, read_pins
 from .workspace_source import _identity
 

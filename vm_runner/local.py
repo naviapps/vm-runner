@@ -4,14 +4,12 @@ Callers own payload validation, command selection and result acceptance. This mo
 never imports a product or treats a successful guest command as product acceptance.
 """
 
-import hashlib
 import json
 import os
 import re
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -20,6 +18,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from .archive_tool import _archive_tool, _ArchiveTool
 from .artifacts import staged_output, synced_artifact_output
 from .parallels import Parallels, _require_windows_helper_pin, prepare_windows_source_helper
 from .state import (
@@ -83,62 +82,6 @@ def _check_artifact_root(root):
     vm_name(root)
     if root.casefold() in {"lease.json", "vm.log", "guest-results.tar"}:
         raise ValueError("Artifact root collides with an execution record")
-
-
-def _archive_tool_digest(path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("Expected an ordinary VM Runner archive executable")
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-@dataclass(frozen=True)
-class _ArchiveTool:
-    path: Path
-    sha256: str
-
-    def verify(self):
-        if _archive_tool_digest(self.path) != self.sha256:
-            raise ValueError("VM Runner archive executable changed after preflight")
-
-    def run(self, arguments, *, failure, stdout=subprocess.PIPE, **options):
-        self.verify()
-        result = subprocess.run(
-            [self.path, *arguments], stdout=stdout, stderr=subprocess.PIPE, check=False, **options
-        )
-        self.verify()
-        if result.returncode:
-            diagnostic = (
-                result.stderr.decode(errors="replace").strip().removeprefix("vm-runner-receipt: ")
-            )
-            raise ValueError(diagnostic or failure)
-        return result
-
-
-def _archive_tool(*, timeout=5, protocol_cache=None):
-    path = Path(
-        os.environ.get("VM_RUNNER_RECEIPT_BIN", Path(sys.executable).with_name("vm-runner-receipt"))
-    )
-    hint = "Install the matching host vm-runner-receipt or set VM_RUNNER_RECEIPT_BIN"
-    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-        raise ValueError(hint)
-    path = path.resolve(strict=True)
-    helper = _ArchiveTool(path, _archive_tool_digest(path))
-    if protocol_cache is not None and helper in protocol_cache and os.access(path, os.X_OK):
-        return helper
-    result = subprocess.run(
-        [path, "--tart-extractor-protocol"],
-        capture_output=True,
-        timeout=min(timeout, 5),
-        check=False,
-    )
-    if result.returncode or result.stdout.strip() != b"34":
-        raise ValueError(f"{hint}: incompatible archive protocol")
-    helper.verify()
-    if protocol_cache is not None:
-        protocol_cache.add(helper)
-    return helper
 
 
 def _capture_file_to(path, output, maximum_bytes, companion, *, label, timeout=None, options=()):

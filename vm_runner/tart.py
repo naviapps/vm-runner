@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from .archive_tool import _archive_tool
 from .artifacts import MAXIMUM_BYTES, staged_output
 from .guest_environment import guest_environment, posix_profile_environment, posix_profile_path
 from .sources import VerifiedSourceArchive
@@ -143,7 +144,7 @@ def prepare_tart_source_install(
     archive, receipt, *, os_major, captured, companion=None, protocol_cache=None
 ):
     """Bind the ZIP and freeze the exact reviewed companion before the VM starts."""
-    from .local import _archive_tool, _capture_file_to
+    from .local import _capture_file_to
 
     path = Path(archive)
     size, digest = receipt.get("bytes"), receipt.get("sha256")
@@ -329,7 +330,7 @@ class Tart(TartVM):
         source.verify()
 
     def collect_artifacts(self, directory, destination, *, protocol_cache=None):
-        from .local import _archive_tool, collect_tart_archive, tart_archive_command
+        from .local import collect_tart_archive, tart_archive_command
 
         destination = Path(destination)
         tool = _archive_tool(protocol_cache=protocol_cache)

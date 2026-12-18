@@ -1942,6 +1942,24 @@ class ParallelsTests(unittest.TestCase):
                 self.vm.powershell.assert_called_once()
         self.assertFalse(destination.exists())
 
+    def test_artifact_transfer_requires_matching_host_companion_before_reading_chunks(self):
+        root = Path(self.temporary.name).resolve()
+        destination = root / "artifacts.zip"
+        old_helper = root / "old-vm-runner-receipt"
+        old_helper.write_text("#!/bin/sh\nprintf '34\\n'\n")
+        old_helper.chmod(0o700)
+        directory, _ = self.native_artifact_transfer()
+        metadata = json.dumps({"bytes": 1, "sha256": "a" * 64}).encode()
+        self.vm.powershell = Mock(return_value=Mock(stdout=metadata))
+        with (
+            patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(old_helper)),
+            self.assertRaisesRegex(ValueError, "incompatible archive protocol"),
+        ):
+            self.vm.collect_artifacts(directory, destination)
+        self.vm.powershell.assert_called_once()
+        self.assertFalse(destination.exists())
+        self.assertFalse(list(root.glob(".artifact-*")))
+
     def test_artifact_transfer_reassembles_bounded_chunks_and_rejects_truncation(self):
         directory, _ = self.native_artifact_transfer()
         data = b"a" * (1024 * 1024) + b"tail"
@@ -2002,12 +2020,19 @@ class ParallelsTests(unittest.TestCase):
         metadata = json.dumps(
             {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         ).encode()
-        self.vm.powershell = Mock(
-            side_effect=[Mock(stdout=metadata), Mock(stdout=base64.b64encode(data[:-4]))]
-        )
+        clock = 5
+
+        def powershell(script, **_):
+            nonlocal clock
+            if "--archive-artifacts-windows-v1" in script:
+                return Mock(stdout=metadata)
+            clock = 11
+            return Mock(stdout=base64.b64encode(data[:-4]))
+
+        self.vm.powershell = Mock(side_effect=powershell)
         output = Path(self.temporary.name) / "artifacts.zip"
         with (
-            patch("vm_runner.parallels.time.monotonic", side_effect=[5, 8, 11]),
+            patch("vm_runner.parallels.time.monotonic", side_effect=lambda: clock),
             self.assertRaisesRegex(TimeoutError, "collection exceeded its deadline"),
         ):
             self.vm.collect_artifacts(directory, output, deadline=10)

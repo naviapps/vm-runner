@@ -225,7 +225,30 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("34");
+            println!("35");
+            return Ok(());
+        }
+        Some("--verify-artifact-transfer-v1") => {
+            let args: Vec<_> = arguments.skip(1).collect();
+            let [size, expected] = args.as_slice() else {
+                return Err("--verify-artifact-transfer-v1 requires EXACT_BYTES SHA256".into());
+            };
+            let size = size
+                .to_str()
+                .and_then(|size| size.parse::<u64>().ok())
+                .filter(|size| (1..=archive::MAXIMUM_BYTES).contains(size))
+                .ok_or("Guest artifact exceeds size limit")?;
+            let expected = expected
+                .to_str()
+                .filter(|digest| receipt::lower_hex(digest, &[64]))
+                .ok_or("Unexpected Windows artifact collection checksum")?;
+            let mismatch = "Guest artifact size or checksum differs";
+            let digest = digest::DigestReader::new(io::stdin().lock(), size)
+                .finish()
+                .map_err(|_| mismatch)?;
+            if digest != expected {
+                return Err(mismatch.into());
+            }
             return Ok(());
         }
         Some("--collect-tart-v1") => {

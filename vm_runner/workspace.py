@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import local
 from .archive_paths import MAXIMUM_BYTES
+from .archive_tool import _archive_tool
 from .guest_environment import (
     guest_environment,
     posix_profile_environment,
@@ -71,7 +72,7 @@ def snapshot_workspace(workspace, *, maximum_bytes=MAXIMUM_BYTES):
         raise ValueError("An explicit bounded source size is required")
     root = Path(workspace).resolve(strict=True)
     _require_workspace_root(root)
-    result = local._archive_tool().run(
+    result = _archive_tool().run(
         ["--snapshot-workspace-v3", root, str(maximum_bytes)],
         input=json.dumps({"root": _root_identity(root.lstat())}).encode(),
         failure="Workspace source capture failed",
@@ -234,7 +235,7 @@ def verify_workspace(
         ExitStack() as resources,
     ):
         staging = Path(temporary)
-        companion = local._archive_tool()
+        companion = _archive_tool()
         input_file = staging / "command.stdin"
         command_input = (
             local._capture_file(

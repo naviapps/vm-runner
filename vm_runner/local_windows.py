@@ -16,6 +16,7 @@ from pathlib import Path, PureWindowsPath
 from typing import BinaryIO, Callable
 
 from .archive_paths import MAXIMUM_BYTES
+from .archive_tool import _archive_tool
 from .artifacts import TRANSFER_BYTES
 from .guest_environment import (
     environment_values,
@@ -95,7 +96,7 @@ class _VerifiedGitSources(_ValidatedSource):
 @contextmanager
 def _source_snapshot(payload, *, deadline):
     """Freeze and validate the bytes before acquiring guest workspace ownership."""
-    from .local import _archive_tool, _capture_file_to
+    from .local import _capture_file_to
 
     path = Path(payload).resolve(strict=True)
     with tempfile.TemporaryFile(buffering=0) as snapshot:
@@ -136,8 +137,6 @@ def _source_guard(path, stream):
 
 
 def _prepare_source_zip(stream, size, read_members):
-    from .local import _archive_tool
-
     try:
         result = _archive_tool().run(
             [

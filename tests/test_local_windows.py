@@ -1291,6 +1291,7 @@ class WindowsJobTests(unittest.TestCase):
         self.vm.cleanup.assert_called_once()
 
     def test_collection_discards_archive_completed_after_deadline_and_restores_baseline(self):
+        self.enterContext(patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary())))
         data = b"valid fixture artifacts"
         digest = hashlib.sha256(data).hexdigest()
         clock = 10
@@ -1316,9 +1317,9 @@ class WindowsJobTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0)
 
         @contextmanager
-        def sync(pending):
+        def sync(pending, **options):
             nonlocal clock
-            with synced_artifact_output(pending) as stream:
+            with synced_artifact_output(pending, **options) as stream:
                 yield stream
             clock = 15
 

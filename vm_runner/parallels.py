@@ -1248,10 +1248,6 @@ class Parallels:
             ),
         )
 
-        def check_deadline():
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("Windows artifact collection exceeded its deadline")
-
         def execute(script):
             try:
                 return self._idempotent_powershell(
@@ -1267,7 +1263,8 @@ class Parallels:
 
         result = json.loads(execute(script))
         if result is None:
-            check_deadline()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Windows artifact collection exceeded its deadline")
             return None
         if not isinstance(result, dict) or set(result) != {"bytes", "sha256"}:
             raise RuntimeError("Unexpected Windows artifact collection result")
@@ -1304,7 +1301,7 @@ class Parallels:
             chunks(),
             size=size,
             digest=digest,
-            before_publish=check_deadline,
+            deadline=deadline,
         )
 
     def _observe_stopped(self, process):

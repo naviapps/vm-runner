@@ -1,13 +1,15 @@
 """Bounded opaque guest artifacts. Never extract or execute their contents on the host."""
 
 import os
+import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from .archive_paths import MAXIMUM_BYTES as MAXIMUM_BYTES
+from .archive_tool import _archive_tool
 from .workspace_source import TRANSFER_BYTES as TRANSFER_BYTES
-from .workspace_source import copy_with_digest as copy_with_digest
 
 
 @contextmanager
@@ -27,35 +29,56 @@ def staged_output(path, *, prefix, conflict=None, optional=False):
 
 
 @contextmanager
-def synced_artifact_output(path, *, permissions=0o666):
+def synced_artifact_output(path, *, permissions=0o666, readback=False):
     """Create new archive bytes and sync them only after the transfer is accepted."""
-    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, permissions)) as output:
+    mode = "x+b" if readback else "xb"
+    with open(path, mode, opener=lambda name, flags: os.open(name, flags, permissions)) as output:
         yield output
         output.flush()
         os.fsync(output.fileno())
 
 
-def store_chunks(path, chunks, *, size, digest, before_publish=None):
+def store_chunks(path, chunks, *, size, digest, deadline=None):
     """Keep a bounded, opaque transfer private until its full digest is verified."""
+    timeout = "Windows artifact collection exceeded its deadline"
+
+    def remaining():
+        budget = 60 if deadline is None else deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError(timeout)
+        return budget
+
     if type(size) is not int or not 0 < size <= MAXIMUM_BYTES:
         raise RuntimeError("Guest artifact exceeds size limit")
     path = Path(path)
     mismatch = "Guest artifact size or checksum differs"
+    try:
+        companion = _archive_tool(timeout=remaining())
+    except subprocess.TimeoutExpired as error:
+        raise TimeoutError(timeout) from error
     with staged_output(
         path,
         prefix=".artifact-",
         conflict=RuntimeError("Refusing to replace an existing artifact"),
     ) as staged:
-        with synced_artifact_output(staged) as output:
-            received, actual_digest = copy_with_digest(
-                chunks,
-                output,
-                maximum_bytes=size,
-                overflow_message=mismatch,
-                overflow_error=RuntimeError,
-            )
-            if received != size or actual_digest != digest:
-                raise RuntimeError(mismatch)
-        if before_publish is not None:
-            before_publish()
-    return {"path": str(path), "bytes": received, "sha256": digest}
+        with synced_artifact_output(staged, readback=True) as output:
+            for chunk in chunks:
+                if output.tell() + len(chunk) > size:
+                    raise RuntimeError(mismatch)
+                if output.write(chunk) != len(chunk):
+                    raise OSError("Incomplete write while staging transfer")
+            output.seek(0)
+            try:
+                companion.run(
+                    ["--verify-artifact-transfer-v1", str(size), digest],
+                    stdin=output,
+                    stdout=subprocess.DEVNULL,
+                    timeout=remaining(),
+                    failure="Guest artifact verification failed",
+                )
+            except subprocess.TimeoutExpired as error:
+                raise TimeoutError(timeout) from error
+            except ValueError as error:
+                raise RuntimeError(str(error)) from error
+        remaining()
+    return {"path": str(path), "bytes": size, "sha256": digest}

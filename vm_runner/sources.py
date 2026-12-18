@@ -18,6 +18,7 @@ from typing import BinaryIO
 from urllib.parse import quote
 
 from .archive_paths import MAXIMUM_BYTES
+from .archive_tool import _archive_tool
 from .artifacts import staged_output
 from .state import _private_file, kill_process_group, run_cancellable
 from .workspace_source import _identity, _safe_name
@@ -54,8 +55,6 @@ def manifest_path(name):
 
 def read_pins(workspace, relative_path, *, companion=None):
     """Open the declared file beneath the captured workspace without following links."""
-    from .local import _archive_tool
-
     path = manifest_path(os.fspath(relative_path))
     helper = _archive_tool() if companion is None else companion
     return helper.run(
@@ -242,8 +241,6 @@ def prepared(
     config, repository, head, github, directory, *, windows_upload=False, protocol_cache=None
 ):
     """Return the retained archive and keep the Rust-verified upload open."""
-    from .local import _archive_tool
-
     identity = config["repositories"][repository]
     allowed = identity.get("sources", {})
     if not allowed:
@@ -300,8 +297,6 @@ def validate_archive(
     archive, captured, destination, *, source_manifest, maximum_bytes=MAXIMUM_BYTES
 ):
     """Freeze offline Git sources and verify the captured pins before any VM operation."""
-    from .local import _archive_tool
-
     companion = _archive_tool()
     return validate_pinned_archive(
         archive,
@@ -366,8 +361,6 @@ def capture_pinned_archive(
 
 @contextmanager
 def _verified_pinned_archive(archive, staged, pin_bytes, maximum_bytes, companion):
-    from .local import _archive_tool
-
     if companion is None:
         companion = _archive_tool()
     invalid = "Offline source archive: invalid capture receipt"

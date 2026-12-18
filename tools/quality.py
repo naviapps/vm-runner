@@ -28,7 +28,7 @@ def source_files():
         )
         names = set(filter(None, names))
     else:
-        from vm_runner.local import _archive_tool
+        from vm_runner.archive_tool import _archive_tool
 
         selection_hash = os.environ.get("VM_RUNNER_SOURCE_FILES_SHA256")
         if not selection_hash:

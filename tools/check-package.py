@@ -95,13 +95,22 @@ def check_installation(run, work, environment, package, companion, interpreter, 
     assert example == (ROOT / "vm_runner/config.example.toml").read_bytes()
     assert not list(first_use.iterdir()), "Printing the example wrote host state"
     probe = r"""
-import importlib.metadata, json, sys
+import hashlib, importlib.metadata, json, sys
 from pathlib import Path
 import vm_runner
-from vm_runner.local import _archive_tool
+from vm_runner.artifacts import store_chunks
+from vm_runner.archive_tool import _archive_tool
 
 helper = Path(sys.executable).with_name("vm-runner-receipt").resolve(strict=True)
 assert _archive_tool().path == helper
+data = b"opaque guest artifact"
+digest = hashlib.sha256(data).hexdigest()
+artifact = Path("artifacts.zip")
+assert store_chunks(artifact, [data[:5], data[5:]], size=len(data), digest=digest) == {
+    "path": str(artifact), "bytes": len(data), "sha256": digest,
+}
+assert artifact.read_bytes() == data
+artifact.unlink()
 root = Path(vm_runner.__file__).parent
 for resource in (
     "windows_guest_files.py",
