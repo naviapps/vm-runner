@@ -8,8 +8,8 @@ use super::workspace_git::{fetch_source, offline_query};
 use super::writer::ZipWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file,
-    capture_pins, file_identity, hex_digest, open_directory, open_member, stat_identity,
-    visit_windows_zip,
+    capture_pins, file_identity, hex_digest, invalid_source_zip, open_directory, open_member,
+    regular_zip_member, stat_identity, supported_zip_compression, visit_windows_zip,
 };
 use crate::receipt::lower_hex;
 use crate::source_git_pack::{self, BRANCH_REF};
@@ -31,7 +31,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-use zip::{CompressionMethod, ZipArchive};
+use zip::ZipArchive;
 
 pub(super) const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
@@ -473,29 +473,24 @@ pub(crate) fn write_local(
     Ok(receipt)
 }
 
-fn invalid(error: zip::result::ZipError) -> String {
-    format!("Invalid source ZIP: {error}")
-}
-
 fn read_manifest(
     archive: &mut ZipArchive<BufReader<File>>,
     limit: u64,
     manifest_limit: u64,
 ) -> Result<(Vec<Pack>, Vec<u8>)> {
-    visit_windows_zip(archive, limit, invalid, |_, _, directory, entry| {
-        let attributes = entry.external_attributes();
-        if directory
-            || attributes & 0x18 != 0
-            || (attributes >> 16) & 0o170000 == 0o040000
-            || !matches!(
-                entry.compression(),
-                CompressionMethod::Stored | CompressionMethod::Deflated
-            )
-        {
-            return Err("Unsupported source ZIP member".into());
-        }
-        Ok(())
-    })?;
+    visit_windows_zip(
+        archive,
+        limit,
+        invalid_source_zip,
+        |_, _, directory, entry| {
+            if !regular_zip_member(entry, directory)
+                || !supported_zip_compression(entry.compression())
+            {
+                return Err("Unsupported source ZIP member".into());
+            }
+            Ok(())
+        },
+    )?;
     let bytes = {
         let mut entry = archive
             .by_name(MANIFEST)
@@ -531,7 +526,7 @@ fn install_archive_pack(
     mirror: &File,
     item: &Pack,
 ) -> Result<()> {
-    let entry = archive.by_name(&item.pack).map_err(invalid)?;
+    let entry = archive.by_name(&item.pack).map_err(invalid_source_zip)?;
     let size = entry.size();
     let mut content = DigestReader::new(entry, size);
     let mut file = new_private_file(directory, &item.pack)?;
@@ -851,7 +846,7 @@ pub(crate) fn verify_offline(
     };
     recheck(&sealed)?;
     sealed.rewind()?;
-    let mut archive = ZipArchive::new(BufReader::new(sealed)).map_err(invalid)?;
+    let mut archive = ZipArchive::new(BufReader::new(sealed)).map_err(invalid_source_zip)?;
     let (manifest, encoded) = read_manifest(&mut archive, limit, MAXIMUM_MANIFEST_BYTES)?;
     match_pins(&manifest, pins)?;
 

@@ -10,8 +10,8 @@ mod workspace_git;
 mod writer;
 
 use crate::archive_policy::{
-    Kind, MAXIMUM_ZIP_ENTRIES, Paths, case_fold, exact_parts, invalid_source_zip, visit_source_zip,
-    visit_windows_zip,
+    Kind, MAXIMUM_ZIP_ENTRIES, Paths, case_fold, exact_parts, invalid_source_zip,
+    regular_zip_member, supported_zip_compression, visit_source_zip, visit_windows_zip,
 };
 pub(crate) use crate::archive_writer::MAXIMUM_BYTES;
 use crate::digest::DigestReader;
@@ -376,16 +376,15 @@ fn read_tar<'a, R: Read + 'a>(
         } else {
             name
         };
-        let first = exact_parts(name)?
-            .next()
-            .expect("a validated name has a part");
+        let parts = exact_parts(name)?;
+        let first = parts.clone().next().expect("a validated name has a part");
         if first != root.get_or_insert_with(|| first.to_owned()) {
             return Err("Retained Tart archive has an unsafe or duplicate member".into());
         }
         if first == name && !directory {
             return Err("Retained Tart archive root must be a directory".into());
         }
-        paths.add(name, directory, Kind::Tar)?;
+        paths.add_parts(name, parts, directory, Kind::Tar)?;
         consume(name, &mut entry)?;
         seen = true;
     }
@@ -609,10 +608,7 @@ pub(super) fn prepare_source_zip(
         reserved,
         |index, name, directory, entry| {
             if let Some(selected) = selected.get_mut(name) {
-                let attributes = entry.external_attributes();
-                // DOS directory and volume-label bits can describe a non-file without a slash.
-                if directory || attributes & 0x18 != 0 || (attributes >> 16) & 0o170000 == 0o040000
-                {
+                if !regular_zip_member(entry, directory) {
                     return Err(format!("Expected a regular source ZIP member: {name}").into());
                 }
                 *selected = Some(index);
@@ -668,10 +664,7 @@ fn zip_member_digests(reader: &mut BufReader<&File>, requested: &HashSet<&str>) 
                 if directory {
                     return Err("Expected a regular Windows artifact member".into());
                 }
-                if !matches!(
-                    entry.compression(),
-                    zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-                ) {
+                if !supported_zip_compression(entry.compression()) {
                     return Err("Unsupported retained Windows artifact compression".into());
                 }
                 selected.push((name.to_owned(), index));

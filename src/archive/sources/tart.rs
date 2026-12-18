@@ -1,8 +1,9 @@
 //! Install a hosted source ZIP in a private Tart job directory.
 
 use super::{
-    DIRECTORY_FLAGS, DigestReader, MANIFEST, Result, file_origin, install_archive_pack, invalid,
-    new_private_file, private_directory, read_manifest, require_directory_identity,
+    DIRECTORY_FLAGS, DigestReader, MANIFEST, Result, file_origin, install_archive_pack,
+    invalid_source_zip, new_private_file, private_directory, read_manifest,
+    require_directory_identity,
 };
 use crate::receipt::lower_hex;
 use rustix::fs::{AtFlags, Mode, RenameFlags, mkdirat, openat, renameat_with, statat, unlinkat};
@@ -43,7 +44,7 @@ fn capture_zip(
         return Err("Expected a source ZIP starting with a local member header".into());
     }
     captured.rewind()?;
-    Ok(ZipArchive::new(BufReader::new(captured)).map_err(invalid)?)
+    Ok(ZipArchive::new(BufReader::new(captured)).map_err(invalid_source_zip)?)
 }
 
 pub(crate) fn install(directory: &Path, bytes: u64, sha256: &str, input: impl Read) -> Result<()> {

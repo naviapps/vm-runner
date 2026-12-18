@@ -799,7 +799,7 @@ fn write(
             continue;
         }
         let mut parts = source_parts(name)?;
-        paths.add(name, false, kind)?;
+        paths.add_parts(name, parts.clone(), false, kind)?;
         expanded = expanded.saturating_add(record.member.bytes);
         if kind == Kind::Zip
             && parts.next().is_some_and(|part| {

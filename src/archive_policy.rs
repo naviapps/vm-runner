@@ -5,7 +5,7 @@ use caseless::Caseless;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use unicode_normalization::UnicodeNormalization;
-use zip::ZipArchive;
+use zip::{CompressionMethod, ZipArchive};
 
 pub(crate) const MAXIMUM_ZIP_ENTRIES: usize = 100_000;
 
@@ -41,7 +41,18 @@ pub(crate) fn case_fold(value: impl Iterator<Item = char>) -> impl Iterator<Item
 
 impl Paths {
     pub(crate) fn add(&mut self, name: &str, directory: bool, kind: Kind) -> Check<()> {
-        let mut parts = exact_parts(name)?.peekable();
+        self.add_parts(name, exact_parts(name)?, directory, kind)
+    }
+
+    // The caller passes the parts already validated by exact_parts(name).
+    pub(crate) fn add_parts<'a>(
+        &mut self,
+        name: &'a str,
+        parts: impl Iterator<Item = &'a str>,
+        directory: bool,
+        kind: Kind,
+    ) -> Check<()> {
+        let mut parts = parts.peekable();
         let mut parent = 0;
         while let Some(part) = parts.next() {
             let last = parts.peek().is_none();
@@ -161,6 +172,23 @@ pub(crate) fn invalid_source_zip(error: impl std::fmt::Display) -> String {
     format!("Invalid source ZIP: {error}")
 }
 
+pub(crate) fn supported_zip_compression(method: CompressionMethod) -> bool {
+    matches!(
+        method,
+        CompressionMethod::Stored | CompressionMethod::Deflated
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn regular_zip_member(
+    entry: &zip::read::ZipFile<'_, impl Read>,
+    directory: bool,
+) -> bool {
+    let attributes = entry.external_attributes();
+    // DOS directory and volume-label bits can describe a non-file without a slash.
+    !directory && attributes & 0x18 == 0 && (attributes >> 16) & 0o170000 != 0o040000
+}
+
 pub(crate) fn visit_source_zip<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     maximum_bytes: u64,
@@ -172,12 +200,7 @@ pub(crate) fn visit_source_zip<R: Read + Seek>(
         maximum_bytes,
         invalid_source_zip,
         |index, name, directory, entry| {
-            if !directory
-                && !matches!(
-                    entry.compression(),
-                    zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-                )
-            {
+            if !directory && !supported_zip_compression(entry.compression()) {
                 return Err(format!("Unsupported source ZIP compression: {name}").into());
             }
             let root = name
