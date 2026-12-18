@@ -147,7 +147,7 @@ pub(super) fn store_chunk(
     Ok(COMPLETE)
 }
 
-pub(super) fn verify_archive(mut input: File, size: u64, digest: &str) -> Check<File> {
+fn verify_archive(mut input: File, size: u64, digest: &str) -> Check<File> {
     if !(1..=MAXIMUM_BYTES).contains(&size) || input.metadata()?.len() != size {
         return Err("Source archive byte count changed".into());
     }
@@ -271,6 +271,7 @@ impl Upload {
                 return Err("Source assembly chunk changed".into());
             }
         }
+        // The same handle denies writes and deletion while verifying and reading the archive.
         let input = verify_archive(
             open_regular(&self.work.join(ARCHIVE_NAME), false, false)?,
             self.record.bytes,

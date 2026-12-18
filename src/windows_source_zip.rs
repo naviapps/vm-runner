@@ -3,34 +3,13 @@
 use crate::Check;
 use crate::archive_policy::{invalid_source_zip, visit_source_zip};
 use crate::archive_writer::MAXIMUM_BYTES;
-use crate::windows::require_ordinary_file;
-use crate::windows_artifacts::{open_plain, open_with_share, pin_directories, verbatim};
-use crate::windows_source_upload::verify_archive;
+use crate::windows_artifacts::open_with_share;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 use zip::ZipArchive;
-
-pub(super) fn extract(
-    source: &Path,
-    destination: &Path,
-    expected_digest: &str,
-    size: u64,
-    reserved: &[String],
-) -> Check<()> {
-    let source = verbatim(source)?;
-    let destination = verbatim(destination)?;
-    let source_parent = source.parent().ok_or("Expected a source ZIP directory")?;
-    let _source_directories = pin_directories(source_parent, source_parent)?;
-    let _workspace_directories = pin_directories(&destination, &destination)?;
-    let (input, _) = open_plain(&source)?;
-    require_ordinary_file(&input)?;
-    // The same handle denies writes and deletion while verifying and reading the archive.
-    let input = verify_archive(input, size, expected_digest)?;
-    extract_members(input, &destination, reserved)
-}
 
 pub(super) fn extract_members(input: File, destination: &Path, reserved: &[String]) -> Check<()> {
     let mut archive = ZipArchive::new(BufReader::new(input)).map_err(invalid_source_zip)?;
@@ -91,8 +70,7 @@ pub(super) fn extract_members(input: File, destination: &Path, reserved: &[Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::digest::hex_digest;
-    use sha2::{Digest, Sha256};
+    use crate::windows_artifacts::verbatim;
     use std::io::{Cursor, Write};
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
@@ -130,13 +108,10 @@ mod tests {
             ("one/nested.txt", b"some text"),
             ("one/other.bin", b"stored"),
         ]);
-        fs::write(&source, &archive).unwrap();
-        let digest = hex_digest(&Sha256::digest(&archive));
-        extract(
-            &source,
-            &workspace,
-            &digest,
-            archive.len() as u64,
+        fs::write(&source, archive).unwrap();
+        extract_members(
+            File::open(source).unwrap(),
+            &verbatim(&workspace).unwrap(),
             &reserved,
         )
         .unwrap();
@@ -153,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn verifies_all_members_and_exact_archive_before_writing() {
+    fn verifies_all_member_paths_before_writing() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("payload.zip");
         let workspace = directory.path().join("workspace");
@@ -167,28 +142,16 @@ mod tests {
             ("existing/nested.txt", "would replace workspace data"),
         ] {
             let archive = fixture(&[("new.txt", b"some text"), (member, b"replacement")]);
-            fs::write(&source, &archive).unwrap();
-            let size = archive.len() as u64;
-            let digest = hex_digest(&Sha256::digest(&archive));
-            let extract =
-                |digest: &str, size| super::extract(&source, &workspace, digest, size, &reserved);
+            fs::write(&source, archive).unwrap();
             assert!(
-                extract(&"0".repeat(64), size)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("checksum")
-            );
-            assert!(
-                extract(&digest, size - 1)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("byte count")
-            );
-            assert!(
-                extract(&digest, size)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(error)
+                extract_members(
+                    File::open(&source).unwrap(),
+                    &verbatim(&workspace).unwrap(),
+                    &reserved,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains(error)
             );
             assert!(!workspace.join("new.txt").exists());
             assert!(!workspace.join("empty").exists());
@@ -200,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_corrupted_member_data_even_with_a_matching_archive_digest() {
+    fn rejects_corrupted_member_data() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("payload.zip");
         let workspace = directory.path().join("workspace");
@@ -212,8 +175,14 @@ mod tests {
             .position(|bytes| bytes == payload)
             .unwrap();
         archive[start] ^= 1;
-        fs::write(&source, &archive).unwrap();
-        let digest = hex_digest(&Sha256::digest(&archive));
-        assert!(extract(&source, &workspace, &digest, archive.len() as u64, &[]).is_err());
+        fs::write(&source, archive).unwrap();
+        assert!(
+            extract_members(
+                File::open(source).unwrap(),
+                &verbatim(&workspace).unwrap(),
+                &[]
+            )
+            .is_err()
+        );
     }
 }

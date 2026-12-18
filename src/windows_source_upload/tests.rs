@@ -133,22 +133,35 @@ fn a_pending_writer_or_failed_materialization_preserves_the_claim() {
 }
 
 #[test]
-fn wrong_raw_archive_digest_and_existing_workspace_data_fail_closed() {
-    let fixture = Fixture::new();
+fn invalid_raw_archive_and_existing_workspace_data_fail_closed() {
     let data = b"source";
-    fixture.store(0, data).unwrap();
-    let upload = fixture
-        .upload_as("fixture", data.len() as u64, &"0".repeat(64))
-        .unwrap();
-    let unexpected = fixture.workspace.join("existing");
-    fs::write(&unexpected, b"keep").unwrap();
-    assert!(upload.extract(|_, _| unreachable!()).is_err());
-    assert_eq!(fs::read(&unexpected).unwrap(), b"keep");
-    assert!(!fixture.work.join(EXTRACTION_CLAIM).exists());
-    fs::remove_file(unexpected).unwrap();
-    assert!(upload.extract(|_, _| unreachable!()).is_err());
-    assert_eq!(upload.state().unwrap(), INCOMPLETE);
-    assert!(!fixture.workspace.join(UPLOAD_RECORD).exists());
+    for (bytes, diagnostic) in [
+        (b"change".as_slice(), "Source archive checksum changed"),
+        (
+            b"source plus trailing data",
+            "Source archive byte count changed",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.store(0, data).unwrap();
+        fs::write(fixture.work.join(ARCHIVE_NAME), bytes).unwrap();
+        let upload = fixture.upload(data).unwrap();
+        let unexpected = fixture.workspace.join("existing");
+        fs::write(&unexpected, b"keep").unwrap();
+        assert!(upload.extract(|_, _| unreachable!()).is_err());
+        assert_eq!(fs::read(&unexpected).unwrap(), b"keep");
+        assert!(!fixture.work.join(EXTRACTION_CLAIM).exists());
+        fs::remove_file(unexpected).unwrap();
+        assert_eq!(
+            upload
+                .extract(|_, _| unreachable!())
+                .unwrap_err()
+                .to_string(),
+            diagnostic
+        );
+        assert_eq!(upload.state().unwrap(), INCOMPLETE);
+        assert!(!fixture.workspace.join(UPLOAD_RECORD).exists());
+    }
 }
 
 #[test]

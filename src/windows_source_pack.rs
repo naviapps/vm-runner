@@ -114,28 +114,6 @@ mod windows {
                 _ => Err("Unknown source upload action".into()),
             };
         }
-        if let [command, archive, workspace, digest, size, reserved @ ..] = arguments.as_slice()
-            && command == "--extract-source-zip-windows-v1"
-        {
-            let size = size.to_str().ok_or("Invalid source ZIP size")?.parse()?;
-            let digest = digest.to_str().ok_or("Invalid source ZIP checksum")?;
-            let reserved = reserved
-                .iter()
-                .map(|root| {
-                    root.to_str()
-                        .map(str::to_owned)
-                        .ok_or("Invalid reserved ZIP root")
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            windows_source_zip::extract(
-                Path::new(archive),
-                Path::new(workspace),
-                digest,
-                size,
-                &reserved,
-            )?;
-            return Ok(0);
-        }
         if let [command, root, output, limit] = arguments.as_slice()
             && command == "--archive-artifacts-windows-v1"
         {
