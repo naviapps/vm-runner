@@ -19,6 +19,7 @@ use crate::archive_policy::{
     regular_zip_member, supported_zip_compression, visit_windows_zip,
 };
 pub(crate) use crate::archive_writer::MAXIMUM_BYTES;
+use crate::archive_writer::WINDOWS_ARTIFACT_CHUNK_BYTES;
 pub(super) use crate::digest::hex_digest;
 use crate::digest::{DigestReader, require_exact_end};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -738,7 +739,6 @@ pub(super) fn stage_windows_artifact_transfer(
     size: u64,
     expected: &str,
 ) -> Result<Value> {
-    const CHUNK_BYTES: u64 = 1024 * 1024;
     const TRUNCATED: &str = "Guest artifact transfer truncated";
     const MISMATCH: &str = "Guest artifact size or checksum differs";
     stage_artifact(pending, |output| {
@@ -750,7 +750,7 @@ pub(super) fn stage_windows_artifact_transfer(
             let mut frame_size = [0; 8];
             input.read_exact(&mut frame_size).map_err(|_| TRUNCATED)?;
             let frame_size = u64::from_le_bytes(frame_size);
-            let count = remaining.min(CHUNK_BYTES);
+            let count = remaining.min(WINDOWS_ARTIFACT_CHUNK_BYTES);
             if frame_size > count.div_ceil(3) * 4 {
                 return Err("Guest artifact exceeds encoded chunk size limit".into());
             }

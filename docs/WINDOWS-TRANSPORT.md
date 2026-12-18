@@ -128,7 +128,7 @@ fails closed and the existing VM cleanup discards the transfer directories.
 VM Runner captures the pinned ARM64 executable on the host and installs those
 exact bytes in a private `.windows-helper` directory under the job's work root. The
 `windowsHelper` receipt records the job lease and executable SHA-256. It records
-protocol 8 only after the uploaded executable answers the native probe.
+protocol 9 only after the uploaded executable answers the native probe.
 A lost upload response permits inspection of the same files and lease. A partial
 or foreign installation requires baseline restoration.
 
@@ -137,9 +137,11 @@ operation. Local jobs with source upload alone capture the helper on first
 upload and install it after workspace initialization, within the upload
 deadline. Each helper invocation checks the exact job lease and pins the
 executable against writes and deletion while checking its SHA-256 and running
-the command. The host frames each Base64 artifact response for its matching Rust
-companion, which checks each chunk's exact length and the complete ZIP's size
-and digest as it stages the decoded bytes.
+the command. For each artifact response, the guest helper pins the archive and
+its parent directories, checks the archive's size, and reads at most 1 MiB from
+the requested offset. The host frames each Base64 response for its matching
+Rust companion, which checks each chunk's exact length and the complete ZIP's
+size and digest as it stages the decoded bytes.
 The host publishes the synced archive only within the collection deadline.
 Actions recovery uses the recorded producer only if its digest still matches
 the host pin. Complete pending recoveries with

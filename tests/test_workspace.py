@@ -145,7 +145,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.receipt["windowsHelper"] = {
                     "lease": self.receipt["lease"],
                     "sha256": helper.sha256,
-                    "protocol": 8,
+                    "protocol": 9,
                 }
 
             def install_sources(
@@ -1336,7 +1336,7 @@ class WorkspaceTests(unittest.TestCase):
             {
                 "lease": receipt["lease"],
                 "sha256": self.config["host"]["windows_source_helper_sha256"],
-                "protocol": 8,
+                "protocol": 9,
             },
         )
         self.assertEqual((directory / "artifacts.zip").read_bytes(), b"opaque fixture artifacts")

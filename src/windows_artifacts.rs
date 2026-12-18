@@ -1,12 +1,13 @@
-//! Capture a job's Windows artifacts as one bounded, replayable ZIP.
+//! Capture a job's Windows artifacts as one bounded, replayable ZIP and serve its bytes.
 
 use crate::Check;
-use crate::archive_writer::{MAXIMUM_BYTES, ZipWriter};
+use crate::archive_writer::{MAXIMUM_BYTES, WINDOWS_ARTIFACT_CHUNK_BYTES, ZipWriter};
 use crate::digest::{DigestReader, hex_digest};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -30,6 +31,7 @@ pub(super) struct Identity {
     volume: u32,
     index: u64,
     attributes: u32,
+    links: u32,
     size: u64,
     created: i64,
     modified: i64,
@@ -64,6 +66,7 @@ impl Identity {
             volume: info.dwVolumeSerialNumber,
             index: join(info.nFileIndexHigh, info.nFileIndexLow),
             attributes: info.dwFileAttributes,
+            links: info.nNumberOfLinks,
             size: join(info.nFileSizeHigh, info.nFileSizeLow),
             created: times.CreationTime,
             modified: times.LastWriteTime,
@@ -374,9 +377,126 @@ pub(super) fn archive(root: &Path, output: &Path, limit: u64) -> Check<Option<Ar
     Ok(Some(result))
 }
 
+pub(super) fn read_chunk(job: &Path, size: u64, offset: u64, mut output: impl Write) -> Check<()> {
+    if !(1..=MAXIMUM_BYTES).contains(&size)
+        || offset >= size
+        || !offset.is_multiple_of(WINDOWS_ARTIFACT_CHUNK_BYTES)
+    {
+        return Err("Invalid guest artifact chunk range".into());
+    }
+    let job = verbatim(job)?;
+    let _directories = pin_directories(&job, &job)?;
+    let (mut archive, before) = open_plain(&job.join("artifacts.zip"))?;
+    if before.is_directory() || before.links != 1 {
+        return Err("Expected an ordinary guest artifact archive without links".into());
+    }
+    if before.size != size {
+        return Err("Guest artifact archive size changed".into());
+    }
+    archive.seek(SeekFrom::Start(offset))?;
+    let count = (size - offset).min(WINDOWS_ARTIFACT_CHUNK_BYTES);
+    let mut data = vec![0; usize::try_from(count)?];
+    archive.read_exact(&mut data)?;
+    if Identity::read(&archive)? != before {
+        return Err("Guest artifact archive changed during chunk read".into());
+    }
+    output.write_all(STANDARD.encode(data).as_bytes())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_exact_base64_for_full_and_final_chunks() {
+        let job = tempfile::tempdir().unwrap();
+        let archive = job.path().join("artifacts.zip");
+        let chunk_bytes = WINDOWS_ARTIFACT_CHUNK_BYTES as usize;
+        let mut data = vec![0xa5; chunk_bytes];
+        let tail = [0x00, 0xff, b'\n', 0x17];
+        data.extend_from_slice(&tail);
+        fs::write(&archive, &data).unwrap();
+
+        for offset in [0, chunk_bytes] {
+            let mut reply = Vec::new();
+            read_chunk(job.path(), data.len() as u64, offset as u64, &mut reply).unwrap();
+            let raw = &data[offset..(offset + chunk_bytes).min(data.len())];
+            assert_eq!(reply, STANDARD.encode(raw).as_bytes());
+        }
+
+        for (size, offset) in [
+            (0, 0),
+            (MAXIMUM_BYTES + 1, 0),
+            (data.len() as u64, 1),
+            (data.len() as u64, 2 * WINDOWS_ARTIFACT_CHUNK_BYTES),
+            (data.len() as u64, u64::MAX),
+        ] {
+            let mut reply = Vec::new();
+            let error = read_chunk(job.path(), size, offset, &mut reply).unwrap_err();
+            assert_eq!(error.to_string(), "Invalid guest artifact chunk range");
+            assert!(reply.is_empty());
+        }
+
+        fs::write(archive, &data[..chunk_bytes]).unwrap();
+        let mut reply = Vec::new();
+        let error = read_chunk(job.path(), data.len() as u64, 0, &mut reply).unwrap_err();
+        assert_eq!(error.to_string(), "Guest artifact archive size changed");
+        assert!(reply.is_empty());
+    }
+
+    #[test]
+    fn refuses_a_hard_linked_archive_and_pins_its_ancestors_during_readback() {
+        struct RenameDuringWrite<'a> {
+            directory: &'a Path,
+            replacement: &'a Path,
+        }
+
+        impl Write for RenameDuringWrite<'_> {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                assert!(fs::rename(self.directory, self.replacement).is_err());
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("work");
+        let job = directory.join("job");
+        let archive = job.join("artifacts.zip");
+        fs::create_dir_all(&job).unwrap();
+        fs::write(&archive, b"a").unwrap();
+        let alias = root.path().join("alias.zip");
+        fs::hard_link(&archive, &alias).unwrap();
+        let mut reply = Vec::new();
+        let error = read_chunk(&job, 1, 0, &mut reply).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Expected an ordinary guest artifact archive without links"
+        );
+        assert!(reply.is_empty());
+        fs::remove_file(alias).unwrap();
+
+        let replacement = root.path().join("replacement");
+        read_chunk(
+            &job,
+            1,
+            0,
+            RenameDuringWrite {
+                directory: &directory,
+                replacement: &replacement,
+            },
+        )
+        .unwrap();
+        fs::rename(directory, &replacement).unwrap();
+        assert_eq!(
+            fs::read(replacement.join("job/artifacts.zip")).unwrap(),
+            b"a"
+        );
+    }
 
     #[test]
     fn publishes_and_reuses_only_identical_archive_bytes() {
@@ -393,6 +513,9 @@ mod tests {
         let bytes = fs::read(&output).unwrap();
         assert_eq!(first.bytes, bytes.len() as u64);
         assert_eq!(first.sha256, hex_digest(&Sha256::digest(&bytes)));
+        let mut reply = Vec::new();
+        read_chunk(job.path(), first.bytes, 0, &mut reply).unwrap();
+        assert_eq!(reply, STANDARD.encode(&bytes).as_bytes());
         let mut zip = zip::ZipArchive::new(io::Cursor::new(&bytes)).unwrap();
         let mut contents = Vec::new();
         zip.by_name("result.txt")

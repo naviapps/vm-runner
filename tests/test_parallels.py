@@ -683,7 +683,7 @@ class ParallelsTests(unittest.TestCase):
         self.source_calls = []
         self.drop_chunk, self.drop_setup, self.drop_setup_before = False, False, False
         self.setup_pending = False
-        self.helper_protocol = b"8\r\n"
+        self.helper_protocol = b"9\r\n"
         helper_path = Path(self.temporary.name) / SOURCE_PACK_HELPER
         self.vm.host.update(windows_source_helper_fixture(helper_path))
         self.helper = prepare_windows_source_helper(self.vm.host)
@@ -714,7 +714,7 @@ class ParallelsTests(unittest.TestCase):
             value = json.loads(options["input"])
             if WINDOWS_SOURCE_SETUP in script:
                 self.source_calls.append(("setup", value, options))
-                self.assertEqual(self.receipt["windowsHelper"]["protocol"], 8)
+                self.assertEqual(self.receipt["windowsHelper"]["protocol"], 9)
                 self.assertIn("Get-FileHash -InputStream $f", script)
                 self.assertIn(self.helper.sha256, script)
                 self.assertIn(lease, script)
@@ -859,7 +859,7 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(transfer["setupTransportRetries"], 1)
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 8)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 9)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
         actions = [call[0] for call in self.source_calls]
         self.assertEqual(actions.count("initialize"), 1)
@@ -919,13 +919,13 @@ class ParallelsTests(unittest.TestCase):
         transfer = self.receipt["sourceTransfer"]
         self.assertTrue(self.receipt["windowsHelperAcknowledgmentRecovered"])
         self.assertTrue(transfer["setupComplete"])
-        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 8)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], 9)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
 
     def test_old_source_helper_protocol_does_not_start_source_setup(self):
         self.source_archive(install_helper=False)
-        self.helper_protocol = b"7\r\n"
-        with self.assertRaisesRegex(ValueError, "must support protocol 8"):
+        self.helper_protocol = b"8\r\n"
+        with self.assertRaisesRegex(ValueError, "must support protocol 9"):
             self.vm.install_windows_helper(self.runner_directory, self.helper)
         self.assertNotIn("sourceTransfer", self.receipt)
         self.assertNotIn("protocol", self.receipt["windowsHelper"])
@@ -1836,7 +1836,7 @@ class ParallelsTests(unittest.TestCase):
         self.profile["work_root"] = r"C:\CI worker's jobs"
         directory, lease = self.bind_windows_job()
         digest = self.vm.host["windows_source_helper_sha256"] = "a" * 64
-        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 8}
+        helper = self.receipt["windowsHelper"] = {"lease": lease, "sha256": digest, "protocol": 9}
         return directory, helper
 
     def test_artifact_only_recovery_retries_the_same_verified_native_collection(self):
@@ -1870,7 +1870,14 @@ class ParallelsTests(unittest.TestCase):
             rf"'--archive-artifacts-windows-v1' 'C:\CI worker''s jobs\{self.vm.name}\artifacts'",
             script,
         )
-        self.assertIn("OpenRead", chunk.args[0])
+        self.assertIn(
+            rf"'--read-artifact-chunk-windows-v1' 'C:\CI worker''s jobs\{self.vm.name}'"
+            f" '{len(data)}' '0'",
+            chunk.args[0],
+        )
+        self.assertIn(helper["lease"], chunk.args[0])
+        self.assertIn(helper["sha256"], chunk.args[0])
+        self.assertIn("[Console]::Out.Write($chunk)", chunk.args[0])
         self.assertNotIn("sourceTransfer", self.receipt)
 
     def test_artifact_collection_rejects_older_receipts_without_contacting_guest(self):
@@ -1901,7 +1908,7 @@ class ParallelsTests(unittest.TestCase):
             {"protocol": 2},
             {"protocol": 3},
             {"protocol": 4},
-            {"protocol": 7},
+            {"protocol": 8},
             {"protocol": None},
         ):
             with (
@@ -1985,6 +1992,14 @@ class ParallelsTests(unittest.TestCase):
         )
         self.assertEqual(run.call_args.args[0][-1], "--windows-base64-frames")
         self.assertEqual(output.read_bytes(), data)
+        for call, offset in zip(
+            self.vm.powershell.call_args_list[1:], (0, 1024 * 1024), strict=True
+        ):
+            job = directory.replace("'", "''")
+            self.assertIn(
+                f"'--read-artifact-chunk-windows-v1' '{job}' '{len(data)}' '{offset}'",
+                call.args[0],
+            )
         output.unlink()
         self.vm.powershell = Mock(
             side_effect=[
@@ -2073,7 +2088,7 @@ class ParallelsTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), data)
         calls = self.vm.powershell.call_args_list
         self.assertEqual(calls[1].args, calls[2].args)
-        self.assertIn("OpenRead", calls[1].args[0])
+        self.assertIn("--read-artifact-chunk-windows-v1", calls[1].args[0])
 
     def test_artifact_failure_logs_diagnostics_without_encoded_contents(self):
         directory, _ = self.native_artifact_transfer()

@@ -75,7 +75,7 @@ mod windows {
     pub(super) fn run() -> Check<u8> {
         let arguments: Vec<_> = env::args_os().skip(1).collect();
         if arguments == [OsStr::new("--source-pack-protocol")] {
-            println!("8");
+            println!("9");
             return Ok(0);
         }
         if arguments == [OsStr::new("--setup-source-git-packs-windows-v1")] {
@@ -98,6 +98,20 @@ mod windows {
                 .parse()?;
             let result = windows_artifacts::archive(Path::new(root), Path::new(output), limit)?;
             writeln!(io::stdout().lock(), "{}", serde_json::to_string(&result)?)?;
+            return Ok(0);
+        }
+        if let [command, job, size, offset] = arguments.as_slice()
+            && command == "--read-artifact-chunk-windows-v1"
+        {
+            let size = size
+                .to_str()
+                .ok_or("Invalid guest artifact size")?
+                .parse()?;
+            let offset = offset
+                .to_str()
+                .ok_or("Invalid guest artifact offset")?
+                .parse()?;
+            windows_artifacts::read_chunk(Path::new(job), size, offset, io::stdout().lock())?;
             return Ok(0);
         }
         Err("Unknown Windows source helper command".into())

@@ -42,7 +42,7 @@ STOP_PROBE_SECONDS = 15
 SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
 SOURCE_PACK_HELPER = "vm-runner-source-pack.exe"
 WINDOWS_HELPER_DIRECTORY = ".windows-helper"
-WINDOWS_HELPER_PROTOCOL = 8
+WINDOWS_HELPER_PROTOCOL = 9
 
 
 class WindowsSourceHelperError(ValueError):
@@ -1263,18 +1263,18 @@ class Parallels:
 
         def chunks():
             for offset in range(0, size, TRANSFER_BYTES):
-                count = min(TRANSFER_BYTES, size - offset)
-                script = (
-                    RUNNER_PATH_CHECK + f"$path={quote(archive)};"
-                    "if(-not(Test-RunnerPath $path $false)){throw 'Artifact archive missing'};"
-                    "$s=[IO.File]::OpenRead($path);try {"
-                    f"if($s.Length -ne {size}){{throw 'Artifact archive size changed'}};"
-                    "[void]$s.Seek(" + str(offset) + ",[IO.SeekOrigin]::Begin);"
-                    "$b=New-Object byte[] " + str(count) + ";$n=0;while($n -lt $b.Length){"
-                    "$r=$s.Read($b,$n,$b.Length-$n);if($r -eq 0){throw 'Artifact transfer truncated'};$n+=$r};"
-                    "[Console]::Out.Write([Convert]::ToBase64String($b))} finally {$s.Dispose()}"
+                command = _windows_helper_command(
+                    "--read-artifact-chunk-windows-v1", job, size, offset
                 )
-                yield execute(script)
+                # Keep one exact Base64 response without a PowerShell line ending.
+                yield execute(
+                    _windows_helper_script(
+                        job,
+                        lease,
+                        helper_digest,
+                        f"$chunk=$({command});[Console]::Out.Write($chunk)",
+                    )
+                )
 
         return store_windows_chunks(
             destination,
