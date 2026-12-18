@@ -42,7 +42,8 @@ fn workspace_rejects_same_bytes_replacement_during_streaming() {
             files,
             ..Capture::default()
         };
-        let (selection, omitted) = select(&capture.files, kind).unwrap();
+        let mut selection = Vec::new();
+        let (_, omitted) = select(&capture.files, kind, &mut selection).unwrap();
         let directories = check_links(&capture.files).unwrap();
         let members = match kind {
             Kind::Tar => ArchiveMembers::Tar(directories),
@@ -285,7 +286,8 @@ fn rejects_ambiguous_link_parents_and_archive_paths() {
             .files
             .insert(format!("{}/file", names.1), member());
         let root = checked_root(&root.0, request.root).unwrap();
-        let (selection, _) = select(&first.capture.files, Kind::Tar).unwrap();
+        let mut selection = Vec::new();
+        select(&first.capture.files, Kind::Tar, &mut selection).unwrap();
         let directories = check_links(&first.capture.files).unwrap();
         let err = write(
             &root,
@@ -323,19 +325,25 @@ fn manifest_matches_existing_ascii_wire_format_and_bounds() {
         ("🤞".into(), member()),
         ("quote \"".into(), member()),
     ]);
-    let (selection, omitted) = select(&files, Kind::Tar).unwrap();
+    let mut selection = Vec::new();
+    let (record, omitted) = select(&files, Kind::Tar, &mut selection).unwrap();
     assert!(omitted.is_empty());
     assert_eq!(
         selection,
         b"{\"version\":1,\"files\":[\"ASCII\\u007ftext\",\"caf\\u00e9\",\"quote \\\"\",\"\\ud83e\\udd1e\"]}\n"
     );
+    assert_eq!(record["sha256"], hex_digest(&Sha256::digest(&selection)));
+    assert_eq!(record["bytes"], selection.len());
+    assert_eq!(select(&files, Kind::Tar, io::sink()).unwrap().0, record);
 
     let long_component = "a".repeat(1024);
     let too_many_bytes = (0..16384)
         .map(|i| (format!("{i}/{long_component}"), member()))
         .collect();
     assert_eq!(
-        select(&too_many_bytes, Kind::Tar).unwrap_err().to_string(),
+        select(&too_many_bytes, Kind::Tar, io::sink())
+            .unwrap_err()
+            .to_string(),
         "Source file selection exceeds size limit",
     );
 }

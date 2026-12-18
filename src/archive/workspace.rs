@@ -586,8 +586,14 @@ fn digest(value: &mut Value) -> Result<String> {
     stream.finish().map(|(_, sha256)| sha256)
 }
 
-fn select(files: &BTreeMap<String, CaptureRecord>, kind: Kind) -> Result<(Vec<u8>, Vec<&str>)> {
-    let mut selection = br#"{"version":1,"files":["#.to_vec();
+fn select(
+    files: &BTreeMap<String, CaptureRecord>,
+    kind: Kind,
+    output: impl Write,
+) -> Result<(Value, Vec<&str>)> {
+    const LIMIT_ERROR: &str = "Source file selection exceeds size limit";
+    let mut selection = ArchiveStream::new(output, SELECTION_LIMIT as u64, LIMIT_ERROR);
+    selection.write_all(br#"{"version":1,"files":["#)?;
     let tail = b"]}\n";
     let mut omitted = Vec::new();
     let mut encoded = Vec::new();
@@ -603,28 +609,24 @@ fn select(files: &BTreeMap<String, CaptureRecord>, kind: Kind) -> Result<(Vec<u8
             omitted.push(name.as_str());
         } else {
             encoded.clear();
+            encoded.extend_from_slice(separator);
             name.serialize(&mut serde_json::Serializer::with_formatter(
                 &mut encoded,
                 AsciiJson,
             ))?;
-            if selection.len() + separator.len() + encoded.len() + tail.len() > SELECTION_LIMIT {
-                return Err("Source file selection exceeds size limit".into());
+            if selection.position() + (encoded.len() + tail.len()) as u64 > SELECTION_LIMIT as u64 {
+                return Err(LIMIT_ERROR.into());
             }
-            selection.extend_from_slice(separator);
-            selection.extend_from_slice(&encoded);
+            selection.write_all(&encoded)?;
             separator = b",";
         }
     }
-    selection.extend_from_slice(tail);
-    Ok((selection, omitted))
-}
-
-fn selection_summary(selection: &[u8]) -> Value {
-    json!({
-        "file": SELECTION_NAME,
-        "sha256": hex_digest(&Sha256::digest(selection)),
-        "bytes": selection.len(),
-    })
+    selection.write_all(tail)?;
+    let (bytes, sha256) = selection.finish()?;
+    Ok((
+        json!({ "file": SELECTION_NAME, "sha256": sha256, "bytes": bytes }),
+        omitted,
+    ))
 }
 
 fn summary(observation: &Observation, content_sha256: &str, selection: Value) -> Result<Value> {
@@ -669,8 +671,8 @@ pub(crate) fn snapshot(source: &Path, input: impl Read, limit: u64) -> Result<Va
     let files = &observation.capture.files;
     check_links(files)?;
     let content_sha256 = digest(&mut serde_json::to_value(files)?)?;
-    let (selection, _) = select(files, Kind::Tar)?;
-    summary(&observation, &content_sha256, selection_summary(&selection))
+    let (selection_record, _) = select(files, Kind::Tar, io::sink())?;
+    summary(&observation, &content_sha256, selection_record)
 }
 
 pub(crate) fn prepare(
@@ -709,8 +711,8 @@ fn prepare_observed(
         "content",
         "contentSha256",
     )?;
-    let (selection, omitted) = select(files, kind)?;
-    let selection_record = selection_summary(&selection);
+    let mut selection = Vec::new();
+    let (selection_record, omitted) = select(files, kind, &mut selection)?;
     let snapshot = if kind == Kind::Tar {
         let summary = summary(&observation, &content_sha256, selection_record.clone())?;
         let sha256 = summary["snapshotSha256"]
