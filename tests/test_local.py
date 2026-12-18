@@ -977,16 +977,11 @@ class LocalTests(unittest.TestCase):
     def test_tar_byte_limit_stops_transfer_before_writing_excess(self):
         limit = 1024 * 1024
         prefix = self.output.ljust(limit, b"\0")
-        observed = []
 
         def operation(session):
             session.uploaded = True
 
         def collect(session):
-            def observe():
-                (staged,) = session.directory.glob(".guest-results-*/pending")
-                observed.append(staged.stat().st_size)
-
             @contextmanager
             def bounded_transfer(*command, stderr, timeout):
                 self.assertEqual(command, ("/usr/bin/tar", "-cf", "-"))
@@ -996,7 +991,8 @@ class LocalTests(unittest.TestCase):
                     try:
                         yield stream
                     finally:
-                        observe()
+                        (staging,) = session.directory.glob(".guest-results-*")
+                        self.assertEqual(list(staging.iterdir()), [])
 
             session.vm.execute_stream = bounded_transfer
             session.collect_tar(["/usr/bin/tar", "-cf", "-"], maximum_bytes=limit, timeout=2)
@@ -1004,8 +1000,6 @@ class LocalTests(unittest.TestCase):
         directory, receipt = self.run_job(operation, collect=collect)
         self.assertEqual(receipt["exitCode"], 1)
         self.assertEqual(receipt["artifactError"], "Guest artifact archive exceeds size limit")
-        self.assertEqual(len(observed), 1)
-        self.assertTrue(0 < observed[0] <= limit)
         self.assertFalse((directory / "results").exists())
         self.assertFalse((directory / "guest-results.tar").exists())
         self.assertFalse(list(directory.glob(".guest-*")))

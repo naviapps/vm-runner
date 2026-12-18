@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata};
-use std::io::{self, BufRead, BufReader, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use writer::{ArchiveStream, ZipWriter};
@@ -521,70 +521,83 @@ impl<R: Read, W: Write> Read for RetainedTar<R, W> {
 // The caller owns staging and only publishes after this succeeds and Tart exits cleanly.
 pub(super) fn collect_tart(
     input: impl Read,
-    output: impl Write,
+    pending: &Path,
     staging: &Path,
     root: &str,
     limit: u64,
-) -> Result<(u64, String)> {
+) -> Result<Value> {
     if exact_parts(root)?.count() != 1 {
         return Err("Guest artifact root must be a single path component".into());
     }
-    let retained = RetainedTar {
-        input,
-        output: ArchiveStream::new(output, limit, "Guest artifact archive exceeds size limit"),
-    };
-    let mut stream = BufReader::with_capacity(64 * 1024, retained);
-    extract_tart_contents(&mut stream, staging, root, limit)?;
-    // The TAR reader stops at the end marker. Retain and hash the full transport.
-    io::copy(&mut stream, &mut io::sink())?;
-    stream.into_inner().output.finish()
+    stage_artifact(pending, |output| {
+        let retained = RetainedTar {
+            input,
+            output: ArchiveStream::new(
+                BufWriter::new(output),
+                limit,
+                "Guest artifact archive exceeds size limit",
+            ),
+        };
+        let mut stream = BufReader::with_capacity(64 * 1024, retained);
+        extract_tart_contents(&mut stream, staging, root, limit)?;
+        // The TAR reader stops at the end marker. Retain and hash the full transport.
+        io::copy(&mut stream, &mut io::sink())?;
+        stream.into_inner().output.finish()
+    })
 }
 
 // Hosted jobs retain an opaque ZIP. Admit the same guest TAR entries as local collection
 // without extracting them on the host or creating an archive file in the guest.
 pub(super) fn archive_tart_artifacts(
     input: impl Read,
-    output: impl Write,
+    pending: &Path,
     limit: u64,
-) -> Result<Option<(u64, String)>> {
+) -> Result<Option<Value>> {
     let mut input = BufReader::new(input.take(limit + 1));
     if input.fill_buf()?.is_empty() {
         return Ok(None);
     }
-    let mut zip = ZipWriter::new(output, limit, "Guest artifact ZIP exceeds size limit");
-    let mut archive = tar::Archive::new(&mut input);
-    let collection = Some(("artifacts", limit));
-    read_tar(archive.entries(), collection, |name, directory, entry| {
-        if directory {
-            zip.directory(name, 0o755)?;
-        } else {
-            let mode = if entry.header().mode()? & 0o100 != 0 {
-                0o755
+    stage_artifact(pending, |output| {
+        let mut zip = ZipWriter::new(
+            BufWriter::new(output),
+            limit,
+            "Guest artifact ZIP exceeds size limit",
+        );
+        let mut archive = tar::Archive::new(&mut input);
+        let collection = Some(("artifacts", limit));
+        read_tar(archive.entries(), collection, |name, directory, entry| {
+            if directory {
+                zip.directory(name, 0o755)?;
             } else {
-                0o644
-            };
-            let size = entry.size();
-            if zip.file(name, mode, entry)? != size {
-                return Err("Guest artifact TAR member is truncated".into());
+                let mode = if entry.header().mode()? & 0o100 != 0 {
+                    0o755
+                } else {
+                    0o644
+                };
+                let size = entry.size();
+                if zip.file(name, mode, entry)? != size {
+                    return Err("Guest artifact TAR member is truncated".into());
+                }
             }
+            Ok(())
+        })?;
+        loop {
+            let bytes = input.fill_buf()?;
+            if bytes.is_empty() {
+                break;
+            }
+            if bytes.iter().any(|byte| *byte != 0) {
+                return Err("Unexpected data after the guest artifact TAR".into());
+            }
+            let length = bytes.len();
+            input.consume(length);
         }
-        Ok(())
-    })?;
-    loop {
-        let bytes = input.fill_buf()?;
-        if bytes.is_empty() {
-            break;
+        if input.into_inner().limit() == 0 {
+            return Err("Guest artifact TAR exceeds size limit".into());
         }
-        if bytes.iter().any(|byte| *byte != 0) {
-            return Err("Unexpected data after the guest artifact TAR".into());
-        }
-        let length = bytes.len();
-        input.consume(length);
-    }
-    if input.into_inner().limit() == 0 {
-        return Err("Guest artifact TAR exceeds size limit".into());
-    }
-    Ok(Some(zip.finish()?))
+        zip.finish()
+    })
+    .map(Some)
 }
 
 fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u64) -> Result<()> {
@@ -623,26 +636,40 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
 
 pub(super) fn stage_artifact_transfer(
     input: impl Read,
-    mut output: File,
+    pending: &Path,
     size: u64,
     expected: &str,
-) -> Result<()> {
-    let metadata = output.metadata()?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.len() != 0
-        || output.stream_position()? != 0
-    {
-        return Err("Guest artifact transfer requires a new staging file".into());
-    }
-    let mismatch = "Guest artifact size or checksum differs";
-    let mut content = DigestReader::new(input, size);
-    io::copy(&mut content, &mut output)?;
-    if content.finish_consumed().map_err(|_| mismatch)? != expected {
-        return Err(mismatch.into());
-    }
-    output.sync_all()?;
-    Ok(())
+) -> Result<Value> {
+    stage_artifact(pending, |output| {
+        let mismatch = "Guest artifact size or checksum differs";
+        let mut content = DigestReader::new(input, size);
+        io::copy(&mut content, output)?;
+        let digest = content.finish_consumed().map_err(|_| mismatch)?;
+        if digest != expected {
+            return Err(mismatch.into());
+        }
+        Ok((size, digest))
+    })
+}
+
+fn stage_artifact(
+    pending: &Path,
+    write: impl FnOnce(&mut File) -> Result<(u64, String)>,
+) -> Result<Value> {
+    let name = pending
+        .file_name()
+        .ok_or("Expected a staged artifact filename")?;
+    let parent = pending
+        .parent()
+        .ok_or("Expected a staged artifact directory")?;
+    let ((bytes, sha256), file) =
+        private_file::publish(parent, name, Mode::RUSR | Mode::WUSR, "artifact", |file| {
+            let result = write(file)?;
+            file.sync_all()?;
+            Ok(result)
+        })?;
+    let identity = staged_identity(&fstat(&file)?)?;
+    Ok(json!({ "bytes": bytes, "sha256": sha256, "stagedIdentity": identity }))
 }
 
 pub(super) fn capture_tart_helper(

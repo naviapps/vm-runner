@@ -1393,7 +1393,7 @@ class WindowsJobTests(unittest.TestCase):
         def complete(process, *arguments, **options):
             nonlocal clock
             result = communicate(process, *arguments, **options)
-            if process.args[1] == "--stage-artifact-transfer-v1":
+            if process.args[1] == "--stage-artifact-transfer-v2":
                 self.assertEqual(process.returncode, 0)
                 clock = 15
             return result

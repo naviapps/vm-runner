@@ -1,6 +1,8 @@
 """Bounded opaque guest artifacts. Never extract or execute their contents on the host."""
 
+import json
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -10,8 +12,9 @@ from pathlib import Path
 
 from .archive_paths import MAXIMUM_BYTES as MAXIMUM_BYTES
 from .archive_tool import _archive_tool
-from .state import kill_process_group
+from .state import _private_file, kill_process_group
 from .workspace_source import TRANSFER_BYTES as TRANSFER_BYTES
+from .workspace_source import _identity
 
 
 @contextmanager
@@ -30,13 +33,31 @@ def staged_output(path, *, prefix, conflict=None, optional=False):
             raise conflict from None
 
 
-@contextmanager
-def synced_artifact_output(path, *, permissions=0o666):
-    """Create new archive bytes and sync them only after the transfer is accepted."""
-    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, permissions)) as output:
-        yield output
-        output.flush()
-        os.fsync(output.fileno())
+def staged_artifact_receipt(path, reply, limit, *, optional=False):
+    """Bind the companion receipt to the file about to be linked into the job."""
+    invalid = "Guest artifact archive differs from its collection receipt"
+    try:
+        receipt = json.loads(reply)
+        if optional and receipt is None and not os.path.lexists(path):
+            return None
+        info = path.lstat()
+    except (ValueError, FileNotFoundError) as error:
+        raise ValueError(invalid) from error
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != {"bytes", "sha256", "stagedIdentity"}
+        or type(size := receipt["bytes"]) is not int
+        or not 0 < size <= limit
+        or size != info.st_size
+        or not _private_file(info)
+        or not isinstance(identity := receipt["stagedIdentity"], list)
+        or any(type(value) is not int for value in identity)
+        or tuple(identity) != _identity(info)
+        or not isinstance(digest := receipt["sha256"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise ValueError(invalid)
+    return {"bytes": size, "sha256": digest}
 
 
 def store_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=None):
@@ -56,24 +77,27 @@ def store_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=No
         companion = _archive_tool(timeout=remaining(), protocol_cache=protocol_cache)
     except subprocess.TimeoutExpired as error:
         raise TimeoutError(timeout) from error
-    with (
-        staged_output(
-            path,
-            prefix=".artifact-",
-            conflict=RuntimeError("Refusing to replace an existing artifact"),
-        ) as staged,
-        staged.open("xb") as output,
-    ):
+    with staged_output(
+        path,
+        prefix=".artifact-",
+        conflict=RuntimeError("Refusing to replace an existing artifact"),
+    ) as staged:
+        command = [
+            companion.path,
+            "--stage-artifact-transfer-v2",
+            staged.parent.resolve(strict=True) / staged.name,
+            str(size),
+            digest,
+        ]
         reader, writer = socket.socketpair()
         try:
             with reader, writer:
                 companion.verify()
                 remaining()
-                command = [companion.path, "--stage-artifact-transfer-v1", str(size), digest]
                 with subprocess.Popen(
                     command,
                     stdin=reader,
-                    stdout=output,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     start_new_session=True,
                 ) as process:
@@ -92,7 +116,7 @@ def store_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=No
                         else:
                             complete = True
                         writer.close()
-                        _, stderr = process.communicate(timeout=remaining())
+                        reply, stderr = process.communicate(timeout=remaining())
                     except BaseException:
                         kill_process_group(process)
                         process.wait()
@@ -100,16 +124,14 @@ def store_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=No
             companion.require_success(
                 process.returncode, stderr, failure="Guest artifact verification failed"
             )
+            if not complete or staged_artifact_receipt(staged, reply, MAXIMUM_BYTES) != {
+                "bytes": size,
+                "sha256": digest,
+            }:
+                raise RuntimeError("Guest artifact size or checksum differs")
         except subprocess.TimeoutExpired as error:
             raise TimeoutError(timeout) from error
         except ValueError as error:
             raise RuntimeError(str(error)) from error
-        staged_stat = staged.lstat()
-        if (
-            not complete
-            or staged_stat.st_size != size
-            or not os.path.samestat(staged_stat, os.fstat(output.fileno()))
-        ):
-            raise RuntimeError("Guest artifact size or checksum differs")
         remaining()
     return {"path": str(path), "bytes": size, "sha256": digest}

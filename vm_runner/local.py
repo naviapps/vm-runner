@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .archive_tool import _archive_tool, _ArchiveTool
-from .artifacts import staged_output, synced_artifact_output
+from .artifacts import staged_artifact_receipt, staged_output
 from .parallels import Parallels, _require_windows_helper_pin, prepare_windows_source_helper
 from .state import (
     ACTIVE_LOCAL_RECEIPT,
@@ -198,31 +198,15 @@ def tart_archive_command(directory, root, *, exclude=()):
 def collect_tart_archive(
     vm, command, tool, arguments, pending, limit, *, timeout, log, optional=False
 ):
-    with (
-        synced_artifact_output(pending, permissions=0o600) as output,
-        vm.execute_stream(*command, timeout=timeout, stderr=log) as (process, remaining),
-    ):
+    native_pending = pending.parent.resolve(strict=True) / pending.name
+    with vm.execute_stream(*command, timeout=timeout, stderr=log) as (process, remaining):
         result = tool.run(
-            [*arguments, str(limit)],
+            [*arguments, native_pending, str(limit)],
             stdin=process.stdout,
-            stdout=output,
             timeout=remaining(),
             failure="Guest artifact collection failed",
         )
-        archive = json.loads(result.stderr)
-        actual = os.fstat(output.fileno()).st_size
-        if optional and archive is None and actual == 0:
-            return None
-        if (
-            not isinstance(archive, dict)
-            or type(size := archive.get("bytes")) is not int
-            or not 0 < size <= limit
-            or size != actual
-            or not isinstance(digest := archive.get("sha256"), str)
-            or not re.fullmatch(r"[0-9a-f]{64}", digest)
-        ):
-            raise ValueError("Guest artifact archive differs from its collection receipt")
-        return {"bytes": size, "sha256": digest}
+    return staged_artifact_receipt(pending, result.stdout, limit, optional=optional)
 
 
 def validate_tart_paths(members):
@@ -529,7 +513,7 @@ class Session:
                         self.vm,
                         command,
                         extractor,
-                        ["--collect-tart-v1", staging, root],
+                        ["--collect-tart-v2", staging, root],
                         pending,
                         maximum_bytes,
                         timeout=timeout,

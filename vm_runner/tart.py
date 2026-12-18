@@ -310,7 +310,7 @@ class Tart(TartVM):
                 self,
                 command,
                 tool,
-                ["--archive-tart-artifacts-v1"],
+                ["--archive-tart-artifacts-v2"],
                 pending,
                 MAXIMUM_BYTES,
                 timeout=4 * DEFAULT_COMMAND_TIMEOUT,
@@ -318,6 +318,5 @@ class Tart(TartVM):
                 optional=True,
             )
             if archive is None:
-                pending.unlink()
                 return None
         return {"path": str(destination), **archive}

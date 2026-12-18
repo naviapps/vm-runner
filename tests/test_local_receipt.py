@@ -13,6 +13,7 @@ import zlib
 from pathlib import Path
 
 from tests._receipt_fixture import receipt_binary
+from vm_runner.workspace_source import _identity
 
 LEASE = "00000000-0000-4000-8000-000000000001"
 OTHER_COMMIT = "1" * 40
@@ -113,18 +114,31 @@ class LocalReceiptTests(unittest.TestCase):
             member.size = len(data := b"#!/bin/sh\n")
             archive.addfile(member, io.BytesIO(data))
         packed = raw.getvalue()
+        retained = self.directory / "guest-results.tar"
         result = subprocess.run(
-            [self.binary, "--collect-tart-v1", self.directory, "artifacts", str(len(packed))],
+            [
+                self.binary,
+                "--collect-tart-v2",
+                self.directory,
+                "artifacts",
+                retained,
+                str(len(packed)),
+            ],
             input=packed,
             capture_output=True,
             timeout=10,
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, packed)
+        self.assertEqual(retained.read_bytes(), packed)
+        self.assertEqual(retained.stat().st_mode & 0o7777, 0o600)
         self.assertEqual(
-            json.loads(result.stderr),
-            {"bytes": len(packed), "sha256": hashlib.sha256(packed).hexdigest()},
+            json.loads(result.stdout),
+            {
+                "bytes": len(packed),
+                "sha256": hashlib.sha256(packed).hexdigest(),
+                "stagedIdentity": list(_identity(retained.stat())),
+            },
         )
         extracted = self.directory / member.name
         self.assertEqual(extracted.read_bytes(), data)

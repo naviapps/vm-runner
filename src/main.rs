@@ -14,7 +14,6 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -309,13 +308,15 @@ fn run() -> Check<()> {
             if arguments.count() != 1 {
                 return Err("--tart-extractor-protocol takes no arguments".into());
             }
-            println!("41");
+            println!("42");
             return Ok(());
         }
-        Some("--stage-artifact-transfer-v1") => {
+        Some("--stage-artifact-transfer-v2") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [size, expected] = args.as_slice() else {
-                return Err("--stage-artifact-transfer-v1 requires EXACT_BYTES SHA256".into());
+            let [pending, size, expected] = args.as_slice() else {
+                return Err(
+                    "--stage-artifact-transfer-v2 requires OUTPUT EXACT_BYTES SHA256".into(),
+                );
             };
             let size = size
                 .to_str()
@@ -326,13 +327,19 @@ fn run() -> Check<()> {
                 .to_str()
                 .filter(|digest| receipt::lower_hex(digest, &[64]))
                 .ok_or("Unexpected Windows artifact collection checksum")?;
-            let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-            return archive::stage_artifact_transfer(io::stdin().lock(), output, size, expected);
+            let artifact = archive::stage_artifact_transfer(
+                io::stdin().lock(),
+                Path::new(pending),
+                size,
+                expected,
+            )?;
+            writeln!(io::stdout().lock(), "{artifact}")?;
+            return Ok(());
         }
-        Some("--collect-tart-v1") => {
+        Some("--collect-tart-v2") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [staging, root, limit] = args.as_slice() else {
-                return Err("--collect-tart-v1 requires STAGING ROOT MAXIMUM_BYTES".into());
+            let [staging, root, pending, limit] = args.as_slice() else {
+                return Err("--collect-tart-v2 requires STAGING ROOT OUTPUT MAXIMUM_BYTES".into());
             };
             let root = root.to_str().ok_or("Guest artifact root is not UTF-8")?;
             let limit = limit
@@ -340,32 +347,27 @@ fn run() -> Check<()> {
                 .and_then(|limit| limit.parse::<u64>().ok())
                 .filter(|limit| *limit > 0)
                 .ok_or("Invalid guest artifact size limit")?;
-            let (bytes, sha256) = archive::collect_tart(
+            let artifact = archive::collect_tart(
                 io::stdin().lock(),
-                BufWriter::new(io::stdout().lock()),
+                Path::new(pending),
                 Path::new(staging),
                 root,
                 limit,
             )?;
-            writeln!(
-                io::stderr().lock(),
-                "{}",
-                serde_json::json!({ "bytes": bytes, "sha256": sha256 })
-            )?;
+            writeln!(io::stdout().lock(), "{artifact}")?;
             return Ok(());
         }
-        Some("--archive-tart-artifacts-v1") => {
+        Some("--archive-tart-artifacts-v2") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [limit] = args.as_slice() else {
-                return Err("--archive-tart-artifacts-v1 requires MAXIMUM_BYTES".into());
+            let [pending, limit] = args.as_slice() else {
+                return Err("--archive-tart-artifacts-v2 requires OUTPUT MAXIMUM_BYTES".into());
             };
             let artifact = archive::archive_tart_artifacts(
                 io::stdin().lock(),
-                BufWriter::new(io::stdout().lock()),
+                Path::new(pending),
                 workspace_limit(limit)?,
-            )?
-            .map(|(bytes, sha256)| serde_json::json!({ "bytes": bytes, "sha256": sha256 }));
-            writeln!(io::stderr().lock(), "{}", serde_json::json!(artifact))?;
+            )?;
+            writeln!(io::stdout().lock(), "{}", serde_json::json!(artifact))?;
             return Ok(());
         }
         Some("--snapshot-workspace-v3") => {

@@ -327,17 +327,22 @@ restoring the guest. The host enforces a 64 MiB transfer limit and publishes onl
 complete archive at a fresh path. Symlinks also reserve the destination. Project
 acceptance verifies the retained output separately.
 
+The Rust host companion writes and syncs each archive in a private staging
+directory. The controller checks its file identity before publishing it with
+mode `0600`.
+
 Tart streams TAR to the matching Rust host companion. It applies the same path
 and file validation as local Tart collection, caps both the transport and expanded
 bytes, and writes the hosted ZIP without extracting artifact files on the host.
-Hosted TAR input and retained ZIP output may each use up to 64 MiB.
+Hosted TAR input and retained ZIP output may each use up to 64 MiB. Publication
+requires a successful Tart exit.
 
 Windows collection uses the reviewed ARM64 Rust helper. It supports long paths
 and hidden files, rejects reparse points and transfers bounded chunks. It clamps
 timestamps in the ZIP while preserving the originals and checks the 64 MiB
 uncompressed limit before packing. The matching Rust host companion writes and
-verifies the ZIP's exact length and SHA-256 in the same pass. The host syncs
-the staged ZIP and checks the collection deadline before publication. Keep build caches
+verifies the ZIP's exact length and SHA-256 in the same pass. The controller
+checks the collection deadline before publication. Keep build caches
 outside the artifact directory. The guest helper runs under the job's lease.
 The ZIP comment binds the artifact and archive paths, and the archive hash
 covers all bytes including the final directory. A retry after a lost response

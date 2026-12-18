@@ -69,7 +69,7 @@ class TartArtifactTransferTests(unittest.TestCase):
         first = self.root.resolve() / "first"
         second = self.root.resolve() / "second"
         for executable in (first, second):
-            executable.write_text("#!/bin/sh\nprintf '41\\n'\n")
+            executable.write_text("#!/bin/sh\nprintf '42\\n'\n")
             executable.chmod(0o700)
 
         digest = archive_tool._archive_tool_digest
@@ -196,6 +196,26 @@ class TartArtifactTransferTests(unittest.TestCase):
         self.assertIn(b"guest warning", self.vm.log.read())
         with zipfile.ZipFile(destination) as archive:
             self.assertEqual(archive.namelist(), ["artifacts/file"])
+
+    def test_replaced_staged_file_is_rejected_even_when_its_size_matches(self):
+        destination = self.root / "retained.zip"
+        run = archive_tool._ArchiveTool.run
+
+        def replace(companion, arguments, **options):
+            result = run(companion, arguments, **options)
+            pending = arguments[1]
+            changed = pending.with_name("substitution")
+            changed.write_bytes(b"x" * pending.stat().st_size)
+            changed.chmod(0o600)
+            changed.replace(pending)
+            return result
+
+        with (
+            patch.object(archive_tool._ArchiveTool, "run", replace),
+            self.assertRaisesRegex(ValueError, "differs from its collection receipt"),
+        ):
+            self.transfer(self.tar_bytes(tarfile.TarInfo("artifacts/file")), destination)
+        self.assertEqual(list(self.root.iterdir()), [])
 
     @staticmethod
     def tar_bytes(*members):
@@ -333,7 +353,8 @@ class RetainedArtifactTests(unittest.TestCase):
             executable = root / "stalled-companion"
             executable.write_text(
                 "#!/bin/sh\n"
-                "if [ \"$1\" = --tart-extractor-protocol ]; then printf '41\\n'; exit; fi\n"
+                "if [ \"$1\" = --tart-extractor-protocol ]; then printf '42\\n'; exit; fi\n"
+                'touch "$(dirname "$2")/.vm-runner-output-stalled"\n'
                 "exec /bin/sleep 30\n"
             )
             executable.chmod(0o700)
@@ -344,7 +365,7 @@ class RetainedArtifactTests(unittest.TestCase):
             def spawn(command, **options):
                 nonlocal child, clock
                 process = start(command, **options)
-                if command[1] == "--stage-artifact-transfer-v1":
+                if command[1] == "--stage-artifact-transfer-v2":
                     child = process
                     clock = 0.9
                 return process
