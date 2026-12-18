@@ -330,16 +330,16 @@ class SourcesTests(unittest.TestCase):
         config = source_config({"test/source": {"id": 2}})
 
         def write_archive(pending, *args, **options):
-            receipt = _write_archive(pending, *args, **options)
+            result = _write_archive(pending, *args, **options)
             if target == "after write":
-                change_archive(pending if windows else options["archive"])
+                change_archive(options["archive"])
             elif target == "replacement":
                 archive = options["archive"]
                 substitute = pending.parent / "substitute.zip"
                 substitute.write_bytes(archive.read_bytes())
                 substitute.chmod(0o600)
                 substitute.replace(archive)
-            return receipt
+            return result
 
         def change_archive(changed):
             before = changed.stat()
@@ -351,6 +351,7 @@ class SourcesTests(unittest.TestCase):
 
         for windows, target, error, message in (
             (True, "after write", RuntimeError, "Source archive changed after writing"),
+            (True, "replacement", RuntimeError, "Source archive changed after writing"),
             (False, "after write", ValueError, "verified snapshot changed"),
             (False, "replacement", ValueError, "verified snapshot changed"),
         ):
@@ -370,8 +371,6 @@ class SourcesTests(unittest.TestCase):
                     ),
                 ):
                     self.fail("Tampered archive was accepted")
-                if windows:
-                    self.assertEqual(previous.read_bytes(), b"previous complete archive")
                 self.assertEqual(list(directory.iterdir()), [previous])
 
     def test_optional_capture_makes_no_remote_request(self):
@@ -475,7 +474,7 @@ class SourcesTests(unittest.TestCase):
             )
             self.assertEqual(
                 [call.kwargs for call in responses.call_args_list],
-                [{}, {}, {}, {"timeout": None}],
+                [{}, {}, {}, {"timeout": None}, {}],
             )
             github.verify_repository.assert_called_once_with("test/source", {"id": 2})
             self.assertEqual(sources[0]["revision"], revision)
@@ -768,11 +767,11 @@ raise SystemExit(2)
             process_groups = []
 
             def run(command, **options):
-                if command[1] != "--write-hosted-source-zip-v1":
+                if command[1] != "--write-hosted-source-zip-v2":
                     return actual_popen(command, **options)
                 self.assertTrue(options["start_new_session"])
                 process = actual_popen(
-                    [sys.executable, "-B", "-c", program, command[5], helper_ready, command[3]],
+                    [sys.executable, "-B", "-c", program, command[4], helper_ready, command[2]],
                     **options,
                 )
                 process_groups.append(process.pid)

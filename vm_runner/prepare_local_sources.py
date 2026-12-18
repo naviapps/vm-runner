@@ -18,8 +18,8 @@ from .workspace_source import _identity
 def prepare(workspace, repositories, output, *, source_manifest, maximum_bytes=MAXIMUM_BYTES):
     """Publish a verified offline ZIP and return its digest, size, and manifest."""
     output = output.parent.resolve(strict=True) / output.name
-    with _prepare(workspace, repositories, output, source_manifest, maximum_bytes) as (info, _, _):
-        return info
+    with _prepare(workspace, repositories, output, source_manifest, maximum_bytes) as (verified, _):
+        return verified.receipt
 
 
 @contextmanager
@@ -42,14 +42,20 @@ def prepare_windows(
             output,
             source_manifest,
             min(maximum_bytes, MAXIMUM_BYTES),
-        ) as (info, stream, before),
+        ) as (verified, companion),
     ):
+        info, stream = verified.receipt, verified.stream
         after, check = _source_guard(output, stream)
         # Renaming the sealed staging file updates ctime.
-        if before[:-1] != _identity(after)[:-1]:
+        if verified.identity[:-1] != _identity(after)[:-1]:
             raise ValueError("Windows source archive changed during publication")
         snapshot = _VerifiedGitSources(
-            stream, info["bytes"], info["sha256"], check, manifest_sha256=info["manifestSHA256"]
+            stream,
+            info["bytes"],
+            info["sha256"],
+            check,
+            _companion=companion,
+            manifest_sha256=info["manifestSHA256"],
         )
         yield info, snapshot
 
@@ -91,7 +97,7 @@ def _prepare(workspace, repositories, output, source_manifest, maximum_bytes):
                 companion.verify()
                 commands.write(b"\n")
                 commands.close()
-        yield receipt, verified.stream, verified.identity
+        yield verified, companion
 
 
 def main():

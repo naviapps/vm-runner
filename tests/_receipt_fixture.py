@@ -59,11 +59,11 @@ def allow_non_macos_tart_helper():
 
 @contextmanager
 def hosted_source_zip(
-    _companion, command, mode, pending, _limit, pin_size, destination, _gh, *, env, pack=None
+    _companion, command, pending, _limit, pin_size, destination, _gh, *upload_names, env, pack=None
 ):
     """Stand in for the credentialed writer without fetching GitHub repositories."""
-    assert command == "--write-hosted-source-zip-v1"
-    assert mode in ("tart", "windows")
+    assert command == "--write-hosted-source-zip-v2"
+    assert len(upload_names) <= 1
     assert env.keys() <= {"PATH", "HOME", "TMPDIR", "GH_TOKEN", "GH_HOST", "GH_CONFIG_DIR"}
     replies = deque()
     commands = io.BytesIO()
@@ -71,6 +71,7 @@ def hosted_source_zip(
     names = []
     manifest = []
     contents = []
+    awaiting_publication = False
 
     def request(frame):
         nonlocal pins, names
@@ -105,9 +106,13 @@ def hosted_source_zip(
         return None
 
     def receive(**_options):
+        nonlocal awaiting_publication
         if replies:
             return replies.popleft()
-        assert commands.closed and not names
+        if awaiting_publication:
+            assert commands.closed
+            return list(_identity(pending.replace(destination).stat()))
+        assert not names and commands.closed == (not upload_names)
         encoded = json.dumps(manifest, separators=(",", ":")).encode()
         pending.touch(0o600, exist_ok=False)
         with zipfile.ZipFile(pending, "w") as archive:
@@ -121,18 +126,18 @@ def hosted_source_zip(
             "manifest": manifest,
             "manifestSHA256": hashlib.sha256(encoded).hexdigest(),
         }
-        if mode == "windows":
-            upload = pending.parent / destination
+        if upload_names:
+            upload = pending.parent / upload_names[0]
             with upload.open("wb") as stream:
                 upload.chmod(0o400)
                 upload.unlink()
                 stream.write(content)
                 stream.flush()
                 receipt["uploadIdentity"] = list(_identity(os.fstat(stream.fileno())))
-            retained = pending
+            awaiting_publication = True
         else:
             retained = pending.replace(destination)
-        receipt["retainedIdentity"] = list(_identity(retained.stat()))
+            receipt["retainedIdentity"] = list(_identity(retained.stat()))
         replies.append(receipt)
         return None
 

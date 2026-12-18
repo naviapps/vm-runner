@@ -801,6 +801,7 @@ class ParallelsTests(unittest.TestCase):
                 hashlib.sha256(data).hexdigest(),
                 _identity(os.fstat(stream.fileno())),
                 self.manifest_digest,
+                companion=_archive_tool(),
             )
             self.vm.install_sources(
                 directory, archive, digest, log, source_helper=self.helper, verified_archive=source

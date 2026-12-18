@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
-const HOST_ARCHIVE_PROTOCOL: &str = "49";
+const HOST_ARCHIVE_PROTOCOL: &str = "50";
 
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
@@ -853,17 +853,17 @@ fn run() -> Check<()> {
                 io::stdin().lock(),
             );
         }
-        Some("--write-hosted-source-zip-v1") => {
+        Some("--write-hosted-source-zip-v2") => {
             use archive::sources::ActionsArchive;
 
             let args: Vec<_> = arguments.skip(1).collect();
-            let [mode, path, limit, pin_size, target, gh] = args.as_slice() else {
-                return Err("Expected MODE ARCHIVE MAXIMUM_BYTES PIN_BYTES DESTINATION GH_EXECUTABLE for the hosted source ZIP writer".into());
+            let [path, limit, pin_size, target, gh, upload @ ..] = args.as_slice() else {
+                return Err("Expected ARCHIVE MAXIMUM_BYTES PIN_BYTES DESTINATION GH_EXECUTABLE [UPLOAD_NAME] for the hosted source ZIP writer".into());
             };
-            let destination = match mode.to_str() {
-                Some("windows") => ActionsArchive::Windows(target),
-                Some("tart") => ActionsArchive::Tart(Path::new(target)),
-                _ => return Err("Expected tart or windows hosted source ZIP".into()),
+            let upload = match upload {
+                [] => None,
+                [name] => Some(name.as_os_str()),
+                _ => return Err("Expected a single Windows source upload filename".into()),
             };
             let limit = limit
                 .to_str()
@@ -877,7 +877,10 @@ fn run() -> Check<()> {
                 Path::new(path),
                 limit,
                 pin_size,
-                destination,
+                ActionsArchive {
+                    destination: Path::new(target),
+                    upload,
+                },
                 gh,
                 io::stdin().lock(),
                 BufWriter::new(io::stdout().lock()),

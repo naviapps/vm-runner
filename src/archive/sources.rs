@@ -193,6 +193,24 @@ impl<'a> StagedSourceZip<'a> {
         self.recheck_directory()?;
         Ok(member.before)
     }
+
+    fn publish(&self, destination: &Self, verified: Option<&Stat>) -> Result<()> {
+        self.recheck_directory()?;
+        destination.recheck_directory()?;
+        if let Some(verified) = verified {
+            let current = statat(&self.directory, self.name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if stat_identity(&current) != stat_identity(verified) {
+                return Err(WRITTEN_ARCHIVE_CHANGED.into());
+            }
+        }
+        renameat(
+            &self.directory,
+            self.name,
+            &destination.directory,
+            destination.name,
+        )?;
+        destination.recheck_directory()
+    }
 }
 
 fn detach_upload(directory: &File, name: &OsStr) -> Result<File> {
@@ -219,9 +237,9 @@ fn detach_upload(directory: &File, name: &OsStr) -> Result<File> {
     Ok(upload)
 }
 
-pub(crate) enum ActionsArchive<'a> {
-    Tart(&'a Path),
-    Windows(&'a OsStr),
+pub(crate) struct ActionsArchive<'a> {
+    pub(crate) destination: &'a Path,
+    pub(crate) upload: Option<&'a OsStr>,
 }
 
 pub(crate) fn write_actions(
@@ -285,10 +303,10 @@ fn write_actions_with_fetch(
     }
 
     let stage = StagedSourceZip::open(pending)?;
-    let upload = match destination {
-        ActionsArchive::Windows(name) => Some(detach_upload(&stage.directory, name)?),
-        ActionsArchive::Tart(_) => None,
-    };
+    let upload = destination
+        .upload
+        .map(|name| detach_upload(&stage.directory, name))
+        .transpose()?;
     let mut archive = SourceZip::create(&stage.directory, stage.name, limit)?;
     write_actions_packs(
         stage.parent,
@@ -299,31 +317,48 @@ fn write_actions_with_fetch(
         &mut output,
         fetch,
     )?;
+    if upload.is_none() && !commands.fill_buf()?.is_empty() {
+        return Err("Source pack approval differs from verified repository batch".into());
+    }
     let mut receipt = archive.finish(upload.is_some())?;
+    reply(&mut output, ())?;
+    let published = StagedSourceZip::open(destination.destination)?;
     if let Some(mut upload) = upload {
-        reply(&mut output, ())?;
         let retained = stage.capture_written(&receipt, &mut upload)?;
         let uploaded = fstat(&upload)?;
         if uploaded.st_size != retained.st_size || uploaded.st_nlink != 0 {
             return Err(WRITTEN_ARCHIVE_CHANGED.into());
         }
-        receipt["retainedIdentity"] = staged_identity(&retained)?;
         receipt["uploadIdentity"] = staged_identity(&uploaded)?;
-    }
-    if let ActionsArchive::Tart(path) = destination {
-        reply(&mut output, ())?;
-        let published = StagedSourceZip::open(path)?;
-        stage.recheck_directory()?;
-        renameat(
-            &stage.directory,
-            stage.name,
+        reply(&mut output, &receipt)?;
+        let mut approval = [0];
+        if commands.read_exact(&mut approval).is_err()
+            || approval != *b"\n"
+            || !commands.fill_buf()?.is_empty()
+        {
+            return Err("Source archive publication was not approved".into());
+        }
+        if stat_identity(&fstat(&upload)?) != stat_identity(&uploaded) {
+            return Err(WRITTEN_ARCHIVE_CHANGED.into());
+        }
+        stage.publish(&published, Some(&retained))?;
+        let current = statat(
             &published.directory,
             published.name,
+            AtFlags::SYMLINK_NOFOLLOW,
         )?;
-        // Bind the final identity after rename, which can change ctime.
-        let retained = published.capture_written(&receipt, io::sink())?;
-        receipt["retainedIdentity"] = staged_identity(&retained)?;
+        // Renaming can change ctime. The independent upload remains bound to the verified bytes.
+        let mut renamed = current;
+        renamed.st_ctime = retained.st_ctime;
+        renamed.st_ctime_nsec = retained.st_ctime_nsec;
+        if stat_identity(&renamed) != stat_identity(&retained) {
+            return Err(WRITTEN_ARCHIVE_CHANGED.into());
+        }
+        return reply(&mut output, staged_identity(&current)?);
     }
+    stage.publish(&published, None)?;
+    let retained = published.capture_written(&receipt, io::sink())?;
+    receipt["retainedIdentity"] = staged_identity(&retained)?;
     reply(&mut output, receipt)
 }
 
@@ -342,9 +377,6 @@ fn write_actions_packs(
         let batch: Vec<_> = pins.by_ref().take(SOURCE_PACK_WORKERS).collect();
         if batch.is_empty() {
             reply(output, ())?;
-            if !commands.fill_buf()?.is_empty() {
-                return Err(INVALID.into());
-            }
             return Ok(());
         }
         let repositories: Vec<_> = batch
@@ -1083,16 +1115,23 @@ mod tests {
             "test/one",
             "test/five",
         ];
-        let (commands, pin_size) = controls(&names, &revision, &[&names[..4], &names[4..]]);
+        let (mut commands, pin_size) = controls(&names, &revision, &[&names[..4], &names[4..]]);
+        commands.push(b'\n');
         let mut output = Vec::new();
         let upload = new_private_file(&directory, "upload").unwrap();
         let path = repository.path().to_owned();
         let pending = staging.path().join("sources.zip");
+        let retained = private_tempdir();
+        let published = retained.path().join("sources.zip");
+        fs::write(&published, b"previous archive").unwrap();
         write_actions_with_fetch(
             &pending,
             super::super::MAXIMUM_BYTES,
             pin_size,
-            ActionsArchive::Windows(OsStr::new("upload")),
+            ActionsArchive {
+                destination: &published,
+                upload: Some(OsStr::new("upload")),
+            },
             commands.as_slice(),
             &mut output,
             move |stage, pin| fetch_git_pack(stage, SourceOrigin::Local(&path), &pin.revision),
@@ -1105,8 +1144,12 @@ mod tests {
             .collect();
         assert_eq!(responses[0], json!(names[..4]));
         assert_eq!(responses[6], json!(names[4..]));
-        assert_eq!(responses.len(), 12);
-        let receipt = responses.last().unwrap();
+        assert_eq!(responses.len(), 13);
+        let receipt = &responses[11];
+        assert_eq!(
+            responses[12],
+            staged_identity(&fstat(File::open(&published).unwrap()).unwrap()).unwrap()
+        );
         assert_eq!(
             receipt["manifest"]
                 .as_array()
@@ -1116,13 +1159,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             names
         );
-        let zip = fs::read(&pending).unwrap();
+        assert!(!pending.exists());
+        let zip = fs::read(&published).unwrap();
         let mut uploaded = Vec::new();
         (&upload).read_to_end(&mut uploaded).unwrap();
         assert_eq!(uploaded, zip);
         assert_eq!(fstat(&upload).unwrap().st_nlink, 0);
         assert_eq!(receipt["sha256"], hex_digest(&Sha256::digest(&zip)));
-        let mut zip = ZipArchive::new(BufReader::new(File::open(&pending).unwrap())).unwrap();
+        let mut zip = ZipArchive::new(BufReader::new(File::open(&published).unwrap())).unwrap();
         let manifest: Vec<Pack> = serde_json::from_reader(zip.by_name(MANIFEST).unwrap()).unwrap();
         for (index, pack) in manifest.iter().enumerate() {
             assert_eq!(pack.pack, format!("{index}.pack"));
@@ -1136,7 +1180,76 @@ mod tests {
                 b"immutable source",
             );
         }
-        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 6);
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn hosted_windows_publication_keeps_the_previous_zip_if_approval_or_identity_fails() {
+        struct ReplaceBeforeApproval<'a> {
+            pending: &'a Path,
+            replies: Vec<u8>,
+        }
+
+        impl Write for ReplaceBeforeApproval<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.replies.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                let marker = b"\"uploadIdentity\"";
+                if self
+                    .replies
+                    .windows(marker.len())
+                    .any(|bytes| bytes == marker)
+                {
+                    let substitute = self.pending.with_extension("replacement");
+                    fs::copy(self.pending, &substitute)?;
+                    fs::rename(substitute, self.pending)?;
+                }
+                Ok(())
+            }
+        }
+
+        let (repository, revision) = fixture();
+        let names = ["test/one"];
+        for approve in [false, true] {
+            let staging = private_tempdir();
+            let directory = open_directory(staging.path()).unwrap();
+            let upload = new_private_file(&directory, "upload").unwrap();
+            let pending = staging.path().join("pending");
+            let retained = private_tempdir();
+            let published = retained.path().join("sources.zip");
+            fs::write(&published, b"previous archive").unwrap();
+            let (mut commands, pin_size) = controls(&names, &revision, &[&names]);
+            if approve {
+                commands.push(b'\n');
+            }
+            let path = repository.path().to_owned();
+            let error = write_actions_with_fetch(
+                &pending,
+                super::super::MAXIMUM_BYTES,
+                pin_size,
+                ActionsArchive {
+                    destination: &published,
+                    upload: Some(OsStr::new("upload")),
+                },
+                commands.as_slice(),
+                ReplaceBeforeApproval {
+                    pending: &pending,
+                    replies: Vec::new(),
+                },
+                move |stage, pin| fetch_git_pack(stage, SourceOrigin::Local(&path), &pin.revision),
+            )
+            .unwrap_err();
+            let expected = if approve {
+                WRITTEN_ARCHIVE_CHANGED
+            } else {
+                "Source archive publication was not approved"
+            };
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(fs::read(&published).unwrap(), b"previous archive");
+            assert_eq!(fstat(&upload).unwrap().st_nlink, 0);
+        }
     }
 
     #[test]
@@ -1154,7 +1267,10 @@ mod tests {
                 &staging.path().join("sources.zip"),
                 u64::MAX,
                 pin_size,
-                ActionsArchive::Tart(&published),
+                ActionsArchive {
+                    destination: &published,
+                    upload: None,
+                },
                 commands.as_slice(),
                 &mut output,
                 |_, _| panic!("Invalid approval must not start a Git worker"),

@@ -428,9 +428,13 @@ fetches. The companion uses host `gh` authentication to fetch and verify up to
 four Git packs concurrently. Each pack contains the pinned commit and its tree.
 The companion writes the packs in document order and records the ZIP's
 checksum. On Tart, the companion publishes the completed ZIP and checks its
-bytes and identity at the retained path. The controller opens that
-same file for transfer and checks its identity again before sending it. A failed
-export stops the pending Git processes and removes their staging directory.
+bytes and identity at the retained path. The controller opens that same file for
+transfer and checks its identity again before sending it. On Windows, the
+companion verifies the ZIP while copying it to a separate detached, read-only
+file. The controller checks that descriptor before approving publication of
+the retained ZIP. The companion rechecks both file identities before publishing.
+A failed export stops the pending Git processes and removes their staging
+directory.
 
 The guest checks archive and source hashes and restores each pinned commit to a
 job-private bare repository. It rewrites each enrolled GitHub URL to that

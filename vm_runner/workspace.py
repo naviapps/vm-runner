@@ -91,7 +91,7 @@ def _payload(root, archive_file, maximum_bytes, request, archive_format, compani
     return provenance, pin_bytes
 
 
-def _unlink_windows_sources(source):
+def _unlink_windows_sources(source, companion):
     source.verify()
     source.path.unlink()
     before = os.fstat(source.stream.fileno())
@@ -106,6 +106,7 @@ def _unlink_windows_sources(source):
         source.receipt["sha256"],
         identity,
         source.receipt["manifestSHA256"],
+        companion=companion,
     )
 
 
@@ -275,7 +276,9 @@ def verify_workspace(
             if windows:
                 source_options["source_helper"] = helper
                 context["sourceHelperSHA256"] = helper.sha256
-                source_options["verified_archive"] = _unlink_windows_sources(captured_sources)
+                source_options["verified_archive"] = _unlink_windows_sources(
+                    captured_sources, companion
+                )
             else:
                 snapshot = resources.enter_context(
                     prepare_tart_source_install(

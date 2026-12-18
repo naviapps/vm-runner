@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-_ARCHIVE_PROTOCOL = b"49"
+_ARCHIVE_PROTOCOL = b"50"
 _ARCHIVE_TOOL_HINT = "Install the matching host vm-runner-receipt or set VM_RUNNER_RECEIPT_BIN"
 
 

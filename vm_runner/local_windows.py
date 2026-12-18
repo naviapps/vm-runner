@@ -84,14 +84,16 @@ class _VerifiedGitSources(_ValidatedSource):
             raise ValueError("Invalid verified Git source manifest checksum")
 
     @classmethod
-    def detached(cls, stream, size, digest, identity, manifest_sha256):
+    def detached(cls, stream, size, digest, identity, manifest_sha256, *, companion):
         check = partial(
             _require_source_identity,
             stream,
             identity,
             "Verified Windows source archive changed before upload",
         )
-        return cls(stream, size, digest, check, manifest_sha256=manifest_sha256)
+        return cls(
+            stream, size, digest, check, _companion=companion, manifest_sha256=manifest_sha256
+        )
 
 
 @contextmanager

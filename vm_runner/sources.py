@@ -156,19 +156,16 @@ def _source_zip(companion, *arguments, env=None, verify_after=True):
 def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, archive, upload):
     """Approve GitHub repositories before the companion fetches each batch."""
     executable, env = _host_git(gh)
-    mode, limit, target = (
-        ("tart", (1 << 64) - 1, archive)
-        if upload is None
-        else ("windows", MAXIMUM_BYTES, upload.name)
-    )
+    limit = (1 << 64) - 1 if upload is None else MAXIMUM_BYTES
+    extra = () if upload is None else (upload[0].name,)
     arguments = (
-        "--write-hosted-source-zip-v1",
-        mode,
+        "--write-hosted-source-zip-v2",
         pending,
         str(limit),
         str(len(pin_bytes)),
-        target,
+        archive,
         executable,
+        *extra,
     )
     with _source_zip(companion, *arguments, env=env) as (commands, request, receive):
         enrolled = json.dumps(list(allowed), separators=(",", ":")).encode()
@@ -180,10 +177,20 @@ def _write_archive(pending, pin_bytes, github, allowed, *, gh, companion, archiv
             for _ in repositories:
                 receive()
             repositories = receive()
-        commands.close()
+        if upload is None:
+            commands.close()
         # Keep ZIP finalization bounded while waiting separately for verified readback.
         receive()
-        return receive(timeout=None)
+        receipt = receive(timeout=None)
+        if upload is not None:
+            snapshot = _written_windows_upload(upload[1], receipt, companion)
+            companion.verify()
+            commands.write(b"\n")
+            commands.close()
+            receipt["retainedIdentity"] = receive()
+        else:
+            snapshot = None
+        return receipt, snapshot
 
 
 def _require_source_identity(stream, identity, changed, *, path=None):
@@ -200,15 +207,10 @@ def _require_source_identity(stream, identity, changed, *, path=None):
         raise ValueError(changed)
 
 
-def _written_windows_upload(pending, stream, receipt):
+def _written_windows_upload(stream, receipt, companion):
     from .local_windows import _VerifiedGitSources
 
     changed = "Source archive changed after writing"
-    retained = pending.lstat()
-    if not _private_file(retained) or list(_identity(retained)) != receipt.pop(
-        "retainedIdentity", None
-    ):
-        raise RuntimeError(changed)
     current = os.fstat(stream.fileno())
     identity = _identity(current)
     if (
@@ -225,6 +227,7 @@ def _written_windows_upload(pending, stream, receipt):
         receipt["sha256"],
         identity,
         receipt["manifestSHA256"],
+        companion=companion,
     )
 
 
@@ -265,7 +268,7 @@ def prepared(
                     os.fdopen(os.open(upload, flags, 0o600), "rb", buffering=0)
                 )
                 os.fchmod(stream.fileno(), 0o600)
-            receipt = _write_archive(
+            receipt, snapshot = _write_archive(
                 pending,
                 content,
                 github,
@@ -273,15 +276,18 @@ def prepared(
                 gh=gh,
                 companion=companion,
                 archive=archive,
-                upload=upload,
+                upload=(upload, stream) if upload is not None else None,
             )
-            if upload is not None:
-                snapshot = _written_windows_upload(pending, stream, receipt)
-                pending.replace(archive)
-            else:
+            identity = receipt.pop("retainedIdentity")
+            if snapshot is None:
                 snapshot = resources.enter_context(
-                    _open_verified_source_archive(archive, receipt, receipt.pop("retainedIdentity"))
+                    _open_verified_source_archive(archive, receipt, identity)
                 )
+            else:
+                retained = archive.lstat()
+                if not _private_file(retained) or list(_identity(retained)) != identity:
+                    raise RuntimeError("Source archive changed after writing")
+                snapshot.verify()
         yield archive, receipt, snapshot
 
 
