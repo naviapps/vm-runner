@@ -877,38 +877,14 @@ class Parallels:
         return baseline
 
     def install_runner(self, source, digest, log):
-        checks = RUNNER_PATH_CHECK + "$h=" + quote(digest) + ";"
-        cache_hit = False
-        if cache_root := self.profile.get("runner_cache"):
-            cache = PureWindowsPath(cache_root) / (digest + ".zip")
-            checks += "$c=" + quote(cache) + ";"
-            probe = (
-                checks
-                + "if(Test-RunnerPath $c $false){Assert-RunnerArchive $c;'hit'}else{'missing'}"
-            )
-            cache_state = self._idempotent_powershell(
-                probe, "runner cache inspection"
-            ).stdout.strip()
-            # A configured cache must be valid. Only a missing archive permits a transfer.
-            if cache_state not in (b"hit", b"missing"):
-                raise RuntimeError("Unexpected runner cache inspection result")
-            cache_hit = cache_state == b"hit"
-        payload = b"" if cache_hit else base64.b64encode(source.read())
         directory = str(PureWindowsPath(self.profile["work_root"]) / self.name)
         archive = directory + "\\runner.zip"
         completion = directory + "\\runner.sha256"
-        # The probe already hashed the cache. Recheck its path before copying,
-        # then verify the private copy before extraction.
-        transfer = (
-            "if(-not(Test-RunnerPath $c $false)){throw 'Runner cache changed before copy'};"
-            "[IO.File]::Copy($c,$z,$false);"
-            if cache_hit
-            else "$f=[IO.File]::Open($z,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
-            "try {$b=[Convert]::FromBase64String([Console]::In.ReadToEnd());$f.Write($b,0,$b.Length)} finally {$f.Dispose()};"
-        )
         paths = (
-            checks
-            + "$d="
+            RUNNER_PATH_CHECK
+            + "$h="
+            + quote(digest)
+            + ";$d="
             + quote(directory)
             + ";$z="
             + quote(archive)
@@ -925,42 +901,79 @@ class Parallels:
             "(Get-FileHash -LiteralPath $z -Algorithm SHA256).Hash.ToLowerInvariant() -eq $h"
             "){'complete'}else{'incomplete'}"
         )
-        script = (
-            paths + "if(Test-RunnerPath $d $true){throw 'Runner directory already exists'};"
+        prepare_job = (
             "New-Item -ItemType Directory -Path $d -ErrorAction Stop|Out-Null;"
             "$w=" + quote(self.work_folder) + ";if(-not(Test-RunnerPath $w $true)){"
             "New-Item -ItemType Directory -Path $w -ErrorAction Stop|Out-Null};"
             + private_directory_acl(directory, self.work_folder)
-            + transfer
-            + "Assert-RunnerArchive $z;Expand-Archive -LiteralPath $z -DestinationPath $d;"
-            "[IO.File]::WriteAllText($m,$h);" + installation_state
         )
-        # A lost response can precede installation or follow its completion.
-        # Inspect that exact candidate before retrying. Partial trees require
-        # baseline recovery. A successful response already includes the proof.
-        for attempt in range(3):
-            try:
-                result = self.powershell(
-                    script, input=payload, timeout=720, stdout=subprocess.PIPE, stderr=log
+
+        def install(cache=None):
+            if cache is None:
+                check_cache = ""
+                transfer = (
+                    "$f=[IO.File]::Open($z,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
+                    "try {$b=[Convert]::FromBase64String([Console]::In.ReadToEnd());$f.Write($b,0,$b.Length)} finally {$f.Dispose()};"
                 )
-            except subprocess.CalledProcessError as error:
-                if error.returncode != 255:
-                    raise
-                result = self._idempotent_powershell(
-                    paths + installation_state, "runner installation inspection"
+                payload = base64.b64encode(source.read())
+            else:
+                check_cache = (
+                    "$c=" + quote(cache) + ";"
+                    "if(-not(Test-RunnerPath $c $false)){'cache-missing';return};"
+                    "Assert-RunnerArchive $c;"
                 )
-                if result.stdout.strip() == b"absent":
-                    if attempt < 2:
-                        time.sleep(3)
-                    continue
-            if result.stdout.strip() != b"complete":
-                raise RuntimeError(
-                    "Runner installation is partial or changed; restore the baseline"
+                transfer = (
+                    "if(-not(Test-RunnerPath $c $false)){throw 'Runner cache changed before copy'};"
+                    "[IO.File]::Copy($c,$z,$false);"
                 )
-            self.receipt["runnerCacheHit"] = cache_hit
-            self.save()
-            return directory
-        raise RuntimeError("Runner installation transport failed; see vm.log")
+                payload = b""
+            script = (
+                paths
+                + "if(Test-RunnerPath $d $true){throw 'Runner directory already exists'};"
+                + check_cache
+                + prepare_job
+                + transfer
+                + "Assert-RunnerArchive $z;Expand-Archive -LiteralPath $z -DestinationPath $d;"
+                "[IO.File]::WriteAllText($m,$h);" + installation_state
+            )
+            # After a lost reply, inspect the exact job before repeating anything.
+            for attempt in range(3):
+                try:
+                    result = self.powershell(
+                        script, input=payload, timeout=720, stdout=subprocess.PIPE, stderr=log
+                    ).stdout.strip()
+                except subprocess.CalledProcessError as error:
+                    if error.returncode != 255:
+                        raise
+                    result = self._idempotent_powershell(
+                        paths + installation_state, "runner installation inspection"
+                    ).stdout.strip()
+                    if result == b"absent":
+                        if attempt < 2:
+                            time.sleep(3)
+                        continue
+                else:
+                    if cache is not None and result == b"cache-missing":
+                        # An earlier unacknowledged attempt may have seen a cache entry.
+                        if attempt:
+                            raise RuntimeError(
+                                "Runner cache missing after an unacknowledged installation"
+                            )
+                        return False
+                if result != b"complete":
+                    raise RuntimeError(
+                        "Runner installation is partial or changed; restore the baseline"
+                    )
+                return True
+            raise RuntimeError("Runner installation transport failed; see vm.log")
+
+        cache_root = self.profile.get("runner_cache")
+        cache_hit = bool(cache_root) and install(PureWindowsPath(cache_root) / (digest + ".zip"))
+        if not cache_hit:
+            install()
+        self.receipt["runnerCacheHit"] = cache_hit
+        self.save()
+        return directory
 
     def launch_runner(self, directory, secret, log):
         expected = str(PureWindowsPath(self.profile["work_root"]) / self.name)

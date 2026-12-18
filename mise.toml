@@ -1,5 +1,5 @@
 [tools]
-rust = { version = "1.99.1", profile = "minimal", components = "rustfmt,clippy", os = [
+rust = { version = "1.100.0", profile = "minimal", components = "rustfmt,clippy", os = [
   "macos",
   "linux",
 ] }

@@ -1163,7 +1163,7 @@ class ParallelsTests(unittest.TestCase):
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         self.profile["runner_cache"] = r"D:\CI tools' [private]\runner-cache"
         self.vm.powershell = Mock(return_value=Mock(stdout=b"complete\r\n"))
-        self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"hit\r\n"))
+        self.vm._idempotent_powershell = Mock()
         source = Mock(read=Mock(side_effect=AssertionError("guest cache hit read host bytes")))
         with patch("vm_runner.parallels.base64.b64encode") as encode:
             self.assertEqual(
@@ -1171,17 +1171,14 @@ class ParallelsTests(unittest.TestCase):
             )
             encode.assert_not_called()
             source.read.assert_not_called()
-        probe = self.vm._idempotent_powershell.call_args_list[0].args[0]
-        self.vm._idempotent_powershell.assert_called_once()
+        self.vm._idempotent_powershell.assert_not_called()
         expected_cache = "D:\\CI tools'' [private]\\runner-cache\\" + digest + ".zip"
-        self.assertIn("$c='" + expected_cache + "'", probe)
-        self.assertIn("Assert-RunnerArchive $c", probe)
         self.vm.powershell.assert_called_once()
         install = self.vm.powershell.call_args.args[0]
         self.assertIn("$c='" + expected_cache + "'", install)
         cached_copy = install.index("[IO.File]::Copy($c,$z,$false);")
-        self.assertNotIn("Assert-RunnerArchive $c", install)
-        self.assertLess(install.index("Test-RunnerPath $c $false"), cached_copy)
+        self.assertLess(install.index("Assert-RunnerArchive $c"), install.index("New-Item"))
+        self.assertLess(install.index("Runner cache changed before copy"), cached_copy)
         self.assertLess(cached_copy, install.index("Assert-RunnerArchive $z;Expand-Archive"))
         self.assertNotIn("FromBase64String", install)
         self.assertEqual(self.vm.powershell.call_args.kwargs["input"], b"")
@@ -1191,17 +1188,22 @@ class ParallelsTests(unittest.TestCase):
 
     def test_missing_runner_cache_transfers_only_the_validated_host_archive(self):
         archive, digest = self.runner_archive()
-        self.vm.powershell = Mock(return_value=Mock(stdout=b"complete\r\n"))
-        self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"missing\r\n"))
-        self.install_runner(archive, digest)
-        self.vm._idempotent_powershell.assert_called_once()
-        self.vm.powershell.assert_called_once()
-        install = self.vm.powershell.call_args.args[0]
-        self.assertNotIn("[IO.File]::Copy", install)
-        self.assertIn("[IO.FileMode]::CreateNew", install)
-        self.assertEqual(
-            self.vm.powershell.call_args.kwargs["input"], base64.b64encode(archive.read_bytes())
+        self.vm.powershell = Mock(
+            side_effect=[Mock(stdout=b"cache-missing\r\n"), Mock(stdout=b"complete\r\n")]
         )
+        self.vm._idempotent_powershell = Mock()
+        self.install_runner(archive, digest)
+        self.vm._idempotent_powershell.assert_not_called()
+        cache, upload = self.vm.powershell.call_args_list
+        self.assertEqual(cache.kwargs["input"], b"")
+        self.assertLess(
+            cache.args[0].index("'cache-missing';return"), cache.args[0].index("New-Item")
+        )
+        install = upload.args[0]
+        self.assertNotIn("[IO.File]::Copy", install)
+        self.assertNotIn("cache-missing", install)
+        self.assertIn("[IO.FileMode]::CreateNew", install)
+        self.assertEqual(upload.kwargs["input"], base64.b64encode(archive.read_bytes()))
         self.assertIs(self.receipt["runnerCacheHit"], False)
         self.vm.save.assert_called_once()
 
@@ -1220,32 +1222,29 @@ class ParallelsTests(unittest.TestCase):
     def test_cache_and_job_paths_reject_links_and_unexpected_types_before_use(self):
         archive, digest = self.runner_archive()
         self.vm.powershell = Mock(return_value=Mock(stdout=b"complete\r\n"))
-        self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"hit\r\n"))
         self.install_runner(archive, digest)
-        probe = self.vm._idempotent_powershell.call_args.args[0]
         install = self.vm.powershell.call_args.args[0]
-        for script in (probe, install):
-            self.assertIn("$h='" + digest + "'", script)
-            self.assertIn("Test-RunnerPath $parent $true", script)
-            self.assertIn("Get-Item -LiteralPath $p -Force -ErrorAction Stop", script)
-            self.assertIn("catch [System.Management.Automation.ItemNotFoundException]", script)
-            self.assertIn(
-                "[IO.Directory]::GetFileSystemEntries($parent,[IO.Path]::GetFileName($p)).Length",
-                script,
-            )
-            self.assertLess(
-                script.index("throw 'Uninspectable runner path'"), script.index("return $false\n")
-            )
-            self.assertIn("$item -isnot [IO.DirectoryInfo]", script)
-            self.assertIn("$item -isnot [IO.FileInfo]", script)
-            self.assertIn("[IO.FileAttributes]::ReparsePoint", script)
-            self.assertIn("$item.LinkType", script)
-            self.assertIn("throw 'Unsafe runner path", script)
-            self.assertIn("if(-not(Test-RunnerPath $p $false) -or", script)
-            self.assertIn(
-                "(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $h",
-                script,
-            )
+        self.assertIn("$h='" + digest + "';$d=", install)
+        self.assertIn("Test-RunnerPath $parent $true", install)
+        self.assertIn("Get-Item -LiteralPath $p -Force -ErrorAction Stop", install)
+        self.assertIn("catch [System.Management.Automation.ItemNotFoundException]", install)
+        self.assertIn(
+            "[IO.Directory]::GetFileSystemEntries($parent,[IO.Path]::GetFileName($p)).Length",
+            install,
+        )
+        self.assertLess(
+            install.index("throw 'Uninspectable runner path'"), install.index("return $false\n")
+        )
+        for guard in (
+            "$item -isnot [IO.DirectoryInfo]",
+            "$item -isnot [IO.FileInfo]",
+            "[IO.FileAttributes]::ReparsePoint",
+            "$item.LinkType",
+            "throw 'Unsafe runner path",
+            "if(-not(Test-RunnerPath $p $false) -or",
+            "(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $h",
+        ):
+            self.assertIn(guard, install)
         self.assertLess(
             install.index("throw 'Runner directory already exists'"),
             install.index("New-Item -ItemType Directory -Path $d -ErrorAction Stop"),
@@ -1278,131 +1277,124 @@ class ParallelsTests(unittest.TestCase):
             "hard link",
             "directory",
             "access denied",
+            "cache disappeared before copy",
         ):
             with self.subTest(failure=failure):
                 self.vm.powershell = Mock(
                     side_effect=subprocess.CalledProcessError(1, ["guest"], stderr=failure.encode())
                 )
+                self.vm._idempotent_powershell = Mock()
                 self.vm.save.reset_mock()
                 with patch("vm_runner.parallels.base64.b64encode") as encode:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.install_runner(archive, digest)
                     encode.assert_not_called()
                 self.vm.powershell.assert_called_once()
-                self.assertEqual(self.vm.powershell.call_args.kwargs["capture_output"], True)
-                self.assertNotIn("New-Item", self.vm.powershell.call_args.args[0])
+                self.vm._idempotent_powershell.assert_not_called()
+                self.assertEqual(self.vm.powershell.call_args.kwargs["input"], b"")
                 self.assertNotIn("runnerCacheHit", self.receipt)
                 self.vm.save.assert_not_called()
 
     def test_unknown_cache_response_is_not_treated_as_a_miss(self):
         archive, digest = self.runner_archive()
-        self.vm.powershell = Mock()
-        for response in (b"", b"complete", b"hit\r\nmissing", b"incomplete"):
+        for response in (b"", b"missing", b"hit", b"cache-missing\r\nunknown", b"incomplete"):
             with self.subTest(response=response):
-                self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=response))
-                with self.assertRaisesRegex(RuntimeError, "Unexpected runner cache"):
+                self.vm.powershell = Mock(return_value=Mock(stdout=response))
+                with self.assertRaisesRegex(RuntimeError, "partial or changed"):
                     self.install_runner(archive, digest)
-                self.vm.powershell.assert_not_called()
+                self.vm.powershell.assert_called_once()
 
-    def test_cache_changed_after_probe_never_uses_fallback_or_retries_installation(self):
+    def test_cache_miss_after_unacknowledged_install_does_not_transfer_host_archive(self):
         archive, digest = self.runner_archive()
-        self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"hit\r\n"))
-        self.vm.powershell = Mock(side_effect=subprocess.CalledProcessError(1, ["guest"]))
+        transport = subprocess.CalledProcessError(255, ["guest"])
+        self.vm.powershell = Mock(side_effect=[transport, Mock(stdout=b"cache-missing\r\n")])
+        self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"absent\r\n"))
         with (
             patch("vm_runner.parallels.time.sleep") as sleep,
             patch("vm_runner.parallels.base64.b64encode") as encode,
         ):
-            with self.assertRaises(subprocess.CalledProcessError):
+            with self.assertRaisesRegex(RuntimeError, "cache missing after an unacknowledged"):
                 self.install_runner(archive, digest)
-            sleep.assert_not_called()
+            sleep.assert_called_once_with(3)
             encode.assert_not_called()
-        self.vm.powershell.assert_called_once()
+        first, second = self.vm.powershell.call_args_list
+        self.assertEqual(first, second)
         self.vm._idempotent_powershell.assert_called_once()
         self.assertNotIn("runnerCacheHit", self.receipt)
 
-    def test_cache_inspection_transport_retries_only_the_read_only_probe(self):
+    def test_inspection_miss_response_does_not_transfer_host_archive(self):
         archive, digest = self.runner_archive()
         transport = subprocess.CalledProcessError(255, ["guest"])
-        self.vm.powershell = Mock(
-            side_effect=[transport, Mock(stdout=b"hit\r\n"), Mock(stdout=b"complete\r\n")]
-        )
-        with patch("vm_runner.parallels.time.sleep") as sleep:
+        self.vm.powershell = Mock(side_effect=transport)
+        self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"cache-missing\r\n"))
+        with self.assertRaisesRegex(RuntimeError, "partial or changed"):
             self.install_runner(archive, digest)
-            sleep.assert_called_once_with(3)
-        probe, retry, install = self.vm.powershell.call_args_list
-        self.assertEqual(probe, retry)
-        self.assertNotIn("New-Item", probe.args[0])
-        self.assertIn("[IO.File]::Copy", install.args[0])
-        self.assertIs(self.receipt["runnerCacheHit"], True)
+        self.vm.powershell.assert_called_once()
+        self.assertNotIn("runnerCacheHit", self.receipt)
 
-    def test_cache_inspection_transport_failure_is_bounded_without_installation(self):
+    def test_installation_inspection_transport_failure_is_bounded_without_replay(self):
         archive, digest = self.runner_archive()
         self.vm.powershell = Mock(side_effect=subprocess.CalledProcessError(255, ["guest"]))
         with patch("vm_runner.parallels.time.sleep") as sleep:
-            with self.assertRaisesRegex(RuntimeError, "runner cache inspection transport failed"):
+            with self.assertRaisesRegex(
+                RuntimeError, "runner installation inspection transport failed"
+            ):
                 self.install_runner(archive, digest)
             self.assertEqual(sleep.call_count, 2)
-        self.assertEqual(self.vm.powershell.call_count, 3)
-        self.assertTrue(
-            all(
-                call == self.vm.powershell.call_args_list[0]
-                for call in self.vm.powershell.call_args_list
-            )
-        )
-        self.assertNotIn("New-Item", self.vm.powershell.call_args.args[0])
+        install, *inspections = self.vm.powershell.call_args_list
+        self.assertIn("New-Item", install.args[0])
+        self.assertEqual(len(inspections), 3)
+        self.assertEqual(inspections[1:], inspections[:-1])
+        self.assertNotIn("New-Item", inspections[0].args[0])
         self.assertNotIn("runnerCacheHit", self.receipt)
 
     def test_runner_installation_retries_only_when_transport_lost_before_creation(self):
         archive, digest = self.runner_archive()
         transport = subprocess.CalledProcessError(255, ["guest"])
-        for cache_state in (b"hit\r\n", b"missing\r\n"):
-            with self.subTest(cache=cache_state):
-                self.vm.powershell = Mock(side_effect=[transport, Mock(stdout=b"complete\r\n")])
-                self.vm._idempotent_powershell = Mock(
-                    side_effect=[
-                        Mock(stdout=cache_state),
-                        Mock(stdout=b"absent\r\n"),
-                    ]
+        for cache in (True, False):
+            with self.subTest(cache=cache):
+                replies = [] if cache else [Mock(stdout=b"cache-missing\r\n")]
+                self.vm.powershell = Mock(
+                    side_effect=[*replies, transport, Mock(stdout=b"complete\r\n")]
                 )
+                self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"absent\r\n"))
                 with patch("vm_runner.parallels.time.sleep") as sleep:
                     self.assertEqual(
                         self.install_runner(archive, digest),
                         "C:\\work\\vm-runner-job",
                     )
                     sleep.assert_called_once_with(3)
-                self.assertEqual(self.vm.powershell.call_count, 2)
-                first, second = self.vm.powershell.call_args_list
+                self.assertEqual(self.vm.powershell.call_count, len(replies) + 2)
+                first, second = self.vm.powershell.call_args_list[-2:]
                 self.assertEqual(first, second)
                 self.assertEqual(
                     first.kwargs["input"],
-                    b""
-                    if cache_state.startswith(b"hit")
-                    else base64.b64encode(archive.read_bytes()),
+                    b"" if cache else base64.b64encode(archive.read_bytes()),
                 )
 
     def test_completed_runner_is_reused_after_lost_response_without_reinstallation(self):
         archive, digest = self.runner_archive()
-        for cache_state in (b"hit\r\n", b"missing\r\n"):
-            with self.subTest(cache=cache_state):
-                self.vm.powershell = Mock(side_effect=subprocess.CalledProcessError(255, ["guest"]))
-                self.vm._idempotent_powershell = Mock(
-                    side_effect=[Mock(stdout=cache_state), Mock(stdout=b"complete\r\n")]
+        for cache in (True, False):
+            with self.subTest(cache=cache):
+                replies = [] if cache else [Mock(stdout=b"cache-missing\r\n")]
+                self.vm.powershell = Mock(
+                    side_effect=[*replies, subprocess.CalledProcessError(255, ["guest"])]
                 )
+                self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"complete\r\n"))
                 with patch("vm_runner.parallels.time.sleep") as sleep:
                     self.assertEqual(
                         self.install_runner(archive, digest),
                         "C:\\work\\vm-runner-job",
                     )
                     sleep.assert_not_called()
-                self.vm.powershell.assert_called_once()
-                self.assertEqual(self.receipt["runnerCacheHit"], cache_state.startswith(b"hit"))
+                self.assertEqual(self.vm.powershell.call_count, len(replies) + 1)
+                self.assertIs(self.receipt["runnerCacheHit"], cache)
 
     def test_lost_install_and_inspection_responses_never_repeat_completed_install(self):
         archive, digest = self.runner_archive()
         transport = subprocess.CalledProcessError(255, ["guest"])
         self.vm.powershell = Mock(
             side_effect=[
-                Mock(stdout=b"hit\r\n"),
                 transport,
                 transport,
                 Mock(stdout=b"complete\r\n"),
@@ -1411,7 +1403,7 @@ class ParallelsTests(unittest.TestCase):
         with patch("vm_runner.parallels.time.sleep") as sleep:
             self.assertEqual(self.install_runner(archive, digest), r"C:\work\vm-runner-job")
             sleep.assert_called_once_with(3)
-        _, install, inspect, retry = self.vm.powershell.call_args_list
+        install, inspect, retry = self.vm.powershell.call_args_list
         self.assertEqual(inspect, retry)
         self.assertIn("New-Item", install.args[0])
         self.assertNotIn("New-Item", inspect.args[0])
@@ -1424,44 +1416,38 @@ class ParallelsTests(unittest.TestCase):
         for state in (b"absent\r\n", b"incomplete\r\n", b"", b"complete\r\nunknown"):
             with self.subTest(state=state):
                 self.vm.powershell = Mock(return_value=Mock(stdout=state))
-                self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"hit\r\n"))
+                self.vm._idempotent_powershell = Mock()
                 with self.assertRaisesRegex(RuntimeError, "partial or changed"):
                     self.install_runner(archive, digest)
                 self.vm.powershell.assert_called_once()
-                self.vm._idempotent_powershell.assert_called_once()
+                self.vm._idempotent_powershell.assert_not_called()
                 self.assertNotIn("runnerCacheHit", self.receipt)
 
     def test_partial_runner_and_policy_failures_are_never_retried(self):
         archive, digest = self.runner_archive()
-        for cache_state in (b"hit\r\n", b"missing\r\n"):
-            with self.subTest(cache=cache_state):
-                self.vm.powershell = Mock(side_effect=subprocess.CalledProcessError(255, ["guest"]))
-                self.vm._idempotent_powershell = Mock(
-                    side_effect=[Mock(stdout=cache_state), Mock(stdout=b"incomplete\r\n")]
+        for cache in (True, False):
+            with self.subTest(cache=cache):
+                replies = [] if cache else [Mock(stdout=b"cache-missing\r\n")]
+                self.vm.powershell = Mock(
+                    side_effect=[*replies, subprocess.CalledProcessError(255, ["guest"])]
                 )
+                self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"incomplete\r\n"))
                 with patch("vm_runner.parallels.time.sleep") as sleep:
                     with self.assertRaisesRegex(RuntimeError, "partial or changed"):
                         self.install_runner(archive, digest)
                     sleep.assert_not_called()
-                self.vm.powershell.assert_called_once()
+                self.assertEqual(self.vm.powershell.call_count, len(replies) + 1)
                 self.assertNotIn("runnerCacheHit", self.receipt)
         self.vm.powershell = Mock(side_effect=subprocess.CalledProcessError(1, ["guest"]))
-        self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"hit\r\n"))
+        self.vm._idempotent_powershell = Mock()
         with self.assertRaises(subprocess.CalledProcessError):
             self.install_runner(archive, digest)
-        self.vm._idempotent_powershell.assert_called_once()
+        self.vm._idempotent_powershell.assert_not_called()
 
     def test_runner_installation_transport_retries_are_bounded(self):
         archive, digest = self.runner_archive()
         self.vm.powershell = Mock(side_effect=subprocess.CalledProcessError(255, ["guest"]))
-        self.vm._idempotent_powershell = Mock(
-            side_effect=[
-                Mock(stdout=b"hit\r\n"),
-                Mock(stdout=b"absent\r\n"),
-                Mock(stdout=b"absent\r\n"),
-                Mock(stdout=b"absent\r\n"),
-            ]
-        )
+        self.vm._idempotent_powershell = Mock(return_value=Mock(stdout=b"absent\r\n"))
         with patch("vm_runner.parallels.time.sleep") as sleep:
             with self.assertRaisesRegex(RuntimeError, "installation transport failed"):
                 self.install_runner(archive, digest)
