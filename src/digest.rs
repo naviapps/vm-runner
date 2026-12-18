@@ -22,15 +22,20 @@ impl<R: Read> DigestReader<R> {
     }
 
     /// Verify EOF after a caller has already copied the declared bytes.
-    pub(crate) fn finish_consumed(mut self) -> io::Result<String> {
-        if self.reader.limit() != 0 || self.reader.get_mut().read(&mut [0])? != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file size changed while reading",
-            ));
-        }
+    pub(crate) fn finish_consumed(self) -> io::Result<String> {
+        require_exact_end(self.reader)?;
         Ok(hex_digest(&self.digest.finalize()))
     }
+}
+
+pub(crate) fn require_exact_end(mut reader: Take<impl Read>) -> io::Result<()> {
+    if reader.limit() != 0 || reader.get_mut().read(&mut [0])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file size changed while reading",
+        ));
+    }
+    Ok(())
 }
 
 impl<R: Read> Read for DigestReader<R> {

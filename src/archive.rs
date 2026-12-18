@@ -15,8 +15,8 @@ use crate::archive_policy::{
     regular_zip_member, supported_zip_compression, visit_source_zip, visit_windows_zip,
 };
 pub(crate) use crate::archive_writer::MAXIMUM_BYTES;
-use crate::digest::DigestReader;
 pub(super) use crate::digest::hex_digest;
+use crate::digest::{DigestReader, require_exact_end};
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, Stat, fstat, mkdirat, open, openat, readlinkat, statat,
 };
@@ -197,6 +197,18 @@ impl<'a> SourceMember<'a> {
         changed: &'static str,
         read: impl FnOnce(u64, &mut DigestReader<&File>) -> Result<T>,
     ) -> Result<(T, String)> {
+        self.read_checked(changed, |size, file| {
+            let mut content = DigestReader::new(file, size);
+            let result = read(size, &mut content)?;
+            Ok((result, content.finish()?))
+        })
+    }
+
+    fn read_checked<T>(
+        &self,
+        changed: &'static str,
+        read: impl FnOnce(u64, &File) -> Result<T>,
+    ) -> Result<T> {
         let check_file = |file: &File| -> Result<()> {
             if stat_identity(&fstat(file)?) != stat_identity(&self.before) {
                 return Err(changed.into());
@@ -206,12 +218,26 @@ impl<'a> SourceMember<'a> {
         let file = open_file_at(&self.parent, self.leaf)?;
         check_file(&file)?;
         let size = u64::try_from(self.before.st_size)?;
-        let mut content = DigestReader::new(&file, size);
-        let result = read(size, &mut content)?;
-        let digest = content.finish()?;
+        let result = read(size, &file)?;
         check_file(&file)?;
         self.recheck(changed)?;
-        Ok((result, digest))
+        Ok(result)
+    }
+
+    fn require_capture_size(
+        &self,
+        limit: u64,
+        invalid: &'static str,
+        oversized: impl Into<Box<dyn std::error::Error>>,
+    ) -> Result<()> {
+        if FileType::from_raw_mode(self.before.st_mode) != FileType::RegularFile {
+            return Err(invalid.into());
+        }
+        let bytes = u64::try_from(self.before.st_size)?;
+        if bytes > limit {
+            return Err(oversized.into());
+        }
+        Ok(())
     }
 
     fn capture(
@@ -222,13 +248,7 @@ impl<'a> SourceMember<'a> {
         oversized: impl Into<Box<dyn std::error::Error>>,
         changed: &'static str,
     ) -> Result<(u64, String)> {
-        if FileType::from_raw_mode(self.before.st_mode) != FileType::RegularFile {
-            return Err(invalid.into());
-        }
-        let bytes = u64::try_from(self.before.st_size)?;
-        if bytes > limit {
-            return Err(oversized.into());
-        }
+        self.require_capture_size(limit, invalid, oversized)?;
         self.read_file(changed, |_, file| {
             let mut input = BufReader::with_capacity(64 * 1024, file);
             Ok(io::copy(&mut input, &mut output)?)
@@ -240,19 +260,19 @@ pub(super) fn capture_pins(
     root: &Path,
     name: &str,
     limit: u64,
-    output: impl Write,
+    mut output: impl Write,
 ) -> Result<Stat> {
     const INVALID: &str = "Source manifest must be a bounded regular file";
     let _ = exact_parts(name)?;
     let directory = open_directory(root).map_err(|_| INVALID)?;
     let member = SourceMember::open(&directory, name).map_err(|_| INVALID)?;
-    member.capture(
-        output,
-        limit,
-        INVALID,
-        "Source manifest exceeds size limit",
-        "Source manifest changed while reading",
-    )?;
+    member.require_capture_size(limit, INVALID, "Source manifest exceeds size limit")?;
+    member.read_checked("Source manifest changed while reading", |size, file| {
+        let mut input = BufReader::with_capacity(64 * 1024, file.take(size));
+        io::copy(&mut input, &mut output)?;
+        require_exact_end(input.into_inner())?;
+        Ok(())
+    })?;
     Ok(member.before)
 }
 
