@@ -4,8 +4,40 @@ import hashlib
 import json
 import struct
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
+
+
+def prlctl_fixture(directory, details):
+    """Local executable that records only fixture inputs for native host RPC tests."""
+    directory = Path(directory)
+    configuration = directory / "prlctl-config.json"
+    invocation = directory / "prlctl-invocations.jsonl"
+    payload = directory / "prlctl-input.bin"
+    program = directory / "prlctl"
+    configuration.write_text(json.dumps({"details": details}))
+    program.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        f"configuration = json.loads(Path({str(configuration)!r}).read_text())\n"
+        f"with Path({str(invocation)!r}).open('a') as journal:\n"
+        "    journal.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1] == 'list':\n"
+        "    time.sleep(configuration.get('list_delay', 0))\n"
+        "    print(json.dumps([configuration['details']]))\n"
+        "elif sys.argv[1] == 'exec':\n"
+        f"    Path({str(payload)!r}).write_bytes(sys.stdin.buffer.read())\n"
+        "    print(configuration.get('stdout', ''), end='', flush=True)\n"
+        "    print(configuration.get('stderr', ''), end='', file=sys.stderr, flush=True)\n"
+        "    time.sleep(configuration.get('exec_delay', 0))\n"
+        "    sys.exit(configuration.get('exit', 0))\n"
+        "else:\n"
+        "    sys.exit(1)\n"
+    )
+    program.chmod(0o700)
+    return program, configuration, invocation, payload
 
 
 def windows_source_helper_fixture(path, *, machine=0xAA64, flags=0x0002):

@@ -20,13 +20,21 @@ required-features = ["windows-source-pack"]
 base64 = "0.23.1"
 caseless = "0.2.2"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
-rustix = { version = "1.1.6", features = ["event", "fs", "process"] }
+libc = "0.2.191"
+plist = "1.10.5"
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "process"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }
 sha1 = "0.11.0"
 sha2 = "0.11.1"
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
+toml = { version = "1.2.3", default-features = false, features = [
+  "std",
+  "parse",
+  "serde",
+  "preserve_order",
+] }
 unicode-normalization = "0.1.26"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
@@ -35,6 +43,8 @@ windows-sys = { version = "0.61.2", optional = true, features = [
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_JobObjects",
+  "Win32_System_Power",
+  "Win32_System_RemoteDesktop",
   "Win32_System_Threading",
   "Win32_System_Time",
 ] }

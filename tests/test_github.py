@@ -3,33 +3,123 @@ import json
 import os
 import shlex
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from tests._receipt_fixture import receipt_binary
 from vm_runner.github import GitHub, GitHubError, GitHubPaginationChanged
 
 
+def fake_github(test_case):
+    """Exercise native transport against a private executable fixture, with Python test replies."""
+    temporary = tempfile.TemporaryDirectory(prefix="vmr-gh-", dir="/tmp")
+    test_case.addCleanup(temporary.cleanup)
+    root = Path(temporary.name)
+    socket_path = root / "gh.sock"
+    script = root / "gh.py"
+    script.write_text(
+        """
+import json
+import socket
+import sys
+
+args = sys.argv[1:]
+assert args[:3] == ['api', '--hostname', 'github.com']
+method = args[args.index('--method') + 1]
+endpoint = args[args.index('-H') + 2]
+body = json.load(sys.stdin) if '--input' in args else None
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(sys.argv[0].replace('gh.py', 'gh.sock'))
+    client.sendall(json.dumps([endpoint, method, body]).encode() + b'\\n')
+    with client.makefile('r') as stream:
+        result = json.load(stream)
+if result['returncode']:
+    print(result['stdout'], file=sys.stdout)
+    print(result['stderr'], file=sys.stderr)
+else:
+    print(json.dumps(result['value']))
+sys.exit(result['returncode'])
+"""
+    )
+    executable = root / "gh"
+    executable.write_text(f'#!/bin/sh\nexec {shlex.join([sys.executable, str(script)])} "$@"\n')
+    executable.chmod(0o755)
+    github = GitHub(executable)
+    github.request = Mock()
+    fixture_errors = []
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            endpoint, method, body = json.loads(self.rfile.readline())
+            try:
+                if method == "GET" and body is None:
+                    value = github.request(endpoint)
+                elif body is None:
+                    value = github.request(endpoint, method)
+                else:
+                    value = github.request(endpoint, method, body)
+                if isinstance(value, subprocess.CompletedProcess):
+                    result = {
+                        "returncode": value.returncode,
+                        "stdout": value.stdout,
+                        "stderr": value.stderr,
+                    }
+                    if not value.returncode:
+                        result["value"] = json.loads(value.stdout) if value.stdout.strip() else None
+                else:
+                    result = {"returncode": 0, "value": value}
+            except GitHubError as error:
+                result = {
+                    "returncode": 1,
+                    "stdout": "response-token",
+                    "stderr": f"HTTP {error.status} stderr-token",
+                }
+            except BaseException as error:
+                fixture_errors.append(error)
+                result = {
+                    "returncode": 1,
+                    "stdout": "",
+                    "stderr": f"HTTP 403 fixture error: {error}",
+                }
+            try:
+                self.wfile.write(json.dumps(result).encode())
+            except BrokenPipeError:
+                pass  # Native cancellation can terminate an in-flight fixture read.
+
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), Handler)
+    server.daemon_threads = True
+    worker = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True
+    )
+    worker.start()
+    test_case.addCleanup(server.server_close)
+    test_case.addCleanup(server.shutdown)
+    test_case.addCleanup(lambda: test_case.assertEqual(fixture_errors, []))
+    return github
+
+
 class RequestErrorTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
+
     def test_settlement_http_status_survives_without_response_or_mutation_retry(self):
         for status in (409, 403, 503):
             with self.subTest(status=status):
                 failure = subprocess.CompletedProcess(
                     [], 1, "response-token", f"HTTP {status} stderr-token"
                 )
-                with (
-                    patch("vm_runner.github.subprocess.run", return_value=failure) as run,
-                    patch("vm_runner.github.time.sleep") as sleep,
-                    self.assertRaises(RuntimeError) as raised,
-                ):
-                    GitHub().request("repos/test/repo/actions/runs/1/cancel", "POST")
+                github = fake_github(self)
+                github.request.return_value = failure
+                with self.assertRaises(RuntimeError) as raised:
+                    GitHub.request(github, "repos/test/repo/actions/runs/1/cancel", "POST")
                 error = raised.exception
                 self.assertEqual(getattr(error, "status", None), status)
                 self.assertNotEqual(type(error), RuntimeError)
@@ -37,12 +127,12 @@ class RequestErrorTests(unittest.TestCase):
                 self.assertIn(f"HTTP {status}", str(error))
                 self.assertNotIn("token", str(error))
                 self.assertNotIn("token", repr(vars(error)))
-                run.assert_called_once()
-                sleep.assert_not_called()
+                github.request.assert_called_once()
 
 
 class DiscoveryTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
         self.identity = {"enabled": True, "id": 7, "workflows": [".github/workflows/check.yml"]}
         self.config = {"repositories": {"test/repo": self.identity}}
         self.run = {
@@ -101,7 +191,7 @@ class DiscoveryTests(unittest.TestCase):
             )
             return {key: response, "total_count": total}
 
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(side_effect=reply)
         return github
 
@@ -129,7 +219,7 @@ class DiscoveryTests(unittest.TestCase):
                 with lock:
                     active -= 1
 
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(side_effect=reply)
         self.assertEqual(list(github.queued(config)), [])
         self.assertEqual(peak, 4)
@@ -165,10 +255,10 @@ class DiscoveryTests(unittest.TestCase):
                 "jobs": [self.job | {"id": i} for i in range(1, 101)],
                 "total_count": 101,
             },
-            ("test/repo", 123, 2, 2): RuntimeError("page unavailable"),
+            ("test/repo", 123, 2, 2): GitHubError("GET", "jobs", 403, 1),
         }
         github = self.github(jobs=jobs)
-        with self.assertRaisesRegex(RuntimeError, "page unavailable"):
+        with self.assertRaisesRegex(GitHubError, "HTTP 403"):
             next(github.queued(self.config))
         endpoints = [call.args[0] for call in github.request.call_args_list]
         self.assertEqual(sum("page=2" in endpoint for endpoint in endpoints), 1)
@@ -188,7 +278,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_reported_complete_full_page_does_not_request_an_empty_page(self):
         jobs = [self.job | {"id": i} for i in range(1, 101)]
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(return_value={"jobs": jobs, "total_count": len(jobs)})
         self.assertEqual(list(github.pages("jobs", "jobs", queue_discovery=True)), jobs)
         github.request.assert_called_once_with("jobs?per_page=100&page=1")
@@ -244,7 +334,7 @@ class DiscoveryTests(unittest.TestCase):
             ({"jobs": [{"id": 100}], "total_count": 101}, "repeated an item"),
         ):
             with self.subTest(reason=reason):
-                github = GitHub()
+                github = fake_github(self)
                 github.request = Mock(side_effect=[first, second])
                 with self.assertRaisesRegex(GitHubPaginationChanged, reason):
                     list(
@@ -257,7 +347,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_runner_inventory_keeps_existing_pagination_behavior(self):
         runners = [{"id": i} for i in range(1, 101)]
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(
             side_effect=[
                 {"runners": runners, "total_count": 101},
@@ -268,7 +358,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(github.request.call_count, 2)
 
     def test_pagination_ceiling_is_an_error(self):
-        github = GitHub()
+        github = fake_github(self)
 
         def reply(endpoint):
             page = int(parse_qs(urlsplit(endpoint).query)["page"][0])
@@ -364,7 +454,7 @@ class DiscoveryTests(unittest.TestCase):
         )
 
     def test_dependency_repository_can_explicitly_select_public_visibility_and_branch(self):
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(
             return_value={
                 "id": 42,
@@ -451,7 +541,9 @@ class DiscoveryTests(unittest.TestCase):
         config["repositories"]["test/failed"] = dict(self.identity)
         runs = {
             ("test/repo", "queued", 1): [self.run],
-            ("test/failed", "pending", 1): RuntimeError("GitHub GET failed (HTTP 403)"),
+            ("test/failed", "pending", 1): GitHubError(
+                "GET", "repos/test/failed/actions/runs", 403, 1
+            ),
         }
         github = self.github(runs=runs)
         with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
@@ -460,21 +552,19 @@ class DiscoveryTests(unittest.TestCase):
     def test_concurrent_auth_failure_is_not_hidden_by_a_pagination_retry(self):
         config = copy.deepcopy(self.config)
         config["repositories"]["test/failed"] = dict(self.identity)
-        incomplete = Future()
-        incomplete.set_exception(
-            GitHubPaginationChanged("repos/test/repo/actions/runs", 1, "truncated")
-        )
-        denied = Future()
-        denied.set_exception(GitHubError("GET", "repos/test/failed/actions/runs", 403, 1))
-        # Both reads failed before discovery observes either one.
-        with (
-            patch("vm_runner.github.ThreadPoolExecutor") as executor,
-            patch("vm_runner.github.as_completed", side_effect=iter),
-            self.assertRaisesRegex(GitHubError, "HTTP 403"),
-        ):
-            executor.return_value.submit.side_effect = [incomplete, denied]
-            next(GitHub().queued(config))
-        executor.assert_called_once()
+        ready = threading.Barrier(2)
+        github = fake_github(self)
+
+        def reply(endpoint):
+            ready.wait(3)
+            if endpoint.startswith("repos/test/failed/"):
+                raise GitHubError("GET", endpoint, 403, 1)
+            time.sleep(0.1)
+            return {"workflow_runs": [], "total_count": 1}
+
+        github.request = Mock(side_effect=reply)
+        with self.assertRaisesRegex(GitHubError, "HTTP 403"):
+            next(github.queued(config))
 
     def test_idle_sigterm_reaps_real_read_processes_without_waiting_for_network_timeout(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -486,6 +576,7 @@ class DiscoveryTests(unittest.TestCase):
 import os
 from pathlib import Path
 import signal
+import socketserver
 import sys
 import time
 
@@ -503,6 +594,7 @@ time.sleep(60)
             code = """
 import json
 import signal
+import socketserver
 import sys
 from vm_runner.controller import interruptible
 from vm_runner.github import GitHub

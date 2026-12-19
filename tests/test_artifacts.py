@@ -18,7 +18,7 @@ from vm_runner import archive_tool, local
 from vm_runner.artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_windows_batches
 from vm_runner.tart import Tart
 from vm_runner.vm import Runtime
-from vm_runner.workspace_source import copy_with_digest
+from vm_runner.workspace_source import copy_stream
 
 
 class TartArtifactTransferTests(unittest.TestCase):
@@ -331,7 +331,7 @@ class RetainedArtifactTests(unittest.TestCase):
         output = Mock()
         output.write.return_value = 1
         with self.assertRaisesRegex(OSError, "Incomplete write"):
-            copy_with_digest(io.BytesIO(b"incomplete"), output)
+            copy_stream(io.BytesIO(b"incomplete"), output)
 
     def test_artifact_corruption_oversize_and_overwrite_cannot_publish(self):
         with tempfile.TemporaryDirectory() as directory:

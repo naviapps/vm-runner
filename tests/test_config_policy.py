@@ -1,15 +1,21 @@
 import json
 import os
+import pwd
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from tests._receipt_fixture import receipt_binary
 from vm_runner.config import load, match_profile, repository_policy, run_label
 
 
 class RepositoryPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
+
     def test_defaults_retain_the_private_main_trust_boundary(self):
         self.assertEqual(repository_policy({}), ("main", True, ("push", "workflow_dispatch")))
 
@@ -88,6 +94,7 @@ class RepositoryPolicyTests(unittest.TestCase):
 
 class LocalConfigurationTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -137,6 +144,26 @@ memory = 2048
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertEqual(outcome.stdout, str(state).encode("utf-8"))
         self.assertFalse(state.exists())
+
+    def test_native_host_path_uses_posix_home_and_explicit_path_spelling(self):
+        account = pwd.getpwuid(os.getuid()).pw_name
+        config = self.root / "local.toml"
+        for provided, expected in (
+            ("./~/Library//./state", str(self.root / "Library/state")),
+            (f"~{account}/state", str(Path(f"~{account}/state").expanduser())),
+            ("//fixture///state/.", "//fixture/state"),
+        ):
+            config.write_text(f"[host]\nstate = {json.dumps(provided)}\n[profiles]\n")
+            with self.subTest(path=provided), patch.dict(os.environ, {"HOME": str(self.root)}):
+                self.assertEqual(load(config)["host"]["state"], expected)
+        config.write_text('[host]\nstate = "/fixture/../state"\n[profiles]\n')
+        with self.assertRaisesRegex(ValueError, "absolute path without"):
+            load(config)
+
+    def test_native_config_rejects_unrepresentable_scalar_types(self):
+        for value in ("nan", "inf", "1979-05-27", str(2**128)):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.config(f"poll_seconds = {value}")
 
     def test_repository_and_profile_enabled_require_toml_booleans(self):
         example = (

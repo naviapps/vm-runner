@@ -48,28 +48,31 @@ def check_distribution(run, work, runtime_files):
     return next(distributions.glob("*.whl"))
 
 
-def build_companion(run):
+def build_host_binaries(run):
     messages = run(
         "cargo",
         "build",
         "--locked",
         "--bin",
         "vm-runner-receipt",
+        "--bin",
+        "vm-runner",
         "--message-format=json",
         cwd=ROOT,
         capture=True,
     )
-    [binary] = [
-        message["executable"]
+    binaries = {
+        message["target"]["name"]: Path(message["executable"])
         for line in messages.splitlines()
         if (message := json.loads(line)).get("reason") == "compiler-artifact"
         and message.get("executable")
-        and message["target"]["name"] == "vm-runner-receipt"
-    ]
-    return Path(binary)
+        and message["target"]["name"] in {"vm-runner", "vm-runner-receipt"}
+    }
+    assert set(binaries) == {"vm-runner", "vm-runner-receipt"}
+    return binaries
 
 
-def check_installation(run, work, environment, package, companion, runtime_files):
+def check_installation(run, work, environment, package, binaries, runtime_files):
     work.mkdir()
     installation = work / "environment"
     run(
@@ -85,8 +88,9 @@ def check_installation(run, work, environment, package, companion, runtime_files
     )
     python = installation / "bin/python"
     command = installation / "bin/vm-runner"
-    shutil.copy2(companion, installation / "bin/vm-runner-receipt")
     run("uv", "pip", "install", "--python", python, "--offline", "--no-deps", package, cwd=work)
+    for name, executable in binaries.items():
+        shutil.copy2(executable, installation / "bin" / name)
     first_use = work / "first-use"
     first_use.mkdir()
     first_use_environment = environment | {
@@ -182,9 +186,13 @@ print(json.dumps(str(root)))
     assert json.loads(finished.read_bytes())["state"] == "finished"
     agent = plistlib.loads(run(command, "--config", config, "launch-agent", cwd=work, capture=True))
     assert agent["Label"] == "com.example.vm-runner"
-    assert agent["ProgramArguments"][0] == str(python)
-    assert agent["ProgramArguments"][1:4] == ["-B", "-m", "vm_runner"]
-    assert Path(agent["WorkingDirectory"]).resolve().is_relative_to(installation.resolve())
+    assert agent["ProgramArguments"] == [
+        str(command.resolve()),
+        "--config",
+        str(config.resolve()),
+        "serve",
+    ]
+    assert Path(agent["WorkingDirectory"]).resolve() == command.parent.resolve()
     for cache in package_root.rglob("__pycache__"):
         shutil.rmtree(cache)
     before = {
@@ -239,9 +247,11 @@ def main():
         "config.example.toml",
         *(path.name for path in (ROOT / "vm_runner").glob("*.py")),
     }
-    companion = build_companion(run)
+    binaries = build_host_binaries(run)
     if args.test_source:
-        source_environment = os.environ | {"VM_RUNNER_RECEIPT_BIN": str(companion)}
+        source_environment = os.environ | {
+            "VM_RUNNER_RECEIPT_BIN": str(binaries["vm-runner-receipt"])
+        }
         run(
             sys.executable,
             "-B",
@@ -257,7 +267,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vm-runner-package-") as directory:
         work = Path(directory)
         package = check_distribution(run, work, runtime_files)
-        check_installation(run, work / "check", environment, package, companion, runtime_files)
+        check_installation(run, work / "check", environment, package, binaries, runtime_files)
 
 
 if __name__ == "__main__":

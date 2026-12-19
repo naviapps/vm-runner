@@ -1,21 +1,19 @@
 """Exclusive ownership and durable, credential-free job receipts."""
 
-import fcntl
 import hashlib
 import json
 import os
-import re
 import selectors
 import signal
+import socket
 import stat
 import subprocess
-import tempfile
+import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from .archive_tool import _ARCHIVE_PROTOCOL, _ARCHIVE_TOOL_HINT, _archive_tool_candidate
-from .job_identity import local_job_lease
 
 MAX_RECEIPT_BYTES = 1024 * 1024
 ACTIVE_LOCAL_RECEIPT = "active-lease.json"
@@ -114,32 +112,12 @@ def _private_file(info):
     )
 
 
-def validate_local_receipt(host, name, receipt):
-    backend, profile, owner = receipt["backend"], receipt["vmProfile"], receipt["owner"]
-    if (
-        type(receipt["schema"]) is not int
-        or receipt["schema"] != 1
-        or backend not in ("tart", "parallels")
-        or receipt["name"] != name
-        or receipt["lease"] != local_job_lease(name)
-        or receipt["host"] != local_host_settings(host, backend)
-        or profile.get("provider", "tart") != backend
-        or receipt["vmName"] != (profile["vm_name"] if backend == "parallels" else name)
-        or not isinstance(receipt["state"], str)
-        or type(owner["pid"]) is not int
-        or owner["pid"] <= 0
-        or not valid_process_identity(owner["identity"], allow_digest=backend == "tart")
-    ):
-        raise ValueError("Invalid canonical local job receipt")
-
-
-def read_job_inventory(state_path, selection, *bounds):
+def read_job_inventory(state_path, selection, *bounds, host=None):
     """Stream receipt snapshots from the companion without acquiring the execution lease.
 
     The Actions selection may omit finished receipts.
     """
     companion = _archive_tool_candidate()
-    diagnostic = selection == "diagnostic"
     arguments = [
         companion.path,
         "--read-job-inventory-v1",
@@ -148,6 +126,18 @@ def read_job_inventory(state_path, selection, *bounds):
         selection,
         *map(str, bounds),
     ]
+    if selection == "local":
+        if host is None:
+            raise ValueError("Missing receipt inventory host settings")
+        arguments.append(
+            json.dumps(
+                {
+                    key: host[key]
+                    for key in ("state", "prlctl", "tart_home", "tart", "tart_volume_uuid")
+                    if key in host
+                }
+            )
+        )
     with subprocess.Popen(
         arguments,
         stdin=subprocess.PIPE,
@@ -169,27 +159,47 @@ def read_job_inventory(state_path, selection, *bounds):
                 jobs = Path(os.fsdecode(bytes(json.loads(header))))
                 for line in process.stdout:
                     row = json.loads(line)
-                    if row is None:
-                        yield None
-                        continue
                     name, filename, size = row
                     data = process.stdout.read(size)
                     if len(data) != size:
                         raise ValueError("Incomplete job receipt inventory")
                     path = jobs / name / filename
-                    try:
-                        receipt = _decode_job_receipt(path, data, diagnostic=diagnostic)
-                    except ValueError, RecursionError:
-                        if not diagnostic:
-                            raise
-                        receipt = None
-                    process.stdin.write(b"\n")
+                    receipt = _decode_job_receipt(path, data)
+                    acknowledgement = b"\n"
+                    if selection == "local":
+                        # Recover the original Python-encoded document, including opaque legacy
+                        # fields. Only canonical identity fields are checked by the Rust inventory.
+                        identity = {
+                            key: receipt[key]
+                            for key in (
+                                "schema",
+                                "name",
+                                "lease",
+                                "backend",
+                                "host",
+                                "vmProfile",
+                                "vmName",
+                                "state",
+                                "owner",
+                            )
+                            if key in receipt
+                        }
+                        for key, fields in (
+                            ("vmProfile", ("provider", "vm_name")),
+                            ("owner", ("pid", "identity")),
+                        ):
+                            if isinstance(identity.get(key), dict):
+                                identity[key] = {
+                                    field: identity[key][field]
+                                    for field in fields
+                                    if field in identity[key]
+                                }
+                        acknowledgement = json.dumps(identity).encode() + b"\n"
+                    process.stdin.write(acknowledgement)
                     process.stdin.flush()
                     stable = json.loads(process.stdout.readline())
-                    if stable and receipt is not None:
+                    if stable:
                         yield path, receipt
-                    elif diagnostic:
-                        yield None
             stderr = process.stderr.read()
             companion.require_success(
                 process.wait(), stderr, failure="Could not read job receipt inventory"
@@ -201,11 +211,11 @@ def read_job_inventory(state_path, selection, *bounds):
                 process.kill()
 
 
-def _decode_job_receipt(path, data, *, diagnostic=False):
+def _decode_job_receipt(path, data):
     receipt = json.loads(data)
     if not isinstance(receipt, dict):
         raise ValueError("Invalid state document")
-    if (diagnostic or "name" in receipt) and receipt.get("name") != path.parent.name:
+    if "name" in receipt and receipt.get("name") != path.parent.name:
         raise ValueError("Receipt directory identity differs")
     return receipt
 
@@ -227,28 +237,12 @@ def require_finished_actions(directory):
 
 def unfinished_local_receipts(host, *, maximum_bytes=None):
     """Read active local receipts confined to the private host state tree."""
-    pending = []
     bounds = () if maximum_bytes is None else (maximum_bytes,)
-    for path, receipt in read_job_inventory(host["state"], "local", *bounds):
-        validate_local_receipt(host, path.parent.name, receipt)
-        pending.append((path, receipt))
-    return pending
+    return list(read_job_inventory(host["state"], "local", *bounds, host=host))
 
 
 def digest_process_identity(identity):
     return {"sha256": hashlib.sha256(identity.encode()).hexdigest()}
-
-
-def valid_process_identity(identity, *, allow_digest=False):
-    if isinstance(identity, str):
-        return bool(identity)
-    return (
-        allow_digest
-        and isinstance(identity, dict)
-        and identity.keys() == {"sha256"}
-        and isinstance(identity["sha256"], str)
-        and re.fullmatch(r"[a-f0-9]{64}", identity["sha256"]) is not None
-    )
 
 
 def process_matches_identity(observed, expected):
@@ -257,21 +251,47 @@ def process_matches_identity(observed, expected):
     return observed == expected
 
 
+def _native_process_observation(pid, require_observation, timeout):
+    command = ["/bin/ps", "-p", str(pid), "-o", "uid=,lstart=,command="]
+    deadline = None if timeout is None else time.monotonic() + timeout
+    companion = _archive_tool_candidate()
+    remaining = None if deadline is None else deadline - time.monotonic()
+    if remaining is not None and remaining <= 0:
+        raise subprocess.TimeoutExpired(command, timeout)
+    request = {"pid": str(pid), "require_observation": require_observation, "timeout": remaining}
+    try:
+        result = subprocess.run(
+            [companion.path, "--process-identity-v1"],
+            input=json.dumps(request).encode(),
+            capture_output=True,
+            check=False,
+            # The companion kills and reaps ps itself. Leave a short grace period
+            # for that cleanup before treating a stalled companion as a failure.
+            timeout=None if remaining is None else remaining + 0.25,
+        )
+    except subprocess.TimeoutExpired:
+        raise subprocess.TimeoutExpired(command, timeout) from None
+    companion.require_success(result.returncode, result.stderr, failure="Could not observe process")
+    response = json.loads(result.stdout)
+    if response["protocol"].encode() != _ARCHIVE_PROTOCOL:
+        raise ValueError(f"{_ARCHIVE_TOOL_HINT}: incompatible archive protocol")
+    observation = response["observation"]
+    if observation["status"] == "timeout" or (
+        deadline is not None and time.monotonic() >= deadline
+    ):
+        raise subprocess.TimeoutExpired(command, timeout)
+    return observation
+
+
 def process_identity(pid, *, require_observation=False, timeout=None):
-    result = subprocess.run(
-        ["/bin/ps", "-p", str(pid), "-o", "uid=,lstart=,command="],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=timeout,
-    )
-    identity = result.stdout.strip()
-    if require_observation:
-        if result.returncode == 1 and not identity and not result.stderr.strip():
-            return None  # ps found no process with this PID.
-        if result.returncode != 0 or not identity or result.stderr.strip():
+    observation = _native_process_observation(pid, require_observation, timeout)
+    match observation["status"]:
+        case "identity":
+            return observation["identity"]
+        case "absent":
+            return None
+        case _:
             raise RuntimeError("Recorded local job owner identity could not be observed")
-    return identity if result.returncode == 0 else None
 
 
 def kill_process_group(process):
@@ -330,35 +350,43 @@ def run_cancellable(
         raise
 
 
-def sync_directory(path):
-    descriptor = os.open(path, os.O_RDONLY)
+def _state_journal(operation, path, *, input=None):
+    companion = _archive_tool_candidate()
+    defer = (
+        defer_termination()
+        if threading.current_thread() is threading.main_thread()
+        else nullcontext()
+    )
     try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+        # Complete the atomic native checkpoint before applying a shutdown signal.
+        with defer:
+            companion.run(
+                ["--state-journal-v1", _ARCHIVE_PROTOCOL.decode(), operation, path],
+                failure="Could not update the host job journal",
+                input=input,
+                start_new_session=True,
+            )
+    except ValueError as error:
+        raise OSError(str(error)) from error
 
 
 def sync_parent_directories(path):
-    for parent in path.parents:
-        sync_directory(parent)
+    _state_journal("sync-parents", Path(path))
 
 
 def write_json(path, value):
-    path = Path(path)
-    temporary = None
+    # Preserve the exact receipt encoding accepted by legacy recovery.
+    data = (json.dumps(value, indent=2) + "\n").encode()
+    _state_journal("write", Path(path), input=data)
+
+
+def finalize_local_receipt(path):
     try:
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump(value, stream, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        _state_journal("finish-local", Path(path))
+    except OSError as error:
+        if str(error) == "Local job already has a terminal receipt":
+            raise FileExistsError(str(error)) from error
         raise
-    sync_directory(path.parent)
 
 
 @contextmanager
@@ -387,18 +415,49 @@ class Lease:
         self.stream = None
 
     def __enter__(self):
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.directory.is_symlink() or self.directory.stat().st_uid != os.getuid():
-            raise RuntimeError("State directory must be owned by the controller user")
-        os.chmod(self.directory, 0o700)
-        self.stream = (self.directory / self.filename).open("a")
-        try:
-            fcntl.flock(self.stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.stream.close()
-            raise LeaseBusy(
-                "Another controller or local execution owns this host: " + self.filename
-            ) from None
+        companion = _archive_tool_candidate()
+        parent, child = socket.socketpair()
+        with parent, child:
+            result = subprocess.run(
+                [
+                    companion.path,
+                    "--state-journal-v1",
+                    _ARCHIVE_PROTOCOL.decode(),
+                    "lease",
+                    self.directory,
+                    self.filename,
+                ],
+                stdin=child,
+                capture_output=True,
+                check=False,
+            )
+            child.close()
+            protocol, descriptors, flags, _ = socket.recv_fds(parent, 16, 1)
+            try:
+                try:
+                    companion.require_success(
+                        result.returncode,
+                        result.stderr,
+                        failure="Could not acquire host execution lease",
+                    )
+                except ValueError as error:
+                    if str(error).startswith(
+                        "Another controller or local execution owns this host:"
+                    ):
+                        raise LeaseBusy(str(error)) from None
+                    raise RuntimeError(str(error)) from error
+                if (
+                    flags & socket.MSG_CTRUNC
+                    or protocol != _ARCHIVE_PROTOCOL
+                    or len(descriptors) != 1
+                ):
+                    raise RuntimeError("Could not receive acquired host execution lease")
+                os.set_inheritable(descriptors[0], False)
+                self.stream = os.fdopen(descriptors[0], "a")
+                descriptors.clear()
+            finally:
+                for descriptor in descriptors:
+                    os.close(descriptor)
         return self
 
     def __exit__(self, *_):

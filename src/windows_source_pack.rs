@@ -17,19 +17,27 @@ mod source_manifest;
 #[cfg(windows)]
 mod windows_artifacts;
 #[cfg(windows)]
+mod windows_hosted_runner;
+#[cfg(any(windows, test))]
+mod windows_local_command;
+#[cfg(windows)]
 mod windows_source_setup;
 #[cfg(windows)]
 mod windows_source_upload;
 #[cfg(windows)]
 mod windows_source_zip;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 type Check<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     match windows::run() {
-        Ok(code) => std::process::ExitCode::from(code),
+        Ok(code) => match u8::try_from(code) {
+            Ok(code) => std::process::ExitCode::from(code),
+            // Windows commands can return a full 32-bit status.
+            Err(_) => std::process::exit(code),
+        },
         Err(error) => {
             eprintln!("{error}");
             std::process::ExitCode::FAILURE
@@ -40,8 +48,8 @@ fn main() -> std::process::ExitCode {
 #[cfg(windows)]
 mod windows {
     use super::{
-        Check, source_git_pack, source_manifest, windows_artifacts, windows_source_setup,
-        windows_source_upload, windows_source_zip,
+        Check, source_git_pack, source_manifest, windows_artifacts, windows_hosted_runner,
+        windows_local_command, windows_source_setup, windows_source_upload, windows_source_zip,
     };
     use crate::archive_writer::MAXIMUM_BYTES;
     use crate::digest::hex_digest;
@@ -72,11 +80,27 @@ mod windows {
 
     const GIT_OUTPUT_LIMIT: u64 = 64 * 1024;
 
-    pub(super) fn run() -> Check<u8> {
+    pub(super) fn run() -> Check<i32> {
         let arguments: Vec<_> = env::args_os().skip(1).collect();
         if arguments == [OsStr::new("--source-pack-protocol")] {
-            println!("10");
+            println!("12");
             return Ok(0);
+        }
+        if arguments == [OsStr::new("--hosted-runner-windows-v1")]
+            || arguments == [OsStr::new("--hosted-runner-supervise-windows-v1")]
+        {
+            let supervisor = arguments == [OsStr::new("--hosted-runner-supervise-windows-v1")];
+            // Never expose input or diagnostic text from the JIT control protocol.
+            if windows_hosted_runner::receive(io::stdin().lock(), io::stdout().lock(), supervisor)
+                .is_err()
+            {
+                eprintln!("Windows runner control failed; restore the owned baseline");
+                return Ok(1);
+            }
+            return Ok(0);
+        }
+        if arguments == [OsStr::new("--execute-local-windows-v1")] {
+            return windows_local_command::receive(io::stdin().lock());
         }
         if arguments == [OsStr::new("--setup-source-git-packs-windows-v1")] {
             let result = windows_source_setup::run()?;
@@ -87,7 +111,8 @@ mod windows {
             return windows_source_upload::receive(
                 io::stdin().lock(),
                 windows_source_zip::extract_members,
-            );
+            )
+            .map(i32::from);
         }
         if let [command, root, output, limit] = arguments.as_slice()
             && command == "--archive-artifacts-windows-v1"

@@ -1,6 +1,7 @@
 //! Pack source archives, inspect retained archives, and safely extract Tart artifacts.
 
 pub(super) mod committed_git;
+pub(super) mod direct_workspace;
 pub(super) mod gzip;
 pub(super) mod local_result;
 mod private_file;
@@ -112,7 +113,7 @@ pub(super) fn stat_identity(stat: &Stat) -> impl PartialEq {
     )
 }
 
-fn staged_identity(metadata: &Stat) -> Result<Value> {
+pub(super) fn staged_identity(metadata: &Stat) -> Result<Value> {
     let nanoseconds =
         |seconds: i128, fraction: i128| i64::try_from(seconds * 1_000_000_000 + fraction);
     Ok(json!([
@@ -290,7 +291,7 @@ pub(super) fn capture_pins(
     mut output: impl Write,
 ) -> Result<Stat> {
     const INVALID: &str = "Source manifest must be a bounded regular file";
-    let _ = exact_parts(name)?;
+    workspace::reject_private_name(name)?;
     let directory = open_directory(root).map_err(|_| INVALID)?;
     let member = SourceMember::open(&directory, name).map_err(|_| INVALID)?;
     member.require_capture_size(limit, INVALID, "Source manifest exceeds size limit")?;

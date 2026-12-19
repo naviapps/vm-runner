@@ -1,14 +1,17 @@
+import os
 import unittest
 from collections import Counter
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from tests._receipt_fixture import receipt_binary
+from tests.test_github import fake_github
 from tools.queue_status import diagnose
-from vm_runner.github import GitHub
 
 
 class QueueStatusTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
         self.repository = "test/repo"
         self.base = f"repos/{self.repository}"
         self.actions = f"{self.base}/actions/runs"
@@ -100,7 +103,7 @@ class QueueStatusTests(unittest.TestCase):
                 return result if "jobs" in result else {"total_count": 1, "jobs": [result]}
             self.fail(f"Unexpected GitHub endpoint: {endpoint}")
 
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(side_effect=request)
         return github, counts
 

@@ -1,4 +1,5 @@
 import io
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -6,12 +7,14 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from tests._receipt_fixture import receipt_binary
 from tools.controller_release import ACTIVE_RUN_STATES, hold_idle, main
 from vm_runner.state import Lease, LeaseBusy, write_json
 
 
 class ReleaseGuardTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary())))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.state = Path(temporary.name).resolve()

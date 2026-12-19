@@ -1,12 +1,12 @@
 import argparse
 import json
 import os
-import plistlib
 import sys
 from importlib.resources import files
 from pathlib import Path
 
-from .config import DEFAULT_LAUNCH_AGENT_LABEL, enabled_repositories, load
+from .archive_tool import _archive_tool
+from .config import DEFAULT_LAUNCH_AGENT_LABEL, _load
 from .controller import probe, recover, serve
 from .github import GitHub
 from .state import ExecutionInterrupted, Lease, LeaseBusy, interruptible
@@ -15,37 +15,22 @@ from .workspace import WorkspacePathError, add_parser, run_from_args
 
 
 def launch_agent(config_path, *, label=DEFAULT_LAUNCH_AGENT_LABEL, path_environment=None):
-    # launchd opens stdout before the interpreter receives volume access.
-    log = str(Path.home() / "Library/Logs/vm-runner/controller.log")
-    return plistlib.dumps(
-        {
-            "Label": label,
-            "ProgramArguments": [
-                str(Path(sys.executable).absolute()),
-                "-B",
-                "-m",
-                "vm_runner",
-                "--config",
-                str(Path(config_path).resolve()),
-                "serve",
-            ],
-            "WorkingDirectory": str(Path(__file__).resolve().parent.parent),
-            "EnvironmentVariables": {
-                **(path_environment or {}),
-                "PATH": (
-                    "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-                    ":/run/current-system/sw/bin"
-                ),
-            },
-            "RunAtLoad": True,
-            "KeepAlive": True,
-            "ThrottleInterval": 30,
-            "ProcessType": "Standard",
-            "LimitLoadToSessionType": "Aqua",
-            "ExitTimeOut": 600,
-            "StandardOutPath": log,
-            "StandardErrorPath": log,
-        }
+    request = {
+        "label": label,
+        "python": str(Path(sys.executable).absolute()),
+        "configPath": str(Path(config_path).resolve()),
+        "workingDirectory": str(Path(__file__).resolve().parent.parent),
+        "pathEnvironment": path_environment or {},
+    }
+    return (
+        _archive_tool()
+        .run(
+            ["--launch-agent-v1"],
+            input=json.dumps(request).encode(),
+            failure="Launch agent generation failed",
+            timeout=30,
+        )
+        .stdout
     )
 
 
@@ -75,15 +60,15 @@ def _main():
         return
     if args.config is None:
         parser.error("--config is required for " + args.command)
-    path_environment = {} if args.command == "launch-agent" else None
+    profile = getattr(args, "profile", None)
     try:
-        config = load(args.config, path_environment=path_environment)
+        loaded = _load(args.config, cli={"command": args.command, "profile": profile})
     except (OSError, ValueError) as error:
         parser.error(f"--config: {error}")
-    profile = getattr(args, "profile", None)
-    if profile is not None and profile not in config["profiles"]:
-        configured = ", ".join(config["profiles"]) or "none"
-        parser.error(f"Unknown VM profile {profile!r} (configured profiles: {configured})")
+    config = loaded["config"]
+    plan = loaded["plan"]
+    if profile_error := plan.get("profileError"):
+        parser.error(profile_error)
     if args.command == "verify-workspace":
         try:
             directory, receipt = run_from_args(config, args)
@@ -92,9 +77,12 @@ def _main():
         print(directory)
         raise SystemExit(receipt["exitCode"])
     if args.command == "launch-agent":
-        label = config["host"].get("launch_agent_label", DEFAULT_LAUNCH_AGENT_LABEL)
         sys.stdout.buffer.write(
-            launch_agent(args.config, label=label, path_environment=path_environment)
+            launch_agent(
+                args.config,
+                label=plan["label"],
+                path_environment=loaded["pathEnvironment"],
+            )
         )
         return
     if args.command == "serve":
@@ -111,27 +99,17 @@ def _main():
         return
     if args.command == "preflight":
         if not args.config_only:
-            if any(
-                profile["provider"] == "tart" and profile.get("enabled", False)
-                for profile in config["profiles"].values()
-            ):
+            if plan["tart"]:
                 require_native_tart(config["host"]["tart"])
             with Lease(config["host"]["state"]), interruptible():
                 github = GitHub(config["host"].get("gh", "gh"))
-                for repository, identity in enabled_repositories(config):
-                    github.verify_repository(repository, identity)
-        print(
-            json.dumps(
-                {
-                    "repositories": list(config["repositories"]),
-                    "profiles": list(config["profiles"]),
-                }
-            )
-        )
+                for repository in plan["enabledRepositories"]:
+                    github.verify_repository(repository, config["repositories"][repository])
+        print(json.dumps(plan["summary"]))
         return
     if args.command == "probe":
         host = config["host"]
-        if config["profiles"][profile]["provider"] == "tart":
+        if plan["provider"] == "tart":
             require_native_tart(host["tart"])
         else:
             prlctl = Path(host["prlctl"])

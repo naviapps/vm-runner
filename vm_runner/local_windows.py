@@ -18,12 +18,7 @@ from typing import BinaryIO, Callable
 from .archive_paths import MAXIMUM_BYTES
 from .archive_tool import _archive_tool, _ArchiveTool
 from .artifacts import TRANSFER_BYTES
-from .guest_environment import (
-    environment_values,
-    validate_guest_path,
-    windows_path,
-    windows_tool_path,
-)
+from .config import _policy
 from .parallels import (
     WINDOWS_GUEST_FILES,
     _windows_helper_script,
@@ -31,15 +26,12 @@ from .parallels import (
     prepare_windows_source_helper,
     private_directory_acl,
     python_stdin_script,
-    validate_machine,
 )
 from .sources import _require_source_identity, _upload_remaining
 from .state import _private_file, kill_process_group, state_directory
 from .vm import DEFAULT_JOB_TIMEOUT
 from .workspace_source import _identity
 
-REQUIRED_GUEST_PATHS = ("python", "work_root", "workspace_root")
-OPTIONAL_GUEST_PATHS = ("git", "runner_cache", "tools_root")
 GUEST_SOURCE = Path(__file__).with_name("windows_local_guest.py")
 SOURCE_UPLOAD_TIMEOUT = 300
 SOURCE_CHUNK_BYTES = 8 * 1024 * 1024
@@ -308,38 +300,7 @@ def prepare_owned_source_archive(payload, *, read_members=()):
 
 def validate(host, profile):
     """Validate static settings and return the normalized guest paths."""
-    if not Path(host["prlctl"]).is_absolute():
-        raise ValueError("Parallels executable must be absolute")
-    validate_machine(profile)
-    paths = {}
-    for key in REQUIRED_GUEST_PATHS + OPTIONAL_GUEST_PATHS:
-        if key in OPTIONAL_GUEST_PATHS and key not in profile:
-            continue
-        try:
-            paths[key] = windows_path(profile.get(key))
-        except ValueError as error:
-            raise ValueError(f"{key}: {error}") from error
-    work, workspace = (PureWindowsPath(paths[key]) for key in ("work_root", "workspace_root"))
-    if work.is_relative_to(workspace) or workspace.is_relative_to(work):
-        raise ValueError("Windows work and workspace roots must not overlap")
-    for key in ("python", *OPTIONAL_GUEST_PATHS):
-        if key not in paths:
-            continue
-        path = PureWindowsPath(paths[key])
-        if key in ("python", "git") and path.suffix.lower() != ".exe":
-            raise ValueError(f"{key}: Windows tools require an absolute .exe path")
-        if any(
-            path.is_relative_to(root) or root.is_relative_to(path) for root in (work, workspace)
-        ):
-            raise ValueError(f"{key}: Windows tools must not overlap work or workspace roots")
-    validate_guest_path(profile.get("path", []))
-    for key in ("boot_timeout", "job_timeout"):
-        timeout = profile.get(key, 300)
-        if type(timeout) is not int or not 1 <= timeout <= 86400:
-            raise ValueError(
-                f"{key}: Windows execution deadlines must be integers from 1 to 86400 seconds"
-            )
-    return paths
+    return _policy("windows-profile", {"host": host, "profile": profile})
 
 
 class WindowsSession:
@@ -355,6 +316,7 @@ class WindowsSession:
         )
         self.uploaded = False
         self._python_script = None
+        self._policy_cache = set()
 
     @property
     def lease(self):
@@ -593,44 +555,48 @@ class WindowsSession:
         self.save()
 
     def execute(self, command, *, cwd=None, env=None, input=None, timeout=None, **options):
-        if (
-            not isinstance(command, (list, tuple))
-            or not command
-            or any(not isinstance(value, str) or "\0" in value for value in command)
-        ):
+        if not isinstance(command, (list, tuple)):
             raise ValueError("Native Windows commands require an explicit argv")
-        executable = windows_path(command[0])
-        if not executable.lower().endswith((".exe", ".com")):
-            raise ValueError(
-                "Native execution requires an absolute .exe/.com; use powershell for scripts"
-            )
         timeout = (
             self.vm.profile.get("job_timeout", DEFAULT_JOB_TIMEOUT) if timeout is None else timeout
         )
-        if not 0 < timeout <= 86400:
-            raise ValueError("Native command timeout must be between 0 and 86400 seconds")
-        environment = environment_values(self.vm.profile.get("environment", {}))
-        environment.update(environment_values({} if env is None else env))
-        directory = windows_path(cwd or self.guest)
         if input is not None and (not isinstance(input, bytes) or len(input) > TRANSFER_BYTES):
             raise ValueError("Native stdin must be at most one transfer chunk of bytes")
+        specification = _policy(
+            "windows-execution",
+            {
+                "argv": list(command),
+                "cwd": cwd or self.guest,
+                "environment": {} if env is None else env,
+                "profile": {
+                    key: self.vm.profile[key]
+                    for key in ("environment", "python", "git", "path")
+                    if key in self.vm.profile
+                },
+                "timeout": timeout,
+            },
+            protocol_cache=self._policy_cache,
+        )
+        specification["input"] = base64.b64encode(input).decode() if input is not None else None
+        helper = None
+        if "windowsHelper" not in self.receipt:
+            helper = prepare_windows_source_helper(self.vm.host)
         self._initialize()
+        if helper is not None:
+            self.vm.install_windows_helper(self.work, helper)
+        script = _windows_helper_script(
+            *self.vm._windows_helper_args(self.work),
+            _windows_helper_stdin("--execute-local-windows-v1"),
+        )
         if options.get("capture_output"):
             if "stdout" in options or "stderr" in options:
                 raise ValueError("capture_output cannot be combined with stdout/stderr")
             options.update(stdout=None, stderr=None)
         try:
-            return self._python(
-                "execute",
-                {
-                    "argv": [executable, *command[1:]],
-                    "cwd": directory,
-                    "environment": environment,
-                    "path": windows_tool_path(self.vm.profile),
-                    "timeout": timeout,
-                    "input": base64.b64encode(input).decode() if input is not None else None,
-                },
-                timeout=timeout + 15,
+            return self._transport(
+                script,
+                input=json.dumps(specification).encode(),
+                timeout=specification["timeout"] + 15,
                 **options,
             )
         except subprocess.CalledProcessError as error:

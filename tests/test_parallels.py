@@ -12,11 +12,13 @@ import time
 import unittest
 import zipfile
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import (
     complete_source_upload_fixture,
     guest_inspection,
+    prlctl_fixture,
     sealed_policy,
     windows_source_helper_fixture,
 )
@@ -38,12 +40,11 @@ from vm_runner.parallels import (
     Parallels,
     WindowsRunner,
     WindowsSourceHelperError,
-    invocation,
     prepare_windows_source_helper,
     runner_source,
-    script_frame,
     validate_machine,
 )
+from vm_runner.state import process_identity
 from vm_runner.workspace_source import TRANSFER_BYTES, _identity
 
 WINDOWS_SOURCE_SETUP = "--setup-source-git-packs-windows-v1"
@@ -169,17 +170,22 @@ class ParallelsTests(unittest.TestCase):
             environment={"custom Value": payload, "another": None},
         )
         self.vm.verify = Mock()
+        _, lease = self.bind_windows_job()
+        digest = "a" * 64
+        self.vm.host["windows_source_helper_sha256"] = digest
+        self.receipt["windowsHelper"] = {
+            "lease": lease,
+            "sha256": digest,
+            "protocol": WINDOWS_HELPER_PROTOCOL,
+        }
         job = PureWindowsPath(self.profile["work_root"]) / self.vm.name
         with patch("vm_runner.parallels.WindowsRunner") as runner:
             runner.return_value.inspect.side_effect = ["absent", "running"]
             self.vm.launch_runner(str(job), "fixture-jit", self.vm.log)
         flags = runner.return_value.request.call_args.kwargs
-        self.assertNotIn(payload, flags["setup"])
-        self.assertNotIn("fixture-jit", flags["setup"])
-        self.assertIn(
-            r"[void](Test-RunnerPath 'C:\worker''s jobs\vm-runner-job\gitconfig' $false);",
-            flags["setup"],
-        )
+        self.assertEqual(runner.call_args.kwargs["native_helper"], (job, lease, digest))
+        self.assertNotIn("source", flags)
+        self.assertNotIn("setup", flags)
         self.assertEqual(
             flags["path"], [str(tools / "python"), str(tools / "git/cmd"), r"C:\extra\path"]
         )
@@ -523,54 +529,79 @@ class ParallelsTests(unittest.TestCase):
         self.receipt["vmIdentity"] = self.vm.identity()
         script = "Write-Output 'trusted';" * 1000
         payload = b"one-job-secret\n"
-        with patch("vm_runner.parallels.subprocess.run") as run:
-            self.vm.powershell(script, input=payload)
-        command = run.call_args.args[0]
+        program, _, journal, contents = prlctl_fixture(self.temporary.name, self.details)
+        self.vm.host["prlctl"] = str(program)
+        self.vm.powershell(script, input=payload)
+        probe, command = [json.loads(line) for line in journal.read_text().splitlines()]
+        self.assertEqual(probe, ["list", "-i", "-j", "designated"])
+        self.assertEqual(command[:3], ["exec", "designated", "--current-user"])
         self.assertLess(len(" ".join(command)), 2048)
         self.assertNotIn("one-job-secret", " ".join(command))
-        self.assertEqual(run.call_args.kwargs["input"], script_frame(script) + payload)
-        self.assertEqual(base64.b64decode(script_frame(script)), script.encode())
-        self.assertIn("--current-user", invocation("prlctl", "designated"))
+        frame, data = contents.read_bytes().split(b"\n", 1)
+        self.assertEqual(base64.b64decode(frame), script.encode())
+        self.assertEqual(data, payload)
 
     def test_runner_rpc_deadline_includes_vm_identity_inspection(self):
-        self.vm.verify = Mock()
-        with (
-            patch("vm_runner.parallels.time.monotonic", side_effect=[1, 4]),
-            patch("vm_runner.parallels.subprocess.run") as run,
-        ):
-            self.vm.powershell("'status'", timeout=10, deadline=11)
-        self.vm.verify.assert_called_once_with(timeout=10)
-        self.assertEqual(run.call_args.kwargs["timeout"], 7)
-        with (
-            patch("vm_runner.parallels.time.monotonic", side_effect=[1, 12]),
-            patch("vm_runner.parallels.subprocess.run") as run,
-        ):
-            with self.assertRaises(subprocess.TimeoutExpired):
-                self.vm.powershell("'status'", timeout=10, deadline=11)
-            run.assert_not_called()
+        self.receipt["vmIdentity"] = self.vm.identity()
+        program, configuration, journal, contents = prlctl_fixture(
+            self.temporary.name, self.details
+        )
+        self.vm.host["prlctl"] = str(program)
+        self.vm.powershell("'status'", timeout=10, deadline=time.monotonic() + 10)
+        self.assertTrue(contents.exists())
+        contents.unlink()
+        journal.unlink()
+        configuration.write_text(json.dumps({"details": self.details, "list_delay": 2}))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.vm.powershell("'status'", timeout=10, deadline=time.monotonic() + 0.5)
+        self.assertFalse(contents.exists())
+        self.assertEqual(
+            [json.loads(line)[0] for line in journal.read_text().splitlines()], ["list"]
+        )
+
+    def test_native_rpc_preserves_transport_exit_and_partial_timeout_diagnostics(self):
+        self.receipt["vmIdentity"] = self.vm.identity()
+        program, configuration, _, _ = prlctl_fixture(self.temporary.name, self.details)
+        self.vm.host["prlctl"] = str(program)
+        response = {
+            "details": self.details,
+            "stdout": "fixture output",
+            "stderr": "fixture diagnostic",
+        }
+        configuration.write_text(json.dumps(response | {"exit": 255}))
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.vm.powershell("'status'", capture_output=True)
+        self.assertEqual(error.exception.returncode, 255)
+        self.assertEqual(error.exception.stdout, b"fixture output")
+        self.assertEqual(error.exception.stderr, b"fixture diagnostic")
+        configuration.write_text(json.dumps(response | {"exec_delay": 5}))
+        with self.assertRaises(subprocess.TimeoutExpired) as error:
+            self.vm.powershell("'status'", capture_output=True, timeout=0.5)
+        self.assertEqual(error.exception.stdout, b"fixture output")
+        self.assertEqual(error.exception.stderr, b"fixture diagnostic")
 
     def test_local_rpc_deadline_includes_vm_and_process_identity_inspection(self):
-        self.receipt["vmProcess"] = {"pid": 111, "identity": "owned"}
-        self.vm.verify = Mock(return_value={"State": "running"})
-        for current, expected in ((7, 4), (12, None)):
-            self.vm.verify.reset_mock()
-            with (
-                self.subTest(current=current),
-                patch("vm_runner.parallels.time.monotonic", side_effect=[1, 4, current]),
-                patch("vm_runner.parallels.process_identity", return_value="owned") as inspect,
-                patch("vm_runner.parallels.subprocess.run") as run,
-            ):
-                if expected is None:
-                    with self.assertRaises(subprocess.TimeoutExpired):
-                        self.vm.powershell(
-                            "'status'", require_running=True, timeout=10, deadline=11
-                        )
-                    run.assert_not_called()
-                else:
-                    self.vm.powershell("'status'", require_running=True, timeout=10, deadline=11)
-                    self.assertEqual(run.call_args.kwargs["timeout"], expected)
-            self.vm.verify.assert_called_once_with(timeout=10)
-            inspect.assert_called_once_with(111, timeout=7)
+        self.receipt["vmIdentity"] = self.vm.identity()
+        self.receipt["vmProcess"] = {"pid": os.getpid(), "identity": process_identity(os.getpid())}
+        program, _, journal, contents = prlctl_fixture(
+            self.temporary.name, dict(self.details, State="running")
+        )
+        self.vm.host["prlctl"] = str(program)
+        self.vm.powershell(
+            "'status'", require_running=True, timeout=10, deadline=time.monotonic() + 10
+        )
+        self.assertTrue(contents.exists())
+        contents.unlink()
+        self.receipt["vmProcess"]["identity"] = "foreign"
+        with self.assertRaisesRegex(RuntimeError, "process ownership changed"):
+            self.vm.powershell(
+                "'status'", require_running=True, timeout=10, deadline=time.monotonic() + 10
+            )
+        self.assertFalse(contents.exists())
+        self.assertEqual(
+            [json.loads(line)[0] for line in journal.read_text().splitlines()],
+            ["list", "exec", "list"],
+        )
 
     def test_guest_sharing_and_secure_boot_must_remain_sealed(self):
         details = sealed_policy()
@@ -1281,7 +1312,7 @@ class ParallelsTests(unittest.TestCase):
         self.assertLess(cached_copy, install.index("Assert-RunnerArchive $z;Expand-Archive"))
         self.assertNotIn("FromBase64String", install)
         self.assertEqual(self.vm.powershell.call_args.kwargs["input"], b"")
-        self.assertLess(len(script_frame(install)), 8192)
+        self.assertLess(len(base64.b64encode(install.encode()) + b"\n"), 8192)
         self.assertIs(self.receipt["runnerCacheHit"], True)
         self.vm.save.assert_called_once()
 
@@ -1628,6 +1659,12 @@ class ParallelsTests(unittest.TestCase):
                 pause.assert_not_called()
 
     def test_info_retries_only_guest_transport_and_preserves_policy_failures(self):
+        self.enterContext(
+            patch(
+                "vm_runner.parallels.time",
+                SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep),
+            )
+        )
         self.profile.update(
             workspace_root="C:\\w",
             work_root="C:\\work",
@@ -1827,14 +1864,17 @@ class ParallelsTests(unittest.TestCase):
         sleep.assert_not_called()
         self.vm.log.write.assert_not_called()
 
-    def recovery_runner(self):
+    def recovery_runner(self, *, legacy=False):
         self.runner_archive()
         directory, _ = self.native_artifact_transfer()
         record = {
             "directory": directory,
             "nonce": "fixture",
-            "sourceSHA256": hashlib.sha256(runner_source()).hexdigest(),
+            "sourceSHA256": self.receipt["windowsHelper"]["sha256"],
         }
+        if legacy:
+            self.receipt["windowsHelper"]["protocol"] = 11
+            record["sourceSHA256"] = hashlib.sha256(runner_source()).hexdigest()
         previous = {
             "phase": "running",
             "nonce": record["nonce"],
@@ -1858,10 +1898,29 @@ class ParallelsTests(unittest.TestCase):
         self.vm.verify.assert_called_once_with()
         self.vm.powershell.assert_called_once()
         payload = self.vm.powershell.call_args.kwargs["input"]
-        self.assertEqual(json.loads(payload), dict(self.receipt["guestRunner"], action="status"))
+        self.assertEqual(
+            json.loads(payload),
+            dict(
+                self.receipt["guestRunner"],
+                action="status",
+                lease=self.receipt["windowsHelper"]["lease"],
+            ),
+        )
+        self.assertIn("--hosted-runner-windows-v1", self.vm.powershell.call_args.args[0])
         self.vm.collect_artifacts.assert_called_once()
         self.assertEqual(self.vm.collect_artifacts.call_args.args, (directory, destination))
         self.assertGreater(self.vm.collect_artifacts.call_args.kwargs["deadline"], 0)
+
+    def test_legacy_runner_recovery_reads_original_claim_with_pinned_helper(self):
+        directory, exited = self.recovery_runner(legacy=True)
+        self.vm.powershell.return_value = Mock(stdout=json.dumps(exited).encode())
+        destination = Path(self.temporary.name) / "artifacts.zip"
+        self.assertEqual(self.vm.recover_artifacts(destination), {"bytes": 42})
+        payload = self.vm.powershell.call_args.kwargs["input"]
+        self.assertEqual(json.loads(payload), dict(self.receipt["guestRunner"], action="status"))
+        self.assertNotIn("--hosted-runner-windows-v1", self.vm.powershell.call_args.args[0])
+        self.assertEqual(self.vm.collect_artifacts.call_args.args, (directory, destination))
+        self.assertIs(self.vm.collect_artifacts.call_args.kwargs["recovery"], True)
 
     def test_recovery_waits_for_the_guest_runner_within_one_deadline(self):
         _, exited = self.recovery_runner()
@@ -1878,7 +1937,7 @@ class ParallelsTests(unittest.TestCase):
         self.receipt["guestRunnerState"] = reading
         with (
             patch.object(WindowsRunner, "request", return_value=reading),
-            patch("vm_runner.parallels.time.monotonic", side_effect=[0, 31]),
+            patch("vm_runner.parallels.time.monotonic", side_effect=[0, 0, 0, 31]),
             self.assertRaisesRegex(TimeoutError, "did not exit"),
         ):
             self.vm.recover_artifacts(destination)
@@ -2056,7 +2115,7 @@ class ParallelsTests(unittest.TestCase):
             old_helper.write_text("#!/bin/sh\nprintf '51\\n'\n")
             with self.assertRaisesRegex(ValueError, "incompatible archive protocol"):
                 self.vm.collect_artifacts(directory, destination, protocol_cache=cache)
-        self.vm.powershell.assert_called_once()
+        self.vm.powershell.assert_not_called()
         self.assertFalse(destination.exists())
         self.assertFalse(list(root.glob(".artifact-*")))
 
@@ -2093,7 +2152,8 @@ class ParallelsTests(unittest.TestCase):
         ):
             self.vm.collect_artifacts(directory, output, protocol_cache=cache)
         self.assertEqual(
-            [call.args[0][1] for call in run.call_args_list], ["--publish-windows-artifacts-v2"]
+            [call.args[0][1] for call in run.call_args_list],
+            ["--config-policy-v1", "--publish-windows-artifacts-v2"],
         )
         self.assertEqual(
             run.call_args.args[0][3:], [output.name, str(len(data)), json.loads(metadata)["sha256"]]

@@ -16,12 +16,10 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
   "Operating System :: MacOS :: MacOS X",
-  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Rust",
   "Topic :: Software Development :: Testing",
 ]
-
-[project.scripts]
-vm-runner = "vm_runner.__main__:main"
 
 [project.urls]
 Repository = "https://github.com/naviapps/vm-runner"

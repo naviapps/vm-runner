@@ -9,7 +9,6 @@ import socket
 import stat
 import struct
 import subprocess
-import sys
 import tempfile
 import unittest
 import zipfile
@@ -19,6 +18,7 @@ from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import (
     guest_inspection,
+    prlctl_fixture,
     sealed_policy,
     windows_source_helper_fixture,
 )
@@ -34,7 +34,7 @@ from vm_runner.artifacts import TRANSFER_BYTES, store_windows_batches
 from vm_runner.config import load
 from vm_runner.local_windows import WindowsSession
 from vm_runner.parallels import WINDOWS_HELPER_PROTOCOL, Parallels
-from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease
+from vm_runner.state import ACTIVE_LOCAL_RECEIPT, Lease, process_identity
 
 VM_ID = "12345678-1234-1234-1234-123456789abc"
 BASELINE = "{87654321-4321-4321-4321-cba987654321}"
@@ -66,6 +66,9 @@ def write_zip(path, entries=None):
 
 
 class WindowsIdentityValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
+
     def test_a_missing_expected_windows_build_reports_the_invalid_setting(self):
         settings = profile(Path("/tmp"))
         del settings["os_build"]
@@ -852,8 +855,29 @@ class WindowsSessionTests(unittest.TestCase):
         self.assertEqual(call.kwargs["timeout"], 52)
         self.assertTrue(call.kwargs["capture_output"])
         self.assertNotIn("$(literal)", call.args[0])
+        self.assertIn("$data | & $p '--execute-local-windows-v1'", call.args[0])
+        self.assertIn("Get-FileHash -InputStream $f", call.args[0])
+        self.assertIn(self.vm.host["windows_source_helper_sha256"], call.args[0])
+        self.assertNotIn(self.vm.profile["python"], call.args[0])
         self.assertIn("[Console]::In.ReadToEnd()", call.args[0])
         self.assertIn("$OutputEncoding=[Text.UTF8Encoding]", call.args[0])
+
+    def test_first_native_command_admits_the_reviewed_helper(self):
+        del self.receipt["windowsHelper"]
+        self.session.execute([r"C:\Tools\fixture.exe"])
+        work, helper = self.vm.install_windows_helper.call_args.args
+        self.assertEqual(work, self.session.work)
+        self.assertEqual(helper.sha256, self.vm.host["windows_source_helper_sha256"])
+        self.assertTrue(self.session.uploaded)
+        self.assertIn("--execute-local-windows-v1", self.vm.powershell.call_args.args[0])
+
+    def test_first_native_command_requires_helper_before_initialization(self):
+        del self.receipt["windowsHelper"]
+        del self.vm.host["windows_source_helper"]
+        with self.assertRaisesRegex(ValueError, "host.windows_source_helper"):
+            self.session.execute([r"C:\Tools\fixture.exe"])
+        self.assertFalse(self.session.uploaded)
+        self.vm.powershell.assert_not_called()
 
     def test_native_effects_and_explicit_powershell_are_never_retried(self):
         self.session.uploaded = True
@@ -981,9 +1005,15 @@ class WindowsSessionTests(unittest.TestCase):
 
     def owned_provider(self):
         self.session.uploaded = True
-        vm = Parallels(
-            {"prlctl": "/fixture/prlctl"}, self.vm.profile, self.receipt, Mock(), io.BytesIO()
+        lease = "12345678-1234-1234-1234-123456789abc"
+        digest = self.vm.host["windows_source_helper_sha256"]
+        self.receipt.update(
+            name="vm-job-" + lease,
+            lease=lease,
+            windowsHelper={"lease": lease, "sha256": digest, "protocol": WINDOWS_HELPER_PROTOCOL},
         )
+        host = {"prlctl": "/fixture/prlctl", "windows_source_helper_sha256": digest}
+        vm = Parallels(host, self.vm.profile, self.receipt, Mock(), io.BytesIO())
         home = Path(vm.profile["home"])
         home.mkdir()
         details = {
@@ -993,50 +1023,48 @@ class WindowsSessionTests(unittest.TestCase):
             "State": "running",
         }
         self.receipt["vmIdentity"] = vm._identity_from_details(details)
-        self.receipt["vmProcess"] = {"pid": 111, "identity": "owned"}
+        self.receipt["vmProcess"] = {"pid": os.getpid(), "identity": process_identity(os.getpid())}
         self.session.vm = vm
         return details
 
     def test_powershell_transport_checks_ownership_once_and_keeps_data_off_argv(self):
         details = self.owned_provider()
-        with (
-            patch("vm_runner.parallels.process_identity", return_value="owned") as inspect,
-            patch(
-                "vm_runner.parallels.subprocess.run",
-                side_effect=[Mock(stdout=json.dumps([details]).encode()), Mock()],
-            ) as operation,
-        ):
-            self.session.execute([r"C:\Tools\fixture.exe", "literal data"], timeout=9)
-        probe, call = operation.call_args_list
-        self.assertEqual(probe.args[0], ["/fixture/prlctl", "list", "-i", "-j", VM_ID])
-        inspect.assert_called_once_with(111, timeout=None)
-        self.assertEqual(call.args[0][:4], ["/fixture/prlctl", "exec", VM_ID, "--current-user"])
-        encoded_script, data = call.kwargs["input"].split(b"\n", 1)
+        program, _, journal, payload = prlctl_fixture(self.root, details)
+        self.session.vm.host["prlctl"] = str(program)
+        self.session.execute(
+            [r"C:\Tools\fixture.exe", "literal data"], timeout=9, capture_output=True
+        )
+        probe, call = [json.loads(line) for line in journal.read_text().splitlines()]
+        self.assertEqual(probe, ["list", "-i", "-j", VM_ID])
+        self.assertEqual(call[:3], ["exec", VM_ID, "--current-user"])
+        encoded_script, data = payload.read_bytes().split(b"\n", 1)
         self.assertIn("literal data", json.loads(data)["argv"])
-        self.assertNotIn("literal data", " ".join(call.args[0]))
+        self.assertNotIn("literal data", " ".join(call))
         self.assertIn("$data | &", base64.b64decode(encoded_script).decode())
-        self.assertLess(len(" ".join(call.args[0])), 2048)
+        self.assertLess(len(" ".join(call)), 2048)
 
     def test_local_transport_refuses_a_replaced_machine_or_process_and_a_stopped_vm(self):
         details = self.owned_provider()
+        actual = self.receipt["vmProcess"]["identity"]
         for changes, process, error in (
-            ({"ID": BASELINE}, "owned", "Parallels VM identity changed"),
-            ({"Name": "different"}, "owned", "machine name or home changed"),
+            ({"ID": BASELINE}, actual, "Parallels VM identity changed"),
+            ({"Name": "different"}, actual, "machine name or home changed"),
             ({}, "reused", "process ownership changed"),
-            ({"State": "stopped"}, "owned", "process ownership changed"),
+            ({"State": "stopped"}, actual, "process ownership changed"),
         ):
+            program, _, journal, payload = prlctl_fixture(self.root, dict(details, **changes))
+            self.session.vm.host["prlctl"] = str(program)
+            self.receipt["vmProcess"]["identity"] = process
             with (
                 self.subTest(changes=changes, process=process),
-                patch("vm_runner.parallels.process_identity", return_value=process),
-                patch(
-                    "vm_runner.parallels.subprocess.run",
-                    return_value=Mock(stdout=json.dumps([dict(details, **changes)]).encode()),
-                ) as operation,
                 self.assertRaisesRegex(RuntimeError, error),
             ):
-                self.session.powershell("Write-Output fixture")
-            operation.assert_called_once()
-            self.assertEqual(operation.call_args.args[0][1], "list")
+                self.session.powershell("Write-Output fixture", capture_output=True)
+            self.assertEqual(
+                [json.loads(line)[0] for line in journal.read_text().splitlines()], ["list"]
+            )
+            self.assertFalse(payload.exists())
+            journal.unlink()
 
 
 class WorkspaceAclTests(unittest.TestCase):
@@ -1796,62 +1824,6 @@ class GuestInitializationTests(unittest.TestCase):
         self.assertEqual(marker.read_bytes(), b"retained foreign lease")
         self.assertFalse((self.work / "artifacts").exists())
         self.assertFalse(self.workspace.exists())
-
-
-class GuestTransportTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name).resolve()
-
-    def test_standalone_guest_execution_unsets_and_overrides_inherited_environment(self):
-        probe = (
-            "import json, os; print(json.dumps([os.environ.get(key) "
-            'for key in ("KEEP", "REMOVE", "PATH")]))'
-        )
-        request = {
-            "action": "execute",
-            "argv": [sys.executable, "-I", "-B", "-c", probe],
-            "cwd": str(self.root),
-            "environment": {"REMOVE": None, "PATH": r"D:\Existing Tools"},
-            "path": [r"C:\Pinned Tools"],
-            "timeout": 5,
-        }
-        result = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", local_windows.local_guest_source().decode()],
-            input=json.dumps(request).encode(),
-            env={"KEEP": "inherited", "REMOVE": "inherited", "PATH": "inherited"},
-            cwd=self.root,
-            capture_output=True,
-            check=True,
-            timeout=10,
-        )
-        self.assertEqual(
-            json.loads(result.stdout), ["inherited", None, r"C:\Pinned Tools;D:\Existing Tools"]
-        )
-
-    def test_native_child_receives_exact_argv_and_timeout_without_a_shell(self):
-        spec = {
-            "argv": [r"C:\Tools\fixture.exe", "", "日本語", 'quote "inside"', "$(literal)"],
-            "cwd": r"C:\w\job",
-            "environment": {"RUSTUP_HOME": r"C:\Tools\rustup", "GH_TOKEN": None},
-            "path": [r"C:\Tools\cargo\bin"],
-            "timeout": 11,
-            "input": base64.b64encode(b"fixture").decode(),
-        }
-        with (
-            patch.dict(os.environ, {"GH_TOKEN": "never-forward"}),
-            patch.object(
-                guest.subprocess, "run", return_value=subprocess.CompletedProcess(spec["argv"], 31)
-            ) as run,
-        ):
-            self.assertEqual(guest.execute(spec), 31)
-        self.assertEqual(run.call_args.args, (spec["argv"],))
-        self.assertEqual(run.call_args.kwargs["timeout"], 11)
-        self.assertEqual(run.call_args.kwargs["input"], b"fixture")
-        self.assertNotIn("shell", run.call_args.kwargs)
-        self.assertNotIn("GH_TOKEN", run.call_args.kwargs["env"])
-        self.assertTrue(run.call_args.kwargs["env"]["PATH"].startswith(r"C:\Tools\cargo\bin;"))
 
 
 if __name__ == "__main__":

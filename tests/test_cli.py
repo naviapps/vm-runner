@@ -33,6 +33,9 @@ def _run_cli(*arguments, isolated_home=None, text=True):
 
 
 class CommandLineTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
+
     def test_example_needs_no_config_or_host_tools_and_writes_no_host_state(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -111,7 +114,7 @@ memory = 2048
                 (config, ["probe", "unknown-profile"], (unknown,)),
                 (config, ["verify-workspace", "unknown-profile", *workspace_options], (unknown,)),
                 (root / "missing.toml", verify, ("--config:", "missing.toml")),
-                (malformed, verify, ("--config:", "Expected ']'")),
+                (malformed, verify, ("--config:", "Invalid TOML configuration")),
                 (missing_host, ["preflight", "--config-only"], ("host must be a TOML table",)),
                 (invalid_profiles, verify, ("profiles must be a TOML table",)),
                 (config, verify, ("--workspace:", "missing-source")),
@@ -452,7 +455,10 @@ prlctl = {json.dumps(str(root / "missing-prlctl"))}
         ]
         with (
             patch.object(sys, "argv", arguments),
-            patch("vm_runner.__main__.load", return_value={"profiles": {"macos": {}}}),
+            patch(
+                "vm_runner.__main__._load",
+                return_value={"config": {"profiles": {"macos": {}}}, "plan": {}},
+            ),
             patch("vm_runner.__main__.run_from_args") as run,
             redirect_stdout(StringIO()),
         ):

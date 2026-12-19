@@ -10,10 +10,15 @@ from unittest.mock import patch
 
 from tests._receipt_fixture import receipt_binary
 from tools import _queue_state as state
-from vm_runner.state import ACTIVE_LOCAL_RECEIPT
+from vm_runner.state import ACTIVE_LOCAL_RECEIPT, read_job_inventory
 
 REPO = "sample/private"
-OWNER = {"pid": 122, "identity": "private process identity"}
+OWNER = {
+    "pid": os.getpid(),
+    "identity": subprocess.check_output(
+        ["/bin/ps", "-p", str(os.getpid()), "-o", "uid=,lstart=,command="], text=True
+    ).strip(),
+}
 
 
 def write_json(path, value):
@@ -94,24 +99,21 @@ class QueueStateTests(unittest.TestCase):
             },
         )
         before = exact.read_bytes()
-        with patch.object(state, "_observed_process") as probe:
-            self.assertEqual(
-                self.observe(),
-                {
-                    "status": "no_active_execution_observed",
-                    "target_receipts": [{"job_id": 76, "state": "finished", "outcome": "success"}],
-                    "active": [],
-                },
-            )
-            probe.assert_not_called()
+        self.assertEqual(
+            self.observe(),
+            {
+                "status": "no_active_execution_observed",
+                "target_receipts": [{"job_id": 76, "state": "finished", "outcome": "success"}],
+                "active": [],
+            },
+        )
         self.assertEqual(exact.read_bytes(), before)
         self.assertFalse((self.state / "controller.lock").exists())
 
     def test_current_actions_owner_is_busy_and_summaries_only_include_allowed_fields(self):
         self.action(state="running", outcome="untrusted outcome", error="secret token")
         self.action("other-job", state="booting", outcome=None, jobID=81, runID=88)
-        with patch.object(state, "_observed_process", return_value=OWNER["identity"]) as probe:
-            result = self.observe()
+        result = self.observe()
         self.assertEqual(result["status"], "busy")
         self.assertEqual(
             result["target_receipts"], [{"job_id": 76, "state": "running", "outcome": None}]
@@ -128,45 +130,36 @@ class QueueStateTests(unittest.TestCase):
         )
         self.assertNotIn("secret", json.dumps(result))
         self.assertNotIn(OWNER["identity"], json.dumps(result))
-        probe.assert_called_once_with(OWNER["pid"])
 
     def test_dead_or_reused_action_owner_is_pending_recovery(self):
-        self.action(state="running", outcome=None)
-        for actual in (None, "another process identity"):
-            with (
-                self.subTest(actual=actual),
-                patch.object(state, "_observed_process", return_value=actual),
-            ):
+        with subprocess.Popen(["/bin/sleep", "0.01"]) as child:
+            dead_pid = child.pid
+        for owner in (
+            {"pid": dead_pid, "identity": "fixture child identity"},
+            OWNER | {"identity": "another process identity"},
+        ):
+            with self.subTest(owner=owner):
+                self.action(state="running", outcome=None, owner=owner)
                 result = self.observe()
                 self.assertEqual(result["status"], "recovery_pending")
                 self.assertEqual(result["active"][0]["owner"], "stale")
 
     def test_explicit_cleanup_required_is_pending_even_with_current_owner(self):
         self.action(state="cleanup-required", outcome="controller-failed")
-        with patch.object(state, "_observed_process", return_value=OWNER["identity"]):
-            result = self.observe()
+        result = self.observe()
         self.assertEqual(result["status"], "recovery_pending")
         self.assertEqual(result["active"][0]["owner"], "current")
 
-    def test_unreadable_process_is_unknown_and_not_stale(self):
-        self.action(state="running", outcome=None)
-        run = subprocess.run
-        for status, stdout in ((1, ""), (0, OWNER["identity"])):
-            response = subprocess.CompletedProcess(["ps"], status, stdout, "denied")
-            probes = []
-
-            def deny_probe(command, **options):
-                if command[0] == "/bin/ps":
-                    probes.append(options["timeout"])
-                    return response
-                return run(command, **options)
-
-            with self.subTest(status=status), patch("subprocess.run", side_effect=deny_probe):
+    def test_invalid_process_ownership_is_unknown_and_not_stale(self):
+        for owner in (
+            OWNER | {"pid": 2**32},
+            OWNER | {"identity": ""},
+        ):
+            with self.subTest(owner=owner):
+                self.action(state="running", outcome=None, owner=owner)
                 result = self.observe()
                 self.assertEqual(result["status"], "unknown")
                 self.assertEqual(result["active"][0]["owner"], "unknown")
-                self.assertEqual(probes, [2])
-                self.assertNotIn("denied", json.dumps(result))
 
     def test_registered_tart_owner_digest_preserves_busy_and_recovery_classification(self):
         del self.host["prlctl"]
@@ -176,42 +169,43 @@ class QueueStateTests(unittest.TestCase):
             "pid": OWNER["pid"],
             "identity": {"sha256": hashlib.sha256(raw.encode()).hexdigest()},
         }
-        self.local(backend="tart", owner=owner)
-        for actual, status, ownership in (
-            (raw, "busy", "current"),
-            (raw + " reused", "recovery_pending", "stale"),
-            (state._UNKNOWN_PROCESS, "unknown", "unknown"),
+        receipt = self.local(backend="tart", owner=owner)
+        value = json.loads(receipt.read_bytes())
+        for expected, status, ownership in (
+            (owner, "busy", "current"),
+            (owner | {"identity": {"sha256": "1" * 64}}, "recovery_pending", "stale"),
+            (owner | {"pid": 2**32}, "unknown", "unknown"),
         ):
-            with (
-                self.subTest(status=status),
-                patch.object(state, "_observed_process", return_value=actual),
-            ):
+            with self.subTest(status=status):
+                write_json(receipt, value | {"owner": expected})
                 result = self.observe()
-            self.assertEqual(result["status"], status)
-            self.assertEqual(result["active"][0]["owner"], ownership)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["active"][0]["owner"], ownership)
 
     def test_active_local_receipt_is_observed_without_altering_it(self):
         receipt = self.local(error="private detail")
         prior = receipt.read_bytes()
-        with patch.object(state, "_observed_process", return_value=OWNER["identity"]):
-            self.assertEqual(
-                self.observe(),
-                {
-                    "status": "busy",
-                    "target_receipts": [],
-                    "active": [
-                        {
-                            "job_id": None,
-                            "state": "running",
-                            "outcome": None,
-                            "kind": "local",
-                            "owner": "current",
-                        }
-                    ],
-                },
-            )
-        with patch.object(state, "_observed_process", return_value=None):
-            self.assertEqual(self.observe()["status"], "recovery_pending")
+        self.assertEqual(
+            self.observe(),
+            {
+                "status": "busy",
+                "target_receipts": [],
+                "active": [
+                    {
+                        "job_id": None,
+                        "state": "running",
+                        "outcome": None,
+                        "kind": "local",
+                        "owner": "current",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(receipt.read_bytes(), prior)
+        value = json.loads(prior)
+        write_json(receipt, value | {"owner": OWNER | {"identity": "reused"}})
+        self.assertEqual(self.observe()["status"], "recovery_pending")
+        prior = receipt.read_bytes()
         self.assertEqual(receipt.read_bytes(), prior)
 
     def test_existing_parent_alias_identifies_the_same_state_but_a_linked_root_is_unknown(self):
@@ -230,16 +224,12 @@ class QueueStateTests(unittest.TestCase):
         receipt = self.local()
         value = json.loads(receipt.read_bytes())
         write_json(receipt, dict(value, name=f"workspace-{uuid.uuid4()}"))
-        with patch.object(state, "_observed_process") as probe:
-            self.assertEqual(self.observe()["status"], "unknown")
-            probe.assert_not_called()
+        self.assertEqual(self.observe(), {"status": "unknown", "target_receipts": [], "active": []})
 
     def test_large_local_receipt_is_unknown_to_bounded_observation(self):
         receipt = self.local(context={"inventory": "x" * 1024**2})
         before = receipt.read_bytes()
-        with patch.object(state, "_observed_process") as probe:
-            self.assertEqual(self.observe()["status"], "unknown")
-            probe.assert_not_called()
+        self.assertEqual(self.observe(), {"status": "unknown", "target_receipts": [], "active": []})
         self.assertEqual(receipt.read_bytes(), before)
 
     def test_missing_or_malformed_state_is_unknown(self):
@@ -256,7 +246,7 @@ class QueueStateTests(unittest.TestCase):
         helper.chmod(0o700)
         with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(helper)):
             with self.assertRaisesRegex(ValueError, "incompatible archive protocol"):
-                list(state.read_job_inventory(self.state, "actions"))
+                list(read_job_inventory(self.state, "actions"))
             self.assertEqual(
                 self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
             )
@@ -267,10 +257,7 @@ class QueueStateTests(unittest.TestCase):
         broken.parent.rename(self.jobs / ("000-broken-" + broken.parent.name))
         self.action("action-first", state="running", outcome=None)
         self.local()
-        with (
-            patch.object(subprocess, "Popen", wraps=subprocess.Popen) as launch,
-            patch.object(state, "_observed_process", return_value=OWNER["identity"]) as probe,
-        ):
+        with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as launch:
             result = self.observe()
         summary = {"job_id": 76, "state": "running", "outcome": None}
         launch.assert_called_once()
@@ -283,28 +270,19 @@ class QueueStateTests(unittest.TestCase):
                 summary | {"kind": "actions", "owner": "current"},
             ],
         )
-        probe.assert_called_once_with(OWNER["pid"])
 
     def test_oversized_inventory_yields_no_partial_diagnosis(self):
         for index in range(5):
             self.action(f"job-{index}")
-        with (
-            patch.object(state, "MAX_JOB_DIRECTORIES", 2),
-            patch.object(state, "_observed_process") as probe,
-        ):
+        with patch.object(state, "MAX_JOB_DIRECTORIES", 2):
             self.assertEqual(
                 self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
             )
-            probe.assert_not_called()
 
     def test_mixed_local_and_actions_markers_are_unknown_without_an_owner_probe(self):
         local = self.local()
         self.action(local.parent.name, state="running", outcome=None)
-        with patch.object(state, "_observed_process") as probe:
-            self.assertEqual(
-                self.observe(), {"status": "unknown", "target_receipts": [], "active": []}
-            )
-            probe.assert_not_called()
+        self.assertEqual(self.observe(), {"status": "unknown", "target_receipts": [], "active": []})
 
     def test_unsafe_symlink_or_hardlinked_receipt_is_not_read(self):
         path = self.action()

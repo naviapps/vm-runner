@@ -1,7 +1,6 @@
 import io
 import json
 import os
-import plistlib
 import shutil
 import socket
 import subprocess
@@ -10,11 +9,23 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from tests._receipt_fixture import receipt_binary
 from vm_runner.tart import Tart
-from vm_runner.vm import Runtime, TartExecutableError, TartSourceArchive, TartVM, fingerprint
+from vm_runner.vm import (
+    Runtime,
+    StorageUnavailable,
+    TartExecutableError,
+    TartSourceArchive,
+    TartVM,
+    fingerprint,
+)
 
 
 class VMTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.enterClassContext(patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(receipt_binary())))
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -132,6 +143,37 @@ class VMTests(unittest.TestCase):
                     ),
                     self.events,
                 )
+
+    def test_native_admission_rejects_reused_pid_before_guest_execution(self):
+        self.vm.create()
+        receipt = self.receipt | {"vmProcess": {"pid": os.getpid(), "identity": "reused"}}
+        with tempfile.TemporaryFile() as log:
+            vm = TartVM(self.host, self.profile, receipt, Mock(), log)
+            vm.process = Mock(pid=os.getpid())
+            vm.process.poll.return_value = None
+            for operation in (
+                lambda: vm.execute("/usr/bin/true", stdout=log, stderr=log),
+                lambda: vm.execute_stream("/usr/bin/true").__enter__(),
+            ):
+                with (
+                    self.subTest(operation=operation),
+                    self.assertRaisesRegex(RuntimeError, "ownership changed"),
+                ):
+                    operation()
+
+    def test_native_clone_and_start_admission_reject_changed_disk_before_tart(self):
+        self.vm.create()
+        with tempfile.TemporaryFile() as log:
+            save = Mock()
+            vm = TartVM(self.host, self.profile, self.receipt, save, log)
+            with self.assertRaisesRegex(RuntimeError, "Clone destination already exists"):
+                vm.create()
+            save.assert_not_called()
+            self.receipt["vmIdentity"] = self.receipt["vmIdentity"] | {"ecid": "replaced"}
+            with self.assertRaisesRegex(RuntimeError, "VM identity changed"):
+                vm.start()
+            save.assert_not_called()
+            self.assertIsNone(vm.process)
 
     def test_tart_launcher_is_rejected_before_host_commands_or_clone_receipts(self):
         self.tart.write_text('#!/bin/sh\nexec /some/tart "$@"\n')
@@ -421,49 +463,36 @@ class VMTests(unittest.TestCase):
         self.root.mkdir(parents=True)
         volume_uuid = "ead54fca-049e-4ef5-86c6-28103a484b35"
         self.host.update(tart_home=str(self.root), tart_volume_uuid=volume_uuid)
-        self.enterContext(patch("vm_runner.vm._VOLUME_ROOT", volumes))
-        is_mount = self.enterContext(patch.object(Path, "is_mount", autospec=True))
-        is_mount.side_effect = lambda path: path == mount
-        diskutil = self.enterContext(patch("vm_runner.vm.subprocess.run"))
-        diskutil.return_value.stdout = plistlib.dumps(
-            {"MountPoint": str(mount), "FilesystemType": "apfs", "VolumeUUID": volume_uuid.upper()}
+        storage = self.enterContext(
+            patch("vm_runner.vm._check_storage", return_value=self.root.stat().st_dev)
         )
         self.vm = TartVM(
             self.host, self.profile, self.receipt, self.save, io.BytesIO(), runtime=self.runtime
         )
-        return is_mount, diskutil
+        return storage
 
-    def test_external_inventory_refuses_a_shadow_directory_or_wrong_volume(self):
-        is_mount, diskutil = self.external_tart()
-        is_mount.side_effect = None
-        is_mount.return_value = False
+    def test_external_inventory_refuses_a_shadow_directory(self):
+        self.host["tart_volume_uuid"] = "ead54fca-049e-4ef5-86c6-28103a484b35"
         with self.assertRaisesRegex(RuntimeError, "not mounted"):
             self.vm.create()
-        diskutil.assert_not_called()
         self.assertFalse(self.events)
-        is_mount.return_value = True
-        for mismatch in (
-            {"VolumeUUID": "a0bdef07-67d9-49e3-bf27-08119449076b"},
-            {"MountPoint": "/Volumes/Other"},
-            {"FilesystemType": "exfat"},
-        ):
-            with self.subTest(mismatch=mismatch):
-                original = diskutil.return_value.stdout
-                diskutil.return_value.stdout = plistlib.dumps(plistlib.loads(original) | mismatch)
-                with self.assertRaisesRegex(RuntimeError, "not mounted"):
-                    self.vm.inventory()
-                diskutil.return_value.stdout = original
-                self.assertFalse(self.events)
 
-    def test_external_inventory_refuses_a_symlinked_storage_directory(self):
-        self.external_tart()
-        (self.root / "cache").symlink_to(self.root.parent, target_is_directory=True)
+    def test_external_inventory_refuses_unavailable_storage(self):
+        storage = self.external_tart()
+        storage.side_effect = StorageUnavailable("Configured external VM storage is not mounted")
+        with self.assertRaisesRegex(RuntimeError, "not mounted"):
+            self.vm.create()
+        self.assertFalse(self.events)
+
+        storage.side_effect = StorageUnavailable(
+            "Tart storage directories must stay on the mounted volume"
+        )
         with self.assertRaisesRegex(RuntimeError, "stay on the mounted volume"):
             self.vm.inventory()
         self.assertFalse(self.events)
 
     def test_external_prepared_base_accepts_only_the_configured_device_renumbering(self):
-        _, diskutil = self.external_tart()
+        storage = self.external_tart()
         profile = self.prepared_profile()
         source = profile["prepared_base"]
         source["identity"]["device"] += 1
@@ -475,21 +504,20 @@ class VMTests(unittest.TestCase):
             prepared.create()
         self.assertNotIn("cloneAttempted", prepared.receipt)
         source["identity"]["inode"] -= 1
-        diskutil.reset_mock()
+        storage.reset_mock()
         prepared.create()
         # Validate the volume for the base identity, inventory, and clone.
-        self.assertEqual(diskutil.call_count, 3)
+        self.assertEqual(storage.call_count, 3)
         self.assertEqual(prepared.receipt["vmIdentity"]["device"], self.root.stat().st_dev)
         prepared.receipt["vmIdentity"]["device"] += 1
         with self.assertRaisesRegex(RuntimeError, "VM identity changed"):
             prepared.cleanup()
 
     def test_external_cleanup_cannot_count_a_disconnected_volume_as_a_deleted_vm(self):
-        is_mount, _ = self.external_tart()
+        storage = self.external_tart()
         self.vm.create()
         self.vm.directory.rename(self.root.parent / "unavailable-vm")
-        is_mount.side_effect = None
-        is_mount.return_value = False
+        storage.side_effect = StorageUnavailable("Configured external VM storage is not mounted")
         self.assertFalse(self.vm.directory.exists())
         with self.assertRaisesRegex(RuntimeError, "not mounted"):
             self.vm.cleanup()

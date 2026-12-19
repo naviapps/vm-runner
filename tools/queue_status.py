@@ -6,17 +6,15 @@ import json
 import sys
 
 from tools._queue_state import observe_host
-from vm_runner.config import load, match_profile
+from vm_runner.config import load
 from vm_runner.github import (
-    QUEUE_DISCOVERY_STATUSES,
     GitHub,
     GitHubError,
     GitHubPaginationChanged,
     GitHubPaginationLimit,
+    _github_policy,
     attempt_jobs_endpoint,
-    job_attempt,
     queue_indexes,
-    queued_job_reason,
     run_scope_reason,
 )
 
@@ -36,58 +34,6 @@ def scan(github, endpoint, key, *, target=None):
     return rows, {"pages": page, "complete": True}
 
 
-def scope_reason(run, expected_id, identity):
-    if run.get("id") != expected_id:
-        return "run_identity_mismatch"
-    return run_scope_reason(run, identity)
-
-
-def summarize_jobs(config, repository, run, jobs):
-    reports = []
-    for job in sorted(jobs, key=lambda item: item["id"]):
-        reason = queued_job_reason(run, job)
-        profile = None
-        if reason is None:
-            profile = match_profile(config, repository, run, job)
-            if profile is None:
-                reason = "job_profile_not_allowed"
-        reports.append(
-            {
-                "job_id": job["id"],
-                "status": job["status"],
-                "conclusion": job.get("conclusion"),
-                "runner_assigned": bool(job.get("runner_id")),
-                "profile": profile,
-                "reason": reason,
-            }
-        )
-    return reports
-
-
-def job_signature(run, jobs):
-    return sorted(
-        (
-            job["id"],
-            job_attempt(run, job),
-            job["status"],
-            job.get("conclusion"),
-            job.get("runner_id") or 0,
-            tuple(sorted(job["labels"])),
-        )
-        for job in jobs
-    )
-
-
-def summarize_run(run):
-    return {
-        "attempt": run["run_attempt"],
-        "status": run["status"],
-        "conclusion": run.get("conclusion"),
-        "created_at": run.get("created_at"),
-        "updated_at": run.get("updated_at"),
-    }
-
-
 def diagnose(config, repository, run_id, github):
     started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     identity = config["repositories"].get(repository)
@@ -99,102 +45,41 @@ def diagnose(config, repository, run_id, github):
     attempt = run["run_attempt"]
     if type(attempt) is not int or attempt < 1:
         raise ValueError("Invalid Actions run attempt")
-    run_fields = ("id", "run_attempt", "status", "conclusion", "head_sha", "updated_at")
-    initial = tuple(run.get(key) for key in run_fields)
-    scope = scope_reason(run, run_id, identity)
+    protocol_cache = set()
+    scope = run_scope_reason(run, identity, expected_id=run_id, protocol_cache=protocol_cache)
     jobs_endpoint = attempt_jobs_endpoint(repository, run)
     jobs, job_scan = scan(github, jobs_endpoint, "jobs") if not scope else ([], None)
     indexes = {}
-    indexed = []
-    for status, endpoint in queue_indexes(repository, identity):
+    for status, endpoint in queue_indexes(repository, identity, protocol_cache=protocol_cache):
         rows, summary = scan(github, endpoint, "workflow_runs", target=run_id)
-        summary["entries"] = [
-            {
-                "attempt": row["run_attempt"],
-                "status": row["status"],
-                "reason": scope_reason(row, run_id, identity),
-            }
-            for row in rows
-        ]
-        indexes[status] = summary
-        indexed.extend(summary["entries"])
+        indexes[status] = {"rows": rows, "summary": summary}
 
-    # Bracket the independent list reads. Never diagnose an omission based on a
-    # run that finished, was retried, or changed runner assignment during sampling.
+    # Bracket the independent list reads before taking the host observation.
     final_jobs, final_job_scan = scan(github, jobs_endpoint, "jobs") if not scope else ([], None)
     current = github.request(run_endpoint)
-    jobs_complete = job_scan is not None and job_scan["complete"] and final_job_scan["complete"]
-    jobs_changed = (
-        job_signature(run, jobs) != job_signature(run, final_jobs) if jobs_complete else None
-    )
-    changed = (
-        tuple(current.get(key) for key in run_fields) != initial
-        or scope_reason(current, run_id, identity) != scope
-        or jobs_changed
-    )
     host = observe_host(config, repository, run_id, attempt)
-    job_reports = summarize_jobs(config, repository, run, jobs)
-    eligible = {job["job_id"] for job in job_reports if job["profile"]}
-    reasons = {job["reason"] for job in job_reports}
-
-    if changed:
-        finding = "snapshot_changed"
-    elif scope:
-        finding = scope
-    elif run["status"] == "completed":
-        finding = "run_completed"
-    elif run["status"] not in QUEUE_DISCOVERY_STATUSES:
-        finding = "run_status_not_scanned"
-    elif not jobs_complete:
-        finding = "job_snapshot_incomplete"
-    elif not eligible:
-        finding = next(
-            (
-                reason
-                for reason in (
-                    "job_identity_mismatch",
-                    "runner_already_assigned",
-                    "job_profile_not_allowed",
-                )
-                if reason in reasons
-            ),
-            "no_queued_jobs",
-        )
-    elif not all(summary["complete"] for summary in indexes.values()):
-        finding = "index_snapshot_incomplete"
-    elif not indexed:
-        finding = "not_in_controller_index"
-    elif any(
-        row["attempt"] != attempt or row["status"] != run["status"] or row["reason"]
-        for row in indexed
-    ):
-        finding = "index_entry_differs"
-    elif host["status"] == "busy":
-        handling = any(
-            row.get("job_id") in eligible and row.get("owner") == "current"
-            for row in host["active"]
-        )
-        finding = "controller_already_handling" if handling else "worker_busy"
-    else:
-        finding = {
-            "recovery_pending": "host_recovery_pending",
-            "unknown": "host_state_unknown",
-            "no_active_execution_observed": "eligible_waiting",
-        }[host["status"]]
-
+    report = _github_policy(
+        "diagnose",
+        protocol_cache=protocol_cache,
+        config=config,
+        repository=repository,
+        run_id=run_id,
+        run=run,
+        current=current,
+        jobs=jobs,
+        final_jobs=final_jobs,
+        job_scan=job_scan,
+        final_job_scan=final_job_scan,
+        indexes=indexes,
+        host=host,
+    )
     return {
         "started_at": started_at,
         "observed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "repository": repository,
         "run_id": run_id,
-        "run": summarize_run(run),
-        "run_after": summarize_run(current) if changed else None,
-        "jobs_changed": jobs_changed,
-        "jobs": job_reports,
-        "job_scan": {"first": job_scan, "last": final_job_scan},
-        "indexes": indexes,
+        **report,
         "host": host,
-        "finding": finding,
     }
 
 

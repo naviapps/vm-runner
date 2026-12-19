@@ -282,7 +282,7 @@ fn check_collision(root: &File) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn reject_private_name(name: &str) -> Result<()> {
+pub(crate) fn reject_private_name(name: &str) -> Result<()> {
     const PRIVATE: &[&str] = &[
         ".git",
         ".jj",
@@ -691,6 +691,9 @@ pub(crate) fn prepare(
         _ => return Err("Invalid workspace archive format".into()),
     };
     let request = read_request(input)?;
+    if let Some(manifest) = request.source_manifest.as_deref() {
+        reject_private_name(manifest)?;
+    }
     let root = checked_root(source, request.root)?;
     let observation = capture(source, &root, request.root, limit)?;
     prepare_observed(source, request, observation, output, limit, kind)

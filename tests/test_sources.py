@@ -19,7 +19,7 @@ from tests._git_fixtures import git_line as fixture_git
 from tests._git_fixtures import restore_pack
 from tests._receipt_fixture import hosted_source_zip, receipt_binary
 from vm_runner import sources as source_inputs
-from vm_runner.config import load
+from vm_runner.config import _policy, load
 from vm_runner.local import _export_source_git_pack, export_source_git_packs
 from vm_runner.sources import (
     _source_zip,
@@ -384,6 +384,23 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(list(directory.iterdir()), [])
         self.assertEqual(github.mock_calls, [])
 
+    def test_manifest_path_policy_precedes_hosted_fetch_and_offline_capture(self):
+        config = source_config({"test/source": {"id": 2}})
+        github = Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive, destination = root / "sources.zip", root / "verified.zip"
+            archive.touch()
+            for path in ("ci//pins.json", "ci/../pins.json", "ci/.env", "lease.json"):
+                with self.subTest(path=path):
+                    config["repositories"]["test/consumer"]["source_manifest"] = path
+                    with self.assertRaises(ValueError):
+                        prepare(config, "test/consumer", "a" * 40, github, root)
+                    with self.assertRaises(ValueError):
+                        validate_archive(archive, root, destination, source_manifest=path)
+                    self.assertFalse(destination.exists())
+            self.assertEqual(github.mock_calls, [])
+
     def test_source_capture_configuration_requires_safe_path_and_repository_identities(self):
         example = Path(__file__).resolve().parents[1] / "vm_runner/config.example.toml"
         base = load(example)
@@ -405,15 +422,24 @@ class SourcesTests(unittest.TestCase):
         for invalid in invalid_settings:
             candidate = copy.deepcopy(base)
             candidate["repositories"][name].update(invalid)
-            with (
-                self.subTest(settings=invalid),
-                patch("vm_runner.config.tomllib.loads", return_value=candidate),
-                self.assertRaises(ValueError),
-            ):
-                load(example)
-        base["repositories"][name].update(valid)
-        with patch("vm_runner.config.tomllib.loads", return_value=base):
-            self.assertEqual(load(example)["repositories"][name]["sources"], sources)
+            with self.subTest(settings=invalid), self.assertRaises(ValueError):
+                _policy("load", candidate)
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "sources.toml"
+            config.write_text(
+                example.read_text()
+                .replace(
+                    '# source_manifest = "ci/sources.json"',
+                    f'source_manifest = "{SOURCE_MANIFEST}"',
+                )
+                .replace(
+                    '# [repositories."example/desktop-app".sources."example/build-tools"]',
+                    '[repositories."example/desktop-app".sources."example/build-tools"]',
+                )
+                .replace("# id = 2", "id = 2"),
+                encoding="utf-8",
+            )
+            self.assertEqual(load(config)["repositories"][name]["sources"], sources)
 
     def test_prepared_windows_snapshot_retains_the_verified_pack_and_pin_manifest(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -470,7 +496,7 @@ class SourcesTests(unittest.TestCase):
                 self.assertEqual(snapshot.manifest_sha256, receipt["manifestSHA256"])
             self.assertEqual(
                 [call.args[0][1] for call in run.call_args_list],
-                ["--tart-extractor-protocol"],
+                ["--tart-extractor-protocol", "--validate-source-manifest-v1"],
             )
             self.assertEqual(
                 [call.kwargs for call in responses.call_args_list],
@@ -494,7 +520,7 @@ class SourcesTests(unittest.TestCase):
                 ["--tart-extractor-protocol"],
             )
             verify.assert_called_once()
-            self.assertEqual(verify.call_args.args[0][-2:], [root, Path(SOURCE_MANIFEST)])
+            self.assertEqual(verify.call_args.args[0][-2:], [root, SOURCE_MANIFEST])
             self.assertIsNone(verify.call_args.kwargs["input"])
             self.assertEqual(validated["manifest"], sources)
             self.assertEqual(validated["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())

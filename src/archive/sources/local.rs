@@ -6,7 +6,7 @@ use super::{
 };
 use crate::archive::{
     DIRECTORY_FLAGS, MAXIMUM_BYTES, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_pins,
-    open_root, staged_identity, stat_identity, workspace,
+    open_root, staged_identity, stat_identity,
 };
 use rustix::fs::{AtFlags, Mode, RenameFlags, Stat, fstat, mkdirat, openat, renameat_with, statat};
 use rustix::io::Errno;
@@ -142,7 +142,6 @@ fn prepare(
             );
         }
     }
-    workspace::reject_private_name(manifest)?;
     let plan = LocalSourcePlan::read(&workspace, manifest, origins)?;
 
     let temporary;

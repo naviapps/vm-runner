@@ -28,6 +28,7 @@ from .state import (
     Lease,
     defer_termination,
     digest_process_identity,
+    finalize_local_receipt,
     interruptible,
     local_host_settings,
     phase,
@@ -35,7 +36,6 @@ from .state import (
     process_matches_identity,
     require_finished_actions,
     run_cancellable,
-    sync_directory,
     sync_parent_directories,
     unfinished_local_receipts,
     write_json,
@@ -45,11 +45,12 @@ from .vm import (
     TART_SOURCE_SHARE,
     TartSourceArchive,
     TartVM,
+    _tart_host,
     validate_tart_resources,
     validate_tart_source,
     vm_name,
 )
-from .workspace_source import _identity
+from .workspace_source import _identity as _identity
 
 MAXIMUM_UPLOAD_TIMEOUT = 86400
 TART_SOURCE_SETUP = """
@@ -185,15 +186,16 @@ def stage_tart_source_archive(path, *, expect_sha256=None):
             or any(type(value) is not int for value in identity)
         ):
             raise ValueError(invalid)
-        archive = TartSourceArchive(staged, digest, _companion=companion)
-        with archive.open_verified() as stream:
-            if size != archive.size or identity != list(_identity(os.fstat(stream.fileno()))):
-                raise ValueError("Tart source archive changed after staging")
+        archive = TartSourceArchive(
+            staged, digest, _companion=companion, _captured=("staging", identity)
+        )
+        if size != archive.size:
+            raise ValueError("Tart source archive changed after staging")
         yield archive
 
 
 def tart_archive_command(directory, root, *, exclude=()):
-    command = ["/usr/bin/tar", "-cf", "-", "--no-mac-metadata"]
+    command = ["/usr/bin/tar", "-cf", "-", "--no-mac-metadata", "--no-xattrs"]
     command.extend("--exclude=" + item for item in exclude)
     return [*command, "-C", directory, root]
 
@@ -281,24 +283,33 @@ class _WrittenTartSourceArchive(TartSourceArchive):
     _writer_identity: tuple = field(kw_only=True, repr=False, compare=False)
     _writer_members: dict = field(kw_only=True, repr=False, compare=False)
 
+    def __post_init__(self, _captured):
+        super().__post_init__(("writing", self._writer_identity))
+
 
 def read_tart_source_members(source: TartSourceArchive) -> dict:
     """Index explicit members, file modes and ranges in a sealed, uncompressed source TAR."""
     if not isinstance(source, TartSourceArchive):
         raise ValueError("Tart source member validation requires a sealed TartSourceArchive")
-    with source.open_verified() as stream:
-        companion = source._companion or _archive_tool()
-        if isinstance(source, _WrittenTartSourceArchive):
-            companion.verify()
-            if _identity(os.fstat(stream.fileno())) != source._writer_identity:
-                raise ValueError("Tart source archive changed after writing")
-            return deepcopy(source._writer_members)
-        result = companion.run(
-            ["--read-tart-source-members-v1"],
-            stdin=stream,
-            failure="Invalid Tart source archive",
+    if isinstance(source, _WrittenTartSourceArchive):
+        members = deepcopy(source._writer_members)
+        _tart_host(
+            "captured-source",
+            source.path,
+            source.sha256,
+            "writing",
+            json.dumps(source._writer_identity),
+            source._identity,
+            companion=source._companion,
         )
-    members = json.loads(result.stdout)
+        return members
+    members = _tart_host(
+        "source-members",
+        source.path,
+        source.sha256,
+        source._identity,
+        companion=source._companion,
+    )
     if not isinstance(members, dict) or not all(
         _valid_tart_member(member, source.size) for member in members.values()
     ):
@@ -485,11 +496,8 @@ def write_tart_source_archive(trees, *, maximum_bytes=16 * 1024**3, files=()):
             _writer_identity=tuple(identity),
             _writer_members=receipt.pop("members"),
         )
-        with archive.open_verified() as stream:
-            if receipt["bytes"] != archive.size or archive._writer_identity != _identity(
-                os.fstat(stream.fileno())
-            ):
-                raise ValueError("Tart source archive changed after writing")
+        if receipt["bytes"] != archive.size:
+            raise ValueError("Tart source archive changed after writing")
         yield archive, receipt
 
 
@@ -669,11 +677,7 @@ def _finish_local_job(path, receipt, save):
         receipt["finished"] = time.time()
         save()
         if receipt["state"] == "finished":
-            final = path.with_name("lease.json")
-            if os.path.lexists(final):
-                raise FileExistsError("Local job already has a terminal receipt")
-            path.rename(final)
-            sync_directory(path.parent)
+            finalize_local_receipt(path)
 
 
 def recover_local(host):

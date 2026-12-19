@@ -2,18 +2,18 @@
 
 use super::workspace::GitFormat;
 use super::{DigestReader, MAXIMUM_BYTES, Result};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use crate::host_command::{finish, run, run_until};
 use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -226,92 +226,6 @@ fn offline_command() -> Command {
     }
     crate::source_git_pack::configure_offline_git(&mut command, "/dev/null");
     command
-}
-
-fn run(
-    command: Command,
-    args: &[&str],
-    input: Option<File>,
-    operation: &str,
-    timeout: u64,
-) -> Result<Vec<u8>> {
-    let child = start(command, args, input)?;
-    finish(
-        child,
-        Instant::now() + Duration::from_secs(timeout),
-        operation,
-    )
-}
-
-fn run_until(
-    command: Command,
-    args: &[&str],
-    input: Option<File>,
-    operation: &str,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    if Instant::now() >= deadline {
-        return Err(format!("{operation} timed out").into());
-    }
-    finish(start(command, args, input)?, deadline, operation)
-}
-
-fn start(mut command: Command, args: &[&str], input: Option<File>) -> Result<Child> {
-    Ok(command
-        .args(args)
-        .stdin(input.map_or_else(Stdio::null, Stdio::from))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?)
-}
-
-fn finish(mut child: Child, deadline: Instant, operation: &str) -> Result<Vec<u8>> {
-    let result = output(&mut child, deadline, operation);
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
-}
-
-fn output(child: &mut Child, deadline: Instant, operation: &str) -> Result<Vec<u8>> {
-    let mut pipe = child
-        .stdout
-        .take()
-        .ok_or("Git metadata output was not captured")?;
-    let timeout = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| format!("{operation} timed out"))
-    };
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 65536];
-    loop {
-        let delay = Timespec::try_from(timeout()?)?;
-        match poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&delay)) {
-            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-            Ok(_) => {}
-        }
-        let count = pipe.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        if bytes.len() as u64 + count as u64 > MAXIMUM_BYTES {
-            return Err(format!("{operation} exceeds size limit").into());
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-    }
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return if status.success() {
-                Ok(bytes)
-            } else {
-                Err(format!("{operation} failed").into())
-            };
-        }
-        std::thread::sleep(timeout()?.min(Duration::from_millis(5)));
-    }
 }
 
 fn digest_index(path: &Path) -> Result<String> {

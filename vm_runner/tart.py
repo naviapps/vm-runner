@@ -239,8 +239,8 @@ class Tart(TartVM):
         arguments = self._execution_arguments(
             ("/bin/sh", "-c", script, "ci", directory), input_required=True
         )
-        process = self.runtime.popen(
-            self.command(*arguments),
+        process = self.popen_owned(
+            *arguments,
             env=self.env,
             stdin=subprocess.PIPE,
             stdout=log,

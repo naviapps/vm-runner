@@ -827,43 +827,34 @@ class WorkspaceTests(unittest.TestCase):
     def test_source_validation_uses_captured_pin_bytes_and_freezes_archive_before_execution(self):
         archive, _, _ = self.source_archive()
         original = archive.read_bytes()
-        capture = workspace.capture_pinned_archive
-
-        def capture_with_changed_pins(*args, **kwargs):
-            (self.source / "source-pins.json").write_text(
-                '{"https://forge.example.test/team/tooling.git":"main"}'
-            )
-            return capture(*args, **kwargs)
-
         execute = self.execution.side_effect
 
         def execute_frozen(*args, **kwargs):
+            (self.source / "source-pins.json").write_text(
+                '{"https://forge.example.test/team/tooling.git":"main"}'
+            )
             archive.write_bytes(b"cache changed after validation")
             return execute(*args, **kwargs)
 
         self.execution.side_effect = execute_frozen
-        with patch.object(
-            workspace, "capture_pinned_archive", side_effect=capture_with_changed_pins
-        ):
-            _, receipt = self.verify(sources=archive, source_manifest="source-pins.json")
+        _, receipt = self.verify(sources=archive, source_manifest="source-pins.json")
         self.assertEqual(receipt["exitCode"], 0)
         self.assertEqual(self.source_installs[0][1], original)
 
-    def test_source_pin_bytes_must_match_the_selected_record(self):
+    def test_captured_workspace_archive_cannot_change_after_native_preparation(self):
         archive, _, _ = self.source_archive()
-        run = workspace.local._ArchiveTool.run
+        response = workspace._offline_response
 
-        def corrupt_capture(companion, arguments, **options):
-            result = run(companion, arguments, **options)
-            if arguments[0] == "--prepare-workspace-v4":
-                receipt, separator, pins = result.stderr.partition(b"\n")
-                result.stderr = receipt + separator + b"x" * len(pins)
+        def corrupt_capture(companion, arguments, directory, **options):
+            result = response(companion, arguments, directory, **options)
+            with (directory / "workspace.archive").open("r+b") as stream:
+                stream.write(b"x")
             return result
 
         with (
-            patch.object(workspace.local._ArchiveTool, "run", new=corrupt_capture),
+            patch.object(workspace, "_offline_response", side_effect=corrupt_capture),
             patch.object(workspace, "_payload", wraps=workspace._payload) as payload,
-            self.assertRaisesRegex(ValueError, "Source manifest does not match"),
+            self.assertRaisesRegex(ValueError, "Captured workspace archive changed"),
         ):
             self.verify(sources=archive, source_manifest="source-pins.json")
         self.assertTrue(payload.call_args.args[1].closed)
@@ -1638,6 +1629,14 @@ class WorkspaceTests(unittest.TestCase):
             (
                 {"timeout": 0},
                 "--timeout=0 is outside the supported range: 1..86400 seconds",
+            ),
+            (
+                {"timeout": 1 << 100},
+                f"--timeout={1 << 100} is outside the supported range: 1..86400 seconds",
+            ),
+            (
+                {"timeout": True},
+                "--timeout must be an integer in the supported range: 1..86400 seconds",
             ),
         ):
             with (

@@ -1,15 +1,12 @@
 """Guest-only local transport operations; no product manifests or acceptance logic."""
 
-import base64
 import json
-import subprocess
 import sys
 from pathlib import Path
 
 if __package__:
     from .windows_guest_files import (
         LEASE_RECORD,
-        command_environment,
         ordinary,
         plain_metadata,
         require_leases,
@@ -75,14 +72,6 @@ def confirm_initialized(spec):
         raise ValueError("Initialization archive is no longer empty")
 
 
-def execute(spec):
-    environment = command_environment(spec["environment"], spec["path"])
-    options = {"cwd": spec["cwd"], "env": environment, "timeout": spec["timeout"], "check": False}
-    if spec.get("input") is not None:
-        options["input"] = base64.b64decode(spec["input"], validate=True)
-    return subprocess.run(spec["argv"], **options).returncode
-
-
 def main():
     spec = json.load(sys.stdin)
     action = spec["action"]
@@ -96,7 +85,6 @@ def main():
     operation = {
         "initialize": initialize,
         "initialized": confirm_initialized,
-        "execute": execute,
     }[action]
     return operation(spec) or 0
 

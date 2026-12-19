@@ -101,10 +101,12 @@ clones. A profile with a [prepared base](#macos-profile-adoption-and-storage-mig
 uses the exact identity of a stopped VM in its configured Tart inventory.
 
 Validate a candidate configuration before touching host state. This mode uses
-the same configuration loader as ordinary `preflight` and can run without a
-controller lease, VM tools or GitHub access. It reports unknown settings with
-their table names. When upgrading, review any reported settings and remove
-obsolete entries from a copy before using it on the host.
+the same native TOML loader as ordinary `preflight` and can run without a
+controller lease, VM tools or GitHub access. Configuration uses strings,
+booleans, signed 64-bit integers, finite numbers, arrays and tables. The loader
+reports unknown settings with their table names. When upgrading, review any
+reported settings and remove obsolete entries from a copy before using it on
+the host.
 
 ```sh
 vm-runner --config local.toml preflight --config-only
@@ -144,16 +146,7 @@ From the [installed VM Runner environment](../README.md#install), read the
 stopped base's identity from the same Tart inventory used by the controller.
 
 ```sh
-python3 -B - "$tart_home" "$base" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-from vm_runner.vm import fingerprint, vm_name
-
-home, name = sys.argv[1:]
-print(json.dumps(fingerprint(Path(home) / "vms" / vm_name(name)), indent=2))
-PY
+vm-runner-receipt --tart-host-v1 fingerprint "$tart_home/vms/$base"
 ```
 
 Set the profile's `os_major` to the running guest's observed macOS major version
@@ -220,8 +213,12 @@ Actions receipt requires the CI service. If a prior version left a
 Recovery checks disk identity and PID/start-time/command identity before stopping
 anything. The matching host `vm-runner-receipt` reads the private jobs directory for
 recovery and queue diagnostics and rejects linked, replaced or conflicting records.
-For Actions recovery, the companion omits receipts it recognizes as finished from
-the inventory stream. The controller checks the remaining receipts before cleanup.
+The same companion validates canonical local recovery identities and projects
+queue reports from stable receipt snapshots. It observes up to 16 distinct
+owner processes with a two-second deadline per observation and exports only the
+classification of each owner. For Actions recovery, the companion omits receipts
+it recognizes as finished from the inventory stream. The controller checks the
+remaining receipts before cleanup.
 An unverified partial clone or changed identity needs inspection. Keep one state
 directory per host.
 If GitHub identity verification fails, recovery still cleans up its verified
@@ -234,6 +231,11 @@ its busy registration. It never force-cancels a newer attempt or a VM with chang
 Normal deadline/shutdown first gives the live worker time to acknowledge
 cancellation. Lost workers can require GitHub's five-minute server cancellation
 window; incomplete provider cleanup remains explicit and blocks new execution.
+
+The Rust host companion invokes the configured GitHub CLI with host credentials,
+collects and validates queue inventories, and performs registration and removal.
+Mutation payloads travel on stdin. API errors retain only the HTTP status and
+command exit status alongside the requested endpoint.
 
 If GitHub pagination returns an inconsistent inventory, discovery discards all
 candidates and scans again from the first page once. If the second scan is also
@@ -588,9 +590,9 @@ Windows or change passwords, lock or sleep policies. It keeps the system awake
 only for the lifetime of a job. Install [Python for Windows ARM64](https://www.python.org/downloads/windows/)
 and set `python` to its absolute executable path in the profile. For offline Git
 source delivery, install [Git for Windows](https://gitforwindows.org/) and set
-`git` to the executable's absolute path. For source ZIP upload or artifact
-collection, build the Rust helper from the same reviewed VM Runner revision in
-an MSVC environment with the ARM64 Rust target.
+`git` to the executable's absolute path. For hosted runner supervision, native
+local commands, source ZIP upload, or artifact collection, build the Rust helper from the same reviewed
+VM Runner revision in an MSVC environment with the ARM64 Rust target.
 
 ```powershell
 cargo build --locked --release --target aarch64-pc-windows-msvc --features windows-source-pack --bin vm-runner-source-pack
@@ -614,9 +616,10 @@ Copy the reviewed executable to the controller. Set
 `host.windows_source_helper` to its absolute path and
 `host.windows_source_helper_sha256` to its lowercase SHA-256. The matching host
 `vm-runner-receipt` validates the native ARM64 executable and digest while
-capturing the exact bytes for transfer. This happens before Windows jobs with
-artifacts or offline sources acquire the worker, and before a source-only local
-job starts its upload. The guest requires protocol 10 before using the helper.
+capturing the exact bytes for transfer. This happens before hosted Windows jobs
+or local jobs with artifacts acquire the worker, and before other local jobs
+start their first source upload or native command. The guest requires protocol 12
+before using the helper.
 With the example profile, create empty work and workspace directories and verify
 native Python.
 

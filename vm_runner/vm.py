@@ -2,20 +2,17 @@
 
 import json
 import os
-import plistlib
 import re
+import selectors
 import socket
-import stat
 import subprocess
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
-from xml.parsers.expat import ExpatError
 
-from .archive_tool import _ArchiveTool
-from .guest_environment import reject_reserved_environment
+from .archive_tool import _archive_tool, _ArchiveTool
 from .job_identity import valid_vm_name
 from .state import process_identity
 
@@ -24,16 +21,6 @@ DEFAULT_COMMAND_TIMEOUT = 120
 DEFAULT_JOB_TIMEOUT = 3600
 TART_SOURCE_SHARE = "vm-runner-input"
 _VOLUME_ROOT = Path("/Volumes")
-_MACH_O_MAGICS = {
-    b"\xfe\xed\xfa\xce",
-    b"\xce\xfa\xed\xfe",
-    b"\xfe\xed\xfa\xcf",
-    b"\xcf\xfa\xed\xfe",
-    b"\xca\xfe\xba\xbe",
-    b"\xbe\xba\xfe\xca",
-    b"\xca\xfe\xba\xbf",
-    b"\xbf\xba\xfe\xca",
-}
 
 
 @dataclass
@@ -49,21 +36,20 @@ class TartExecutableError(ValueError):
     """The configured Tart path cannot be used to launch an owned VM."""
 
 
-def _private_directory(path):
-    entry = path.lstat()
-    if (
-        not stat.S_ISDIR(entry.st_mode)
-        or entry.st_uid != os.getuid()
-        or stat.S_IMODE(entry.st_mode) != 0o700
-    ):
-        raise ValueError("Tart source sharing requires a private owned directory")
-    return entry
+def _tart_host(operation, *arguments, companion=None, protocol_cache=None, **options):
+    return json.loads(
+        (companion or _archive_tool(protocol_cache=protocol_cache))
+        .run(
+            ["--tart-host-v1", operation, *arguments],
+            failure="Tart host validation failed",
+            **options,
+        )
+        .stdout
+    )
 
 
 def _empty_source_share(path):
-    _private_directory(path)
-    if not path.is_absolute() or ":" in str(path) or list(path.iterdir()):
-        raise ValueError("Tart source sharing requires an empty private directory")
+    _tart_host("empty-share", path)
 
 
 @dataclass(frozen=True)
@@ -73,98 +59,76 @@ class TartSourceArchive:
     path: Path
     sha256: str
     size: int = field(init=False)
-    _identity: tuple = field(init=False, repr=False)
+    _identity: str = field(init=False, repr=False)
     _companion: _ArchiveTool | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _captured: InitVar[tuple | None] = field(default=None, kw_only=True)
 
-    def __post_init__(self):
+    def __post_init__(self, _captured):
         path = Path(self.path)
         path = path.parent.resolve(strict=True) / path.name
-        if ":" in str(path) or not re.fullmatch(r"[a-f0-9]{64}", self.sha256):
-            raise ValueError("Invalid Tart source archive path or SHA-256")
-        object.__setattr__(self, "path", path)
-        directory, archive = self._stat()
-        object.__setattr__(self, "size", archive.st_size)
-        object.__setattr__(self, "_identity", self._fingerprint(directory, archive))
-
-    def _stat(self):
-        directory = _private_directory(self.path.parent)
-        archive = self.path.lstat()
-        if (
-            not stat.S_ISREG(archive.st_mode)
-            or archive.st_uid != os.getuid()
-            or stat.S_IMODE(archive.st_mode) != 0o400
-            or archive.st_nlink != 1
-            or archive.st_size <= 0
-            or list(self.path.parent.iterdir()) != [self.path]
-        ):
-            raise ValueError("Tart requires one sealed archive in a private owned directory")
-        return directory, archive
-
-    @staticmethod
-    def _fingerprint(*entries):
-        # Giving the sealed inode a second name changes ctime without changing its bytes.
-        return tuple(
-            (
-                entry.st_dev,
-                entry.st_ino,
-                entry.st_uid,
-                entry.st_mode,
-                entry.st_size,
-                entry.st_mtime_ns,
+        companion = self._companion or _archive_tool()
+        if _captured is None:
+            identity = _tart_host("source", path, self.sha256, companion=companion)
+        else:
+            stage, captured = _captured
+            identity = _tart_host(
+                "captured-source",
+                path,
+                self.sha256,
+                stage,
+                json.dumps(captured),
+                companion=companion,
             )
-            for entry in entries
-        )
+        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "size", identity["archive"]["size"])
+        object.__setattr__(self, "_identity", json.dumps(identity))
+        object.__setattr__(self, "_companion", companion)
 
     def verify(self):
-        if self._fingerprint(*self._stat()) != self._identity:
-            raise ValueError("Tart source archive or private directory changed after validation")
+        _tart_host(
+            "verify-source", self.path, self.sha256, self._identity, companion=self._companion
+        )
 
     @contextmanager
     def open_verified(self):
         """Open the sealed file and verify the descriptor before and after use."""
-        self.verify()
         descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
-            before = os.fstat(descriptor)
-            if before.st_nlink != 1 or self._fingerprint(before) != self._identity[1:]:
-                raise ValueError("Opened Tart archive does not match the sealed file")
+
+            def verify_open(*previous):
+                return _tart_host(
+                    "open-source",
+                    self.path,
+                    self.sha256,
+                    self._identity,
+                    *previous,
+                    stdin=stream,
+                    companion=self._companion,
+                )
+
+            before = verify_open()
             yield stream
-            after = os.fstat(descriptor)
-            if after.st_ctime_ns != before.st_ctime_ns or after.st_nlink != 1:
-                raise ValueError("Opened Tart archive changed during use")
-        self.verify()
+            verify_open(json.dumps(before))
 
     @contextmanager
     def publish_in(self, directory):
         self.verify()
-        _empty_source_share(directory)
+        _tart_host("empty-share", directory, companion=self._companion)
         link = directory / self.path.name
         os.link(self.path, link, follow_symlinks=False)
         try:
-            linked = link.lstat()
-            if linked.st_nlink != 2 or self._fingerprint(linked) != self._identity[1:]:
-                raise ValueError("Shared Tart archive does not match the sealed file")
+            _tart_host("verify-link", link, self._identity, companion=self._companion)
             yield
         finally:
             link.unlink()
         self.verify()
 
 
-def require_native_tart(executable):
-    path = Path(executable)
-    if not path.is_file() or not os.access(path, os.X_OK):
-        raise TartExecutableError(f"host.tart must be an executable file: {path}")
+def require_native_tart(executable, *, protocol_cache=None):
     try:
-        with path.open("rb") as stream:
-            magic = stream.read(4)
-    except OSError as error:
-        raise TartExecutableError(f"Cannot read host.tart at {path}: {error.strerror}") from error
-    if magic not in _MACH_O_MAGICS:
-        raise TartExecutableError(
-            "Use the native Tart executable for host.tart or --tart. "
-            f"Expected a Mach-O file at {path}. "
-            "For Homebrew, use $(brew --prefix tart)/libexec/tart.app/Contents/MacOS/tart."
-        )
+        _tart_host("native-executable", executable, protocol_cache=protocol_cache)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise TartExecutableError(str(error)) from error
 
 
 def vm_name(value):
@@ -173,82 +137,24 @@ def vm_name(value):
     return value
 
 
-def _absolute_path(value):
-    if not isinstance(value, str) or "\0" in value:
-        return False
-    path = Path(value)
-    return path.is_absolute() and ".." not in path.parts
-
-
 def validate_tart_source(profile):
     """Validate a pinned vendor image or a configured prepared base."""
-    image = profile.get("image")
-    prepared = profile.get("prepared_base")
-    tools_root = profile.get("tools_root")
-    environment = profile.get("environment", {})
-    if isinstance(environment, dict):
-        reject_reserved_environment(environment)
-    if "tools_root" in profile and not _absolute_path(tools_root):
-        raise ValueError("macOS tools_root must be absolute")
-    if prepared is not None:
-        if not isinstance(prepared, dict):
-            raise ValueError("Prepared base must be a mapping")
-        vm_name(prepared.get("name"))
-        if "image" in profile:
-            if prepared.get("image") != image:
-                raise ValueError("Prepared tool base belongs to a different vendor image")
-        else:
-            if "image" in prepared:
-                raise ValueError("A local prepared base must omit vendor image provenance")
-            if type(profile.get("os_major")) is not int or profile["os_major"] < 1:
-                raise ValueError("A local prepared base requires an explicit macOS major version")
-        identity = prepared.get("identity")
-        manifest = prepared.get("manifest_sha256")
-        if (
-            not _absolute_path(tools_root)
-            or not isinstance(manifest, str)
-            or not re.fullmatch(r"[a-f0-9]{64}", manifest)
-            or not isinstance(identity, dict)
-            or set(identity) != {"path", "device", "inode", "ecid", "macAddress"}
-            or not _absolute_path(identity["path"])
-            or any(
-                type(identity[key]) is not int or identity[key] < 0 for key in ("device", "inode")
-            )
-            or any(
-                not isinstance(identity[key], str) or not identity[key]
-                for key in ("ecid", "macAddress")
-            )
-        ):
-            raise ValueError(
-                "Prepared bases require tools_root, exact disk identity and tool manifest"
-            )
-    if "image" not in profile and prepared is not None:
-        return None
-    if not isinstance(image, str) or not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", image):
-        raise ValueError("VM images require an immutable digest or a verified prepared base")
-    return image
+    from .config import _policy
+
+    return _policy("tart-source", profile)
 
 
 def validate_tart_resources(profile):
-    for key, minimum, maximum in (("cpu", 1, 14), ("memory", 1024, 32768)):
-        value = profile.get(key)
-        if type(value) is not int or not minimum <= value <= maximum:
-            raise ValueError(f"Tart {key} must be an integer between {minimum} and {maximum}")
+    from .config import _policy
+
+    _policy("tart-resources", profile)
 
 
 def fingerprint(directory):
-    directory = Path(directory)
-    if directory.is_symlink():
-        raise RuntimeError("VM directory must not be a symbolic link")
-    stat = directory.stat()
-    config = json.loads((directory / "config.json").read_text())
-    return {
-        "path": str(directory.resolve()),
-        "device": stat.st_dev,
-        "inode": stat.st_ino,
-        "ecid": config["ecid"],
-        "macAddress": config["macAddress"],
-    }
+    try:
+        return _tart_host("fingerprint", directory)
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
 
 
 class StorageUnavailable(RuntimeError):
@@ -262,63 +168,28 @@ def external_mount(path):
     return None
 
 
-def require_external_storage(home, expected_uuid=None):
-    home = Path(home)
-    mount = external_mount(home)
-    unavailable = "Configured external VM storage is not mounted at the expected path"
+def _check_storage(operation, home, expected_uuid, *, protocol_cache=None):
     try:
-        if (
-            mount is None
-            or not mount.is_mount()
-            or home.resolve(strict=True) != home
-            or not home.is_dir()
-        ):
-            raise StorageUnavailable(unavailable)
-        device = mount.stat().st_dev
-        if home.stat().st_dev != device:
-            raise StorageUnavailable(unavailable)
-        if expected_uuid is None:
-            return device
-        result = subprocess.run(
-            ["/usr/sbin/diskutil", "info", "-plist", str(mount)],
-            capture_output=True,
-            check=True,
-            timeout=15,
+        return _tart_host(
+            operation,
+            home,
+            *(() if expected_uuid is None else (expected_uuid,)),
+            protocol_cache=protocol_cache,
         )
-        info = plistlib.loads(result.stdout)
-        if (
-            not isinstance(info, dict)
-            or info.get("MountPoint") != str(mount)
-            or info.get("FilesystemType") != "apfs"
-            or not isinstance(info.get("VolumeUUID"), str)
-            or info["VolumeUUID"].lower() != expected_uuid.lower()
-            or mount.stat().st_dev != device
-        ):
-            raise StorageUnavailable(unavailable)
-    except (OSError, ValueError, subprocess.SubprocessError, ExpatError) as error:
-        raise StorageUnavailable(unavailable) from error
-    return device
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise StorageUnavailable(str(error)) from error
 
 
-def require_tart_volume(host):
+def require_external_storage(home, expected_uuid=None, *, protocol_cache=None):
+    return _check_storage("storage", home, expected_uuid, protocol_cache=protocol_cache)
+
+
+def require_tart_volume(host, *, protocol_cache=None):
     expected_uuid = host.get("tart_volume_uuid")
-    if expected_uuid is None:
-        return None
-    home = Path(host["tart_home"])
-    device = require_external_storage(home, expected_uuid)
-    try:
-        for child in (home / name for name in ("vms", "cache", "tmp")):
-            if (
-                child.is_symlink()
-                or child.exists()
-                and (not child.is_dir() or child.stat().st_dev != device)
-            ):
-                raise StorageUnavailable("Tart storage directories must stay on the mounted volume")
-    except OSError as error:
-        raise StorageUnavailable(
-            "Tart storage directories must stay on the mounted volume"
-        ) from error
-    return device
+    if expected_uuid is not None:
+        return _check_storage(
+            "tart-volume", host["tart_home"], expected_uuid, protocol_cache=protocol_cache
+        )
 
 
 class _EthernetSink:
@@ -369,6 +240,8 @@ class TartVM:
         self._ethernet = None
         self.verified_prepared_manifest_sha256 = None
         self.runtime = runtime or Runtime()
+        self._native_runtime = runtime is None
+        self._runtime_companion = None
         self.name = vm_name(receipt["name"])
         self.directory = Path(host["tart_home"]) / "vms" / self.name
         self.prepared_base = profile.get("prepared_base")
@@ -381,16 +254,117 @@ class TartVM:
     def command(self, *arguments):
         return [self.host["tart"], *arguments]
 
+    def _native_context(self, *, source_share=None):
+        return {
+            "tart": self.host["tart"],
+            "home": self.host["tart_home"],
+            "volumeUuid": self.host.get("tart_volume_uuid"),
+            "name": self.name,
+            "image": self.profile.get("image"),
+            "preparedBase": self.prepared_base,
+            "vmIdentity": self.receipt.get("vmIdentity"),
+            "vmProcess": self.receipt.get("vmProcess"),
+            "sourceShare": str(source_share) if source_share is not None else None,
+        }
+
+    def _native_tool(self):
+        if self._runtime_companion is None:
+            self._runtime_companion = _archive_tool()
+        return self._runtime_companion
+
+    @staticmethod
+    def _admission_failure(message):
+        if "native Tart executable" in message or "host.tart" in message:
+            return TartExecutableError(message)
+        if "storage" in message or "mounted volume" in message:
+            return StorageUnavailable(message)
+        return RuntimeError(message)
+
+    def _native_prepare(self, operation, **context):
+        try:
+            result = self._native_tool().run(
+                ["--tart-runtime-v1", operation],
+                input=json.dumps(self._native_context(**context)).encode(),
+                failure="Tart admission failed",
+                timeout=2 * DEFAULT_COMMAND_TIMEOUT + 30,
+            )
+        except ValueError as error:
+            raise self._admission_failure(str(error)) from error
+        return json.loads(result.stdout)
+
+    @contextmanager
+    def _native_launch(self, arguments, options):
+        tool = self._native_tool()
+        tool.verify()
+        reader, writer = os.pipe()
+        try:
+            argv = [
+                tool.path,
+                "--tart-runtime-v1",
+                "launch",
+                str(writer),
+                json.dumps(self._native_context()),
+                *arguments,
+            ]
+            options["pass_fds"] = (*options.get("pass_fds", ()), writer)
+            yield argv, reader, writer
+        finally:
+            os.close(reader)
+            # The launch caller closes its writer before reading the native admission.
+            if writer in options.get("pass_fds", ()):
+                os.close(writer)
+
+    @staticmethod
+    def _close_admission_writer(writer, options):
+        os.close(writer)
+        options["pass_fds"] = tuple(fd for fd in options["pass_fds"] if fd != writer)
+
+    def _read_admission(self, reader):
+        with selectors.DefaultSelector() as readable:
+            readable.register(reader, selectors.EVENT_READ)
+            if not readable.select(DEFAULT_COMMAND_TIMEOUT):
+                raise TimeoutError("Tart admission did not complete before its deadline")
+        diagnostic = os.read(reader, 2048)
+        if diagnostic:
+            raise self._admission_failure(diagnostic.decode(errors="replace"))
+
     def run(self, *arguments, **kwargs):
-        if arguments and arguments[0] in ("list", "clone"):
-            require_tart_volume(self.host)
-        return self.runtime.run(
-            self.command(*arguments),
-            env=self.env,
-            check=True,
-            timeout=kwargs.pop("timeout", DEFAULT_COMMAND_TIMEOUT),
+        options = {
+            "env": self.env,
+            "check": True,
+            "timeout": kwargs.pop("timeout", DEFAULT_COMMAND_TIMEOUT),
             **kwargs,
-        )
+        }
+        if not self._native_runtime:
+            if arguments and arguments[0] in ("list", "clone"):
+                require_tart_volume(self.host)
+            return self.runtime.run(self.command(*arguments), **options)
+        with self._native_launch(arguments, options) as (argv, reader, writer):
+            try:
+                result = self.runtime.run(argv, **options)
+            except subprocess.CalledProcessError:
+                self._close_admission_writer(writer, options)
+                self._read_admission(reader)
+                raise
+            else:
+                self._close_admission_writer(writer, options)
+                self._read_admission(reader)
+                return result
+
+    def popen_owned(self, *arguments, **options):
+        if not self._native_runtime:
+            return self.runtime.popen(self.command(*arguments), **options)
+        with self._native_launch(arguments, options) as (argv, reader, writer):
+            process = self.runtime.popen(argv, **options)
+            try:
+                self._close_admission_writer(writer, options)
+                self._read_admission(reader)
+                return process
+            except BaseException:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+                raise
 
     def identity(self):
         return fingerprint(self.directory)
@@ -419,20 +393,26 @@ class TartVM:
         return name
 
     def create(self):
-        require_native_tart(self.host["tart"])
-        if self.directory.exists() or self.directory.is_symlink():
-            raise RuntimeError("Clone destination already exists")
-        image = validate_tart_source(self.profile)
-        if self.prepared_base is not None:
-            image = self._verify_prepared_base()
-        existing = self.inventory()
-        if any(vm["Running"] for vm in existing):
-            raise RuntimeError("An existing VM is running in this storage; leave it to its owner")
+        if self._native_runtime:
+            # The native admission runs before the clone-intent checkpoint.
+            validate_tart_source(self.profile)
+            plan = self._native_prepare("prepare-clone")
+            image, version = plan["image"], plan["version"]
+        else:
+            require_native_tart(self.host["tart"])
+            if self.directory.exists() or self.directory.is_symlink():
+                raise RuntimeError("Clone destination already exists")
+            image = validate_tart_source(self.profile)
+            if self.prepared_base is not None:
+                image = self._verify_prepared_base()
+            if any(vm["Running"] for vm in self.inventory()):
+                raise RuntimeError(
+                    "An existing VM is running in this storage; leave it to its owner"
+                )
+            version = self.run("--version", capture_output=True, text=True).stdout.strip()
         if self.prepared_base is not None:
             self.receipt["cloneSource"] = self.prepared_base
-        self.receipt["tartVersion"] = self.run(
-            "--version", capture_output=True, text=True
-        ).stdout.strip()
+        self.receipt["tartVersion"] = version
         # Unknown/partial clone outcomes remain recorded, never guessed away.
         self.receipt["cloneAttempted"] = True
         self.save()
@@ -446,7 +426,8 @@ class TartVM:
         )
         self.receipt["vmIdentity"] = self.identity()
         self.save()
-        self.verify()
+        if not self._native_runtime:
+            self.verify()
         self.run(
             "set",
             self.name,
@@ -459,14 +440,18 @@ class TartVM:
         )
 
     def _execution_arguments(self, command, *, input_required=False):
-        self.verify()
+        if not self._native_runtime:
+            self.verify()
         if not self.is_running():
             raise RuntimeError("Owned Tart process is not running; refusing to execute")
         process = self.receipt.get("vmProcess", {})
         if (
             process.get("pid") != self.process.pid
             or not process.get("identity")
-            or self.runtime.identity(process["pid"]) != process["identity"]
+            or (
+                not self._native_runtime
+                and self.runtime.identity(process["pid"]) != process["identity"]
+            )
         ):
             raise RuntimeError("VM process ownership changed; refusing to execute")
         if self._ethernet is not None:
@@ -489,7 +474,8 @@ class TartVM:
     @contextmanager
     def execute_stream(self, *command, timeout=DEFAULT_COMMAND_TIMEOUT, stderr=subprocess.DEVNULL):
         """Expose binary stdout and its remaining deadline, then require successful exit."""
-        argv = self.command(*self._execution_arguments(command))
+        arguments = self._execution_arguments(command)
+        argv = self.command(*arguments)
         deadline = self.runtime.monotonic() + timeout
 
         def remaining():
@@ -498,8 +484,8 @@ class TartVM:
                 raise subprocess.TimeoutExpired(argv, timeout)
             return seconds
 
-        with self.runtime.popen(
-            argv, env=self.env, stdout=subprocess.PIPE, stderr=stderr
+        with self.popen_owned(
+            *arguments, env=self.env, stdout=subprocess.PIPE, stderr=stderr
         ) as process:
             try:
                 yield process, remaining
@@ -522,22 +508,25 @@ class TartVM:
             self._offline_supported = True
 
     def start(self, *, guest_offline=False, source_share=None):
-        require_native_tart(self.host["tart"])
-        self.verify()
+        if self._native_runtime:
+            argv = self.command(*self._native_prepare("prepare-start", source_share=source_share))
+        else:
+            require_native_tart(self.host["tart"])
+            self.verify()
+            argv = self.command(
+                "run",
+                self.name,
+                "--no-graphics",
+                "--no-audio",
+                "--no-clipboard",
+                "--no-usb-accessories",
+            )
+            if source_share is not None:
+                source_share = Path(source_share)
+                _empty_source_share(source_share)
+                argv.append(f"--dir={TART_SOURCE_SHARE}:{source_share}:ro")
         self.verified_prepared_manifest_sha256 = None
         self.receipt.pop("preparedManifestSHA256", None)
-        argv = self.command(
-            "run",
-            self.name,
-            "--no-graphics",
-            "--no-audio",
-            "--no-clipboard",
-            "--no-usb-accessories",
-        )
-        if source_share is not None:
-            source_share = Path(source_share)
-            _empty_source_share(source_share)
-            argv.append(f"--dir={TART_SOURCE_SHARE}:{source_share}:ro")
         options = dict(env=self.env, stdout=self.log, stderr=self.log)
         sink = None
         if guest_offline:
@@ -548,7 +537,9 @@ class TartVM:
             argv.append(f"--net-fd={sink.fd}")
             options["pass_fds"] = (sink.fd,)
         try:
-            self.process = self.runtime.popen(argv, **options)
+            # The native admission pipe closes on exec, so Popen still represents the
+            # actual Tart process when its identity is recorded.
+            self.process = self.popen_owned(*argv[1:], **options)
             self.receipt["vmProcess"] = {
                 "pid": self.process.pid,
                 "identity": self.runtime.identity(self.process.pid),
@@ -646,12 +637,13 @@ class TartVM:
         self.verify()
         if self._listed_running() or self.is_running():
             process = self.receipt.get("vmProcess", {})
-            if (
-                not process.get("identity")
-                or self.runtime.identity(process["pid"]) != process["identity"]
-            ):
-                raise RuntimeError("VM process ownership changed; refusing to stop it")
-            self.verify()
+            if not self._native_runtime:
+                if (
+                    not process.get("identity")
+                    or self.runtime.identity(process["pid"]) != process["identity"]
+                ):
+                    raise RuntimeError("VM process ownership changed; refusing to stop it")
+                self.verify()
             self.run(
                 "stop", self.name, "--timeout", "30", timeout=45, stdout=self.log, stderr=self.log
             )
@@ -743,7 +735,8 @@ class TartVM:
                 raise RuntimeError("Partial clone needs inspection; identity was never verified")
         elif self.directory.exists() or self.directory.is_symlink():
             self.stop()
-            self.verify()
+            if not self._native_runtime:
+                self.verify()
             self.run("delete", self.name, stdout=self.log, stderr=self.log)
         else:
             process = self.receipt.get("vmProcess", {})

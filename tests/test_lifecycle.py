@@ -15,7 +15,9 @@ from unittest.mock import Mock, patch
 
 from tests._parallels_fixtures import windows_source_helper_fixture
 from tests._receipt_fixture import allow_non_macos_tart_helper, hosted_source_zip, receipt_binary
+from tests.test_github import fake_github
 from vm_runner.__main__ import launch_agent
+from vm_runner.archive_tool import _ArchiveTool
 from vm_runner.config import load, match_profile, run_label
 from vm_runner.controller import (
     archive,
@@ -32,7 +34,15 @@ from vm_runner.controller import (
 from vm_runner.github import GitHub, GitHubError, GitHubPaginationChanged
 from vm_runner.parallels import Parallels, WindowsRunner
 from vm_runner.sources import prepared
-from vm_runner.state import ExecutionInterrupted, Lease, LeaseBusy, interruptible, phase, write_json
+from vm_runner.state import (
+    ExecutionInterrupted,
+    Lease,
+    LeaseBusy,
+    _state_journal,
+    interruptible,
+    phase,
+    write_json,
+)
 from vm_runner.tart import Tart
 from vm_runner.vm import StorageUnavailable, TartExecutableError
 
@@ -51,35 +61,38 @@ class LifecycleTests(unittest.TestCase):
         self.tart.chmod(0o700)
         self.config["host"]["tart"] = str(self.tart)
 
-    def corrupt_runner_cache(self, content):
+    def corrupt_runner_cache(self, content, platform="windows"):
         digest = hashlib.sha256(content).hexdigest()
-        self.config["runner"]["windows"]["sha256"] = digest
-        path = self.root / "state" / "downloads" / (digest + ".zip")
-        path.parent.mkdir(parents=True)
+        self.config["runner"][platform]["sha256"] = digest
+        suffix = ".zip" if platform == "windows" else ".tar.gz"
+        path = self.root / "state" / "downloads" / (digest + suffix)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"corrupt cache")
         return path
 
     @contextmanager
-    def runner_archive_fixture(self, config, platform):
+    def runner_archive_fixture(self, config, platform, **options):
         with tempfile.TemporaryFile() as stream:
             info = os.fstat(stream.fileno())
             yield stream, config["runner"][platform]["sha256"], (info.st_size, info.st_mtime_ns)
 
     def test_corrupt_runner_cache_is_replaced_by_the_verified_download(self):
         content = b"pinned runner archive"
-        path = self.corrupt_runner_cache(content)
-        with patch(
-            "vm_runner.controller.urllib.request.urlopen", return_value=io.BytesIO(content)
-        ) as fetch:
-            for _ in range(2):
-                with archive(self.config, "windows") as (stream, digest, _):
-                    self.assertEqual(digest, hashlib.sha256(content).hexdigest())
-                    self.assertEqual(stream.tell(), 0)
-                    self.assertEqual(stream.read(), content)
-                    self.assertEqual(path.read_bytes(), content)
-                self.assertTrue(stream.closed)
-        fetch.assert_called_once()
-        self.assertEqual(list(path.parent.iterdir()), [path])
+        for platform in ("windows", "macos"):
+            with self.subTest(platform=platform):
+                path = self.corrupt_runner_cache(content, platform)
+                with patch(
+                    "vm_runner.controller.urllib.request.urlopen", return_value=io.BytesIO(content)
+                ) as fetch:
+                    for _ in range(2):
+                        with archive(self.config, platform) as (stream, digest, _):
+                            self.assertEqual(digest, hashlib.sha256(content).hexdigest())
+                            self.assertEqual(stream.tell(), 0)
+                            self.assertEqual(stream.read(), content)
+                            self.assertEqual(path.read_bytes(), content)
+                        self.assertTrue(stream.closed)
+                fetch.assert_called_once()
+                self.assertEqual(list(path.parent.glob(".runner-*")), [])
 
     def test_verified_open_runner_archive_survives_path_replacement(self):
         content = b"pinned runner archive"
@@ -123,12 +136,34 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"corrupt cache")
                 self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_runner_download_rejects_replaced_staging_file_before_publication(self):
+        content = b"pinned runner archive"
+        path = self.corrupt_runner_cache(content)
+        run = _ArchiveTool.run
+
+        def substitute(companion, arguments, **options):
+            if arguments[:2] == ["--runner-archive-v1", "publish"]:
+                staged = Path(arguments[3])
+                replacement = staged.with_name("replacement")
+                replacement.write_bytes(content)
+                replacement.replace(staged)
+            return run(companion, arguments, **options)
+
+        with (
+            patch("vm_runner.controller.urllib.request.urlopen", return_value=io.BytesIO(content)),
+            patch.object(_ArchiveTool, "run", substitute),
+            self.assertRaisesRegex(ValueError, "changed before publication"),
+            archive(self.config, "windows"),
+        ):
+            self.fail("Replaced runner archive reached the worker")
+        self.assertEqual(path.read_bytes(), b"corrupt cache")
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_job_receipt_and_ancestors_are_synced_before_constructing_the_provider(self):
         repository = "example/desktop-app"
         run = {"id": 1, "run_attempt": 1, "head_sha": "a" * 40, "path": "workflow.yml"}
         job = {"id": 2, "labels": []}
         github = Mock(request=Mock(return_value={"status": "completed"}))
-        fsync = os.fsync
 
         def probe_profile():
             return probe(self.config, "macos-26")
@@ -143,26 +178,20 @@ class LifecycleTests(unittest.TestCase):
                     self.config["host"]["state"] = str(state)
                     synced = []
 
-                    def record_sync(descriptor):
-                        entry = os.fstat(descriptor)
-                        if checkpoint_fails and os.path.samestat(entry, (state / "jobs").stat()):
+                    def record_checkpoint(operation, path, **options):
+                        if checkpoint_fails and operation == "sync-parents":
                             raise OSError("Could not persist the job directory entry")
-                        fsync(descriptor)
-                        synced.append((entry.st_dev, entry.st_ino))
+                        _state_journal(operation, path, **options)
+                        synced.append((operation, Path(path)))
 
                     def provider(host, profile, receipt, save, log):
                         path = state / "jobs" / receipt["name"] / "receipt.json"
                         self.assertEqual(json.loads(path.read_text()), receipt)
-                        entries = (
-                            item.stat() for item in (*path.parent.parents, path, path.parent)
-                        )
-                        self.assertEqual(
-                            synced, [(entry.st_dev, entry.st_ino) for entry in entries]
-                        )
+                        self.assertEqual(synced, [("sync-parents", path.parent), ("write", path)])
                         return Mock(info=Mock(return_value={}))
 
                     with (
-                        patch("vm_runner.state.os.fsync", side_effect=record_sync),
+                        patch("vm_runner.state._state_journal", side_effect=record_checkpoint),
                         patch("vm_runner.controller.virtual_machine", side_effect=provider) as vm,
                     ):
                         if checkpoint_fails:
@@ -238,7 +267,7 @@ class LifecycleTests(unittest.TestCase):
         environment = plistlib.loads(data)["EnvironmentVariables"]
         self.assertEqual({k: v for k, v in environment.items() if k != "PATH"}, paths)
         with (
-            patch.dict(os.environ, {}, clear=True),
+            patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}, clear=True),
             self.assertRaisesRegex(ValueError, "TART_HOME"),
         ):
             load(config_path)
@@ -331,7 +360,7 @@ macAddress = "00:00:00:00:00:01"
         error = GitHubPaginationChanged("repos/example/desktop-app/actions/runs", 1, "truncated")
         with (
             patch("vm_runner.controller.GitHub") as github,
-            patch("vm_runner.controller.match_profile", return_value="macos-26") as match,
+            patch("vm_runner.controller.match_profiles", return_value=["macos-26"]) as match,
             patch("vm_runner.controller.recover"),
             patch("vm_runner.controller.sys.stderr"),
             patch("vm_runner.controller.time.sleep") as sleep,
@@ -443,8 +472,8 @@ macAddress = "00:00:00:00:00:01"
         github.queued.return_value = jobs
         with (
             patch(
-                "vm_runner.controller.match_profile",
-                side_effect=["macos-26", "macos-27", "windows-11"],
+                "vm_runner.controller.match_profiles",
+                return_value=["macos-26", "macos-27", "windows-11"],
             ),
             patch(
                 "vm_runner.controller.require_tart_volume",
@@ -466,8 +495,8 @@ macAddress = "00:00:00:00:00:01"
         github.queued.return_value = jobs
         with (
             patch(
-                "vm_runner.controller.match_profile",
-                side_effect=["macos-26", "macos-27", "windows-11"],
+                "vm_runner.controller.match_profiles",
+                return_value=["macos-26", "macos-27", "windows-11"],
             ),
             patch("sys.stderr") as errors,
         ):
@@ -488,7 +517,7 @@ macAddress = "00:00:00:00:00:01"
         github = Mock()
         github.queued.return_value = [("example/desktop-app", {}, {})]
         with (
-            patch("vm_runner.controller.match_profile", return_value="windows-11"),
+            patch("vm_runner.controller.match_profiles", return_value=["windows-11"]),
             patch(
                 "vm_runner.controller.require_external_storage", side_effect=StorageUnavailable
             ) as volume,
@@ -553,34 +582,24 @@ macAddress = "00:00:00:00:00:01"
         self.assertEqual([step["status"] for step in receipt["timings"]], ["completed", "failed"])
         self.assertTrue(all(step["seconds"] >= 0 for step in receipt["timings"]))
 
-    def test_receipt_replace_failure_keeps_previous_bytes_and_removes_unpublished_file(self):
+    def test_receipt_replace_failure_keeps_previous_name_and_removes_unpublished_file(self):
         path = self.root / "receipt.json"
-        original = b'{"state":"running"}\n'
-        path.write_bytes(original)
+        path.mkdir()
+        original = path / "prior"
+        original.write_bytes(b"existing")
         before = set(self.root.iterdir())
-
-        with (
-            patch("vm_runner.state.os.replace", side_effect=OSError("replacement blocked")),
-            self.assertRaisesRegex(OSError, "replacement blocked"),
-        ):
+        with self.assertRaises(OSError):
             write_json(path, {"state": "finished"})
-
-        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(original.read_bytes(), b"existing")
         self.assertEqual(set(self.root.iterdir()), before)
 
-    def test_receipt_directory_sync_failure_preserves_the_published_receipt(self):
+    def test_checkpoint_replaces_its_private_receipt_without_leaving_staging(self):
         path = self.root / "receipt.json"
         write_json(path, {"state": "running"})
         before = set(self.root.iterdir())
-
-        with (
-            patch("vm_runner.state.sync_directory", side_effect=OSError("sync blocked")) as sync,
-            self.assertRaisesRegex(OSError, "sync blocked"),
-        ):
-            write_json(path, {"state": "finished"})
-
-        sync.assert_called_once_with(path.parent)
+        write_json(path, {"state": "finished"})
         self.assertEqual(json.loads(path.read_bytes()), {"state": "finished"})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(set(self.root.iterdir()), before)
 
     def test_waiting_for_local_execution_does_not_repeat_discovery(self):
@@ -599,7 +618,7 @@ macAddress = "00:00:00:00:00:01"
         with (
             patch("vm_runner.controller.Lease", side_effect=lease),
             patch("vm_runner.controller.GitHub") as github,
-            patch("vm_runner.controller.match_profile", return_value="macos-26"),
+            patch("vm_runner.controller.match_profiles", return_value=["macos-26"]),
             patch("vm_runner.controller.recover"),
             patch("vm_runner.controller.time.sleep"),
             patch(
@@ -1080,9 +1099,10 @@ macAddress = "00:00:00:00:00:01"
         result = subprocess.CompletedProcess(
             [], 1, '{"encoded_jit_config":"secret"}', "HTTP 500 secret"
         )
-        with patch("vm_runner.github.subprocess.run", return_value=result):
-            with self.assertRaises(RuntimeError) as raised:
-                GitHub().jit("test/repo", "name", ["self-hosted"])
+        github = fake_github(self)
+        github.request.return_value = result
+        with self.assertRaises(RuntimeError) as raised:
+            github.jit("test/repo", "name", ["self-hosted"])
         self.assertNotIn("secret", str(raised.exception))
 
     def test_service_uses_explicit_paths_without_embedding_ambient_credentials(self):
@@ -1111,7 +1131,7 @@ macAddress = "00:00:00:00:00:01"
         )
 
     def test_deregister_refuses_a_changed_runner_identity(self):
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(return_value={"id": 7, "name": "someone-else"})
         with self.assertRaisesRegex(RuntimeError, "identity changed"):
             github.remove("test/repo", "owned", 7)
@@ -1119,7 +1139,7 @@ macAddress = "00:00:00:00:00:01"
 
     def test_recovery_never_cancels_a_new_attempt_or_another_runner(self):
         receipt = {"repository": "test/repo", "runID": 1, "attempt": 1, "jobID": 2, "runnerID": 3}
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(
             side_effect=[
                 {"status": "in_progress", "runner_id": 3},
@@ -1209,11 +1229,12 @@ macAddress = "00:00:00:00:00:01"
         result = subprocess.CompletedProcess(
             [], 1, "private response", f"HTTP {status} private token"
         )
-        with patch("vm_runner.github.subprocess.run", return_value=result):
-            try:
-                GitHub().request(f"repos/test/repo/actions/runs/1/{action}", "POST")
-            except RuntimeError as error:
-                conflict = error
+        transport = fake_github(self)
+        transport.request.return_value = result
+        try:
+            GitHub.request(transport, f"repos/test/repo/actions/runs/1/{action}", "POST")
+        except RuntimeError as error:
+            conflict = error
         job = {"status": "in_progress", "runner_id": 3, "run_id": 1, "run_attempt": 1}
         run = {"status": "in_progress", "run_attempt": 1}
         replies = [job, run]
@@ -1418,7 +1439,7 @@ macAddress = "00:00:00:00:00:01"
 
     def test_unprovisioned_repository_is_not_polled_or_registered(self):
         self.config["repositories"] = {"test/repo": {"enabled": False, "id": 7, "workflows": []}}
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock()
         self.assertEqual(list(github.queued(self.config)), [])
         github.request.assert_not_called()
@@ -1452,13 +1473,13 @@ macAddress = "00:00:00:00:00:01"
                 return {"workflow_runs": runs, "total_count": len(runs)}
             return {"jobs": [job], "total_count": 1}
 
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(side_effect=reply)
         self.assertEqual(list(github.queued(self.config)), [("test/repo", run, job)])
 
     def test_stalled_cancellation_only_forces_the_same_attempt_after_guest_cleanup(self):
         receipt = {"repository": "test/repo", "runID": 1, "attempt": 1, "jobID": 2, "runnerID": 3}
-        github = GitHub()
+        github = fake_github(self)
         replies = (
             [
                 {"status": "in_progress", "runner_id": 3},
@@ -1490,7 +1511,7 @@ macAddress = "00:00:00:00:00:01"
         )
 
     def test_busy_runner_deregistration_waits_for_the_terminal_server_state(self):
-        github = GitHub()
+        github = fake_github(self)
         github.request = Mock(
             side_effect=[
                 {"id": 3, "name": "owned", "busy": True},
@@ -1498,8 +1519,7 @@ macAddress = "00:00:00:00:00:01"
                 None,
             ]
         )
-        with patch("vm_runner.github.time.sleep"):
-            github.remove("test/repo", "owned", 3)
+        github.remove("test/repo", "owned", 3)
         self.assertEqual(
             github.request.call_args.args[:2], ("repos/test/repo/actions/runners/3", "DELETE")
         )
@@ -1507,18 +1527,16 @@ macAddress = "00:00:00:00:00:01"
     def test_transient_reads_retry_but_registration_never_duplicates_a_mutation(self):
         unavailable = subprocess.CompletedProcess([], 1, "sensitive", "HTTP 503 sensitive")
         healthy = subprocess.CompletedProcess([], 0, '{"status":"in_progress"}', "")
-        with (
-            patch("vm_runner.github.subprocess.run", side_effect=[unavailable, healthy]) as run,
-            patch("vm_runner.github.time.sleep"),
-        ):
-            self.assertEqual(
-                GitHub().request("repos/test/repo/actions/jobs/1")["status"], "in_progress"
-            )
-            self.assertEqual(run.call_count, 2)
-        with patch("vm_runner.github.subprocess.run", return_value=unavailable) as run:
-            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
-                GitHub().jit("test/repo", "owned", ["self-hosted"])
-            self.assertEqual(run.call_count, 1)
+        github = fake_github(self)
+        github.request.side_effect = [unavailable, healthy]
+        self.assertEqual(
+            GitHub.request(github, "repos/test/repo/actions/jobs/1")["status"], "in_progress"
+        )
+        self.assertEqual(github.request.call_count, 2)
+        github.request = Mock(return_value=unavailable)
+        with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+            github.jit("test/repo", "owned", ["self-hosted"])
+        self.assertEqual(github.request.call_count, 1)
 
     def test_artifact_failure_preserves_the_terminal_github_conclusion_and_cleans_up(self):
         args, vm, _, github, _, _ = self.runner_fixture(guest=True)
@@ -1588,6 +1606,9 @@ macAddress = "00:00:00:00:00:01"
         events = []
         vm.cleanup.side_effect = lambda: events.append("vm-stop-restore")
         if guest:
+            self.config["host"].update(
+                windows_source_helper_fixture(self.root / "vm-runner-source-pack.exe")
+            )
             process = WindowsRunner(vm, {}, Mock())
             process.poll = Mock(return_value=0)
             process.wait = Mock(return_value=0)
@@ -1634,8 +1655,8 @@ macAddress = "00:00:00:00:00:01"
         streams = []
 
         @contextmanager
-        def captured_archive(config, platform):
-            with archive(config, platform) as observed:
+        def captured_archive(config, platform, **options):
+            with archive(config, platform, **options) as observed:
                 streams.append(observed[0])
                 yield observed
 
@@ -1714,7 +1735,7 @@ macAddress = "00:00:00:00:00:01"
         self.assertNotIn("workerClient", receipt)
         self.assertEqual(events, ["logs", "vm-stop-restore", "unregister"])
         process.poll.assert_called_once_with(deadline=120)
-        vm.install_windows_helper.assert_not_called()
+        vm.install_windows_helper.assert_called_once()
         vm.launch_runner.assert_called_once()
 
     def test_guest_exit_timeout_refuses_artifacts_after_github_success(self):
@@ -1861,10 +1882,20 @@ macAddress = "00:00:00:00:00:01"
             directory = run_job(*args)
 
         self.assertEqual(
-            [call.args[0][1] for call in run.call_args_list],
+            [
+                call.args[0][1]
+                for call in run.call_args_list
+                if call.args[0][1] != "--state-journal-v1"
+            ],
             [
                 "--tart-extractor-protocol",
+                "--tart-host-v1",
+                "--github-policy-v1",
+                "--validate-source-manifest-v1",
                 "--capture-file-v1",
+                "--tart-host-v1",
+                "--runner-archive-v1",
+                "--github-policy-v1",
                 "--archive-tart-artifacts-v2",
                 "--publish-tart-collection-v1",
             ],

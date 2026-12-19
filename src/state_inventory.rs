@@ -8,9 +8,11 @@ use serde::Serialize;
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
+
+mod diagnostic;
 
 const ACTIVE: &str = "active-lease.json";
 const ACTIONS: &str = "receipt.json";
@@ -236,7 +238,9 @@ fn reply(output: &mut impl Write, value: impl Serialize) -> Check<()> {
 fn scan(
     configured: &Path,
     selection: Selection,
-    mut input: impl Read,
+    host: Option<&diagnostic::Fields>,
+    mut diagnosis: Option<(&diagnostic::Request, &mut diagnostic::Observation)>,
+    mut input: impl BufRead,
     mut output: impl Write,
 ) -> Check<()> {
     let ordinary = "Expected an absolute, ordinary local host state directory";
@@ -268,7 +272,9 @@ fn scan(
         return Err("Recover the legacy local job with its previous VM Runner version".into());
     }
 
-    reply(&mut output, path.join("jobs").as_os_str().as_bytes())?;
+    if diagnosis.is_none() {
+        reply(&mut output, path.join("jobs").as_os_str().as_bytes())?;
+    }
     match directory_at(state, OsStr::new("jobs")) {
         Ok(jobs) => {
             let before = fstat(&jobs)?;
@@ -276,39 +282,72 @@ fn scan(
             for name in job_names(&jobs, selection)? {
                 let job = match read_job(&jobs, &name, selection) {
                     Ok(job) => job,
-                    Err(_) if selection.diagnostic() => {
-                        reply(&mut output, None::<Value>)?;
-                        continue;
+                    Err(error) => {
+                        if let Some((_, observed)) = diagnosis.as_mut() {
+                            observed.uncertain = true;
+                            continue;
+                        }
+                        return Err(error);
                     }
-                    Err(error) => return Err(error),
                 };
+                if let Some((request, observed)) = diagnosis.as_mut() {
+                    let mut row = diagnostic::Observation::default();
+                    let result = if let Some(receipt) = job.receipt.as_ref() {
+                        row.record(receipt.name, receipt.filename, &receipt.body, request)
+                    } else {
+                        Ok(())
+                    };
+                    if result.is_err() || job.verify(&jobs, &name).is_err() {
+                        observed.uncertain = true;
+                    } else {
+                        observed.append(row);
+                    }
+                    continue;
+                }
                 let receipt_to_send = job.receipt.as_ref().filter(|receipt| {
                     !matches!(selection, Selection::Actions) || !receipt.is_finished_action()
                 });
                 if let Some(receipt) = receipt_to_send {
-                    reply(
-                        &mut output,
-                        (receipt.name, receipt.filename, receipt.body.len()),
-                    )?;
-                    output.write_all(&receipt.body)?;
+                    let body = &receipt.body;
+                    reply(&mut output, (receipt.name, receipt.filename, body.len()))?;
+                    output.write_all(body)?;
                     output.flush()?;
-                    // Let the caller decode its existing receipt format before checking stability.
-                    let mut acknowledgement = [0];
-                    input.read_exact(&mut acknowledgement)?;
-                    if acknowledgement != *b"\n" {
-                        return Err("Invalid job receipt acknowledgement".into());
+                    // Let recovery decode the existing receipt format before checking stability.
+                    // Local recovery sends only the canonical fields, keeping historic opaque
+                    // data and Python's legacy JSON decoding out of the native validator.
+                    if matches!(selection, Selection::Local(_)) {
+                        let mut identity = Vec::new();
+                        input.read_until(b'\n', &mut identity)?;
+                        let valid = (|| {
+                            if !identity.ends_with(b"\n") {
+                                return Err("Invalid job receipt acknowledgement".into());
+                            }
+                            let fields = diagnostic::document(&identity)?;
+                            diagnostic::validate_local(
+                                receipt.name,
+                                &fields,
+                                host.ok_or("Missing local host settings")?,
+                            )
+                        })();
+                        if let Err(error) = valid {
+                            reply(&mut output, false)?;
+                            output.flush()?;
+                            return Err(error);
+                        }
+                    } else {
+                        let mut acknowledgement = [0];
+                        input.read_exact(&mut acknowledgement)?;
+                        if acknowledgement != *b"\n" {
+                            return Err("Invalid job receipt acknowledgement".into());
+                        }
                     }
                 }
                 let stable = job.verify(&jobs, &name);
                 if receipt_to_send.is_some() {
                     reply(&mut output, stable.is_ok())?;
                     output.flush()?;
-                } else if selection.diagnostic() && stable.is_err() {
-                    reply(&mut output, None::<Value>)?;
                 }
-                if !selection.diagnostic() {
-                    stable?;
-                }
+                stable?;
             }
             verify_version(&before, &fstat(&jobs)?, CHANGED_DIRECTORY)?;
             directory_identity(&before, &child(state, "jobs")?)?;
@@ -330,10 +369,11 @@ fn scan(
 
 pub(crate) fn command(
     arguments: impl Iterator<Item = OsString>,
-    input: impl Read,
+    input: impl BufRead,
     output: impl Write,
 ) -> Check<()> {
-    const USAGE: &str = "Expected --read-job-inventory-v1 STATE (actions | local [MAXIMUM_BYTES] | diagnostic MAXIMUM_JOBS MAXIMUM_BYTES)";
+    const USAGE: &str =
+        "Expected --read-job-inventory-v1 STATE (actions | local [MAXIMUM_BYTES] HOST_JSON)";
     let args: Vec<_> = arguments.collect();
     let [state, kind, bounds @ ..] = args.as_slice() else {
         return Err(USAGE.into());
@@ -343,17 +383,55 @@ pub(crate) fn command(
             .and_then(|value| value.parse().ok())
             .ok_or_else(|| USAGE.into())
     };
+    let mut host_settings = None;
     let selection = match (kind.to_str(), bounds) {
         (Some("actions"), []) => Selection::Actions,
-        (Some("local"), []) => Selection::Local(None),
-        (Some("local"), [bytes]) => Selection::Local(Some(number(bytes)?)),
-        (Some("diagnostic"), [jobs, bytes]) => Selection::Diagnostic {
-            maximum_jobs: usize::try_from(number(jobs)?)?,
-            maximum_bytes: number(bytes)?,
-        },
+        (Some("local"), [host]) => {
+            host_settings = Some(serde_json::from_str(host.to_str().ok_or(USAGE)?)?);
+            Selection::Local(None)
+        }
+        (Some("local"), [bytes, host]) => {
+            host_settings = Some(serde_json::from_str(host.to_str().ok_or(USAGE)?)?);
+            Selection::Local(Some(number(bytes)?))
+        }
         _ => return Err(USAGE.into()),
     };
-    scan(Path::new(state), selection, input, output)
+    scan(
+        Path::new(state),
+        selection,
+        host_settings.as_ref(),
+        None,
+        input,
+        output,
+    )
+}
+
+pub(crate) fn observe(input: impl Read, output: impl Write) -> Check<()> {
+    let request: diagnostic::Request = serde_json::from_reader(input)?;
+    let mut observed = diagnostic::Observation::default();
+    let selection = Selection::Diagnostic {
+        maximum_jobs: request.maximum_jobs,
+        maximum_bytes: request.maximum_bytes,
+    };
+    let result = request.state().and_then(|state| {
+        scan(
+            Path::new(&state),
+            selection,
+            None,
+            Some((&request, &mut observed)),
+            std::io::empty(),
+            std::io::sink(),
+        )
+    });
+    observed.uncertain |= result.is_err();
+    serde_json::to_writer(
+        output,
+        &serde_json::json!({
+            "protocol": crate::HOST_ARCHIVE_PROTOCOL,
+            "report": observed.report(),
+        }),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -411,6 +489,8 @@ mod tests {
         let error = scan(
             state.path(),
             Selection::Actions,
+            None,
+            None,
             &b"\n"[..],
             &mut destination,
         )
@@ -426,7 +506,15 @@ mod tests {
         fs::create_dir_all(&job).unwrap();
         private_write(&job.join(ACTIONS), b"{}\n");
 
-        let error = scan(state.path(), Selection::Actions, io::empty(), io::sink()).unwrap_err();
+        let error = scan(
+            state.path(),
+            Selection::Actions,
+            None,
+            None,
+            io::empty(),
+            io::sink(),
+        )
+        .unwrap_err();
         assert_eq!(
             error.downcast::<io::Error>().unwrap().kind(),
             io::ErrorKind::UnexpectedEof
@@ -445,7 +533,15 @@ mod tests {
         );
 
         let mut output = Vec::new();
-        scan(state.path(), Selection::Actions, io::empty(), &mut output).unwrap();
+        scan(
+            state.path(),
+            Selection::Actions,
+            None,
+            None,
+            io::empty(),
+            &mut output,
+        )
+        .unwrap();
 
         let mut expected = Vec::new();
         let jobs = jobs.canonicalize().unwrap();

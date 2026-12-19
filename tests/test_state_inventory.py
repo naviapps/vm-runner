@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -7,7 +8,7 @@ from unittest.mock import call, patch
 
 from tests._receipt_fixture import receipt_binary
 from vm_runner import state as job_state
-from vm_runner.state import unfinished_action_receipts, write_json
+from vm_runner.state import unfinished_action_receipts, unfinished_local_receipts, write_json
 
 
 class ActionInventoryTests(unittest.TestCase):
@@ -58,7 +59,7 @@ class ActionInventoryTests(unittest.TestCase):
         self.assertEqual(rows[0][1]["cleanupErrors"], errors)
         self.assertEqual(
             decode.call_args_list,
-            [call(path, path.read_bytes(), diagnostic=False) for path in (first, last)],
+            [call(path, path.read_bytes()) for path in (first, last)],
         )
 
     def test_utf16_finished_receipt_keeps_python_json_compatibility(self):
@@ -69,7 +70,39 @@ class ActionInventoryTests(unittest.TestCase):
             job_state, "_decode_job_receipt", wraps=job_state._decode_job_receipt
         ) as decode:
             self.assertEqual(unfinished_action_receipts(self.root), [])
-        decode.assert_called_once_with(path, data, diagnostic=False)
+        decode.assert_called_once_with(path, data)
+
+    def test_local_identity_validation_keeps_opaque_legacy_receipt_fields(self):
+        lease = "00000000-0000-4000-8000-000000000001"
+        name = "workspace-" + lease
+        directory = self.root / "jobs" / name
+        directory.mkdir(mode=0o700, parents=True)
+        path = directory / job_state.ACTIVE_LOCAL_RECEIPT
+        host = {"state": str(self.root), "tart_home": "/fixture/tart-home", "tart": "/fixture/tart"}
+        data = json.dumps(
+            {
+                "schema": 1,
+                "name": name,
+                "lease": lease,
+                "backend": "tart",
+                "host": host,
+                "vmName": name,
+                "vmProfile": {"provider": "tart", "legacyValue": float("nan")},
+                "owner": {"pid": 7, "identity": "fixture", "legacyValue": float("nan")},
+                "state": "running",
+                "context": {"integer": 2**128, "legacyValue": float("nan")},
+            }
+        ).encode("utf-16")
+        path.write_bytes(data)
+        path.chmod(0o600)
+
+        [(found, receipt)] = unfinished_local_receipts(host)
+        self.assertEqual(found, path)
+        self.assertEqual(receipt["context"]["integer"], 2**128)
+        self.assertTrue(math.isnan(receipt["context"]["legacyValue"]))
+        self.assertTrue(math.isnan(receipt["vmProfile"]["legacyValue"]))
+        self.assertTrue(math.isnan(receipt["owner"]["legacyValue"]))
+        self.assertEqual(path.read_bytes(), data)
 
     def test_invalid_later_job_prevents_any_partial_recovery(self):
         for kind in ("symlink", "hardlink", "linked-job", "corrupt", "wrong-name"):

@@ -635,6 +635,8 @@ class LocalTests(unittest.TestCase):
 
         def substitute(companion, arguments, **options):
             result = run(companion, arguments, **options)
+            if arguments[0] != "--stage-tart-source-v1":
+                return result
             staged = arguments[2]
             replacement = staged.with_name("replacement")
             replacement.write_bytes(b"sealed source")
@@ -925,7 +927,16 @@ class LocalTests(unittest.TestCase):
         (artifacts / "report").write_bytes(b"ordinary report")
         (artifacts / "a\\b").write_bytes(b"unverifiable sibling")
         self.output = subprocess.check_output(
-            ["/usr/bin/tar", "-cf", "-", "--no-mac-metadata", "-C", str(self.root), "artifacts"]
+            [
+                "/usr/bin/tar",
+                "-cf",
+                "-",
+                "--no-mac-metadata",
+                "--no-xattrs",
+                "-C",
+                str(self.root),
+                "artifacts",
+            ]
         )
 
         def operation(session):
@@ -1155,11 +1166,15 @@ class LocalTests(unittest.TestCase):
         ):
             self.assertEqual(local.read_tart_source_members(staged), receipt["members"])
         self.assertEqual(
-            [call.args[0][1] for call in spawn.call_args_list],
+            [
+                tuple(call.args[0][1:3]) if call.args[0][1] == "--tart-host-v1" else call.args[0][1]
+                for call in spawn.call_args_list
+            ],
             [
                 "--tart-extractor-protocol",
                 "--stage-tart-source-v1",
-                "--read-tart-source-members-v1",
+                ("--tart-host-v1", "captured-source"),
+                ("--tart-host-v1", "source-members"),
             ],
         )
         with (
@@ -1178,8 +1193,19 @@ class LocalTests(unittest.TestCase):
             self.assertEqual(local.read_tart_source_members(written), receipt["members"])
         self.assertFalse(written.path.parent.exists())
         self.assertEqual(
-            [call.args[0][1] for call in spawn.call_args_list],
-            ["--tart-extractor-protocol", "--write-tart-source-v1"],
+            [
+                tuple(call.args[0][1:3]) if call.args[0][1] == "--tart-host-v1" else call.args[0][1]
+                for call in spawn.call_args_list
+            ],
+            [
+                "--tart-extractor-protocol",
+                "--write-tart-source-v1",
+                ("--tart-host-v1", "captured-source"),
+                ("--tart-host-v1", "open-source"),
+                ("--tart-host-v1", "open-source"),
+                ("--tart-host-v1", "captured-source"),
+                ("--tart-host-v1", "captured-source"),
+            ],
         )
 
     def test_tart_source_writer_only_publishes_a_complete_archive_to_a_new_path(self):
@@ -1206,6 +1232,8 @@ class LocalTests(unittest.TestCase):
 
         def substitute(companion, arguments, **options):
             result = run(companion, arguments, **options)
+            if arguments[0] != "--write-tart-source-v1":
+                return result
             staged = arguments[1]
             replacement = staged.with_name("replacement")
             replacement.write_bytes(staged.read_bytes())
@@ -1229,6 +1257,17 @@ class LocalTests(unittest.TestCase):
             os.utime(source.path, ns=(before.st_atime_ns, before.st_mtime_ns))
             with self.assertRaisesRegex(ValueError, "changed after writing"):
                 local.read_tart_source_members(source)
+
+    def test_staged_tart_archive_rejects_replacement_before_member_read(self):
+        payload = self.root / "payload.tar"
+        payload.write_bytes(archive_bytes())
+        with local.stage_tart_source_archive(payload) as staged:
+            replacement = staged.path.with_name("replacement")
+            replacement.write_bytes(staged.path.read_bytes())
+            replacement.chmod(0o400)
+            replacement.replace(staged.path)
+            with self.assertRaisesRegex(ValueError, "changed after validation"):
+                local.read_tart_source_members(staged)
 
     def test_staged_tart_archive_rejects_the_changed_companion_before_member_read(self):
         payload = self.root / "payload.tar"
@@ -1673,12 +1712,7 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertTrue(self.path.exists())
 
     def observed_owner(self, observed):
-        run = subprocess.run
-
-        def process(command, **options):
-            return observed if command[0] == "/bin/ps" else run(command, **options)
-
-        return patch.object(subprocess, "run", side_effect=process)
+        return patch.object(state, "_native_process_observation", return_value=observed)
 
     def test_digest_owner_requires_exact_or_observably_different_process_identity(self):
         owner = self.receipt["owner"]
@@ -1697,23 +1731,22 @@ class LocalRecoveryTests(unittest.TestCase):
             local.recover_local(self.host)
         publish({"sha256": digest})
         before = self.path.read_bytes()
-        for returncode, stdout, stderr, message in (
-            (0, raw, "", "still alive"),
-            (1, "", "permission denied", "could not be observed"),
+        for observed, message in (
+            ({"status": "identity", "identity": raw}, "still alive"),
+            ({"status": "unobservable"}, "could not be observed"),
         ):
-            observed = subprocess.CompletedProcess(["ps"], returncode, stdout, stderr)
             with (
                 Lease(self.host["state"]),
                 self.observed_owner(observed) as probe,
                 self.assertRaisesRegex(RuntimeError, message),
             ):
                 local.recover_local(self.host)
-            self.assertEqual(probe.call_args.args[0][2], str(owner["pid"]))
+            probe.assert_called_once_with(owner["pid"], True, None)
             self.assertEqual((self.path.read_bytes()), before)
         self.assertFalse(self.factories)
         self.assertFalse(self.events)
 
-        observed = subprocess.CompletedProcess(["ps"], 0, raw + " (reused PID)", "")
+        observed = {"status": "identity", "identity": raw + " (reused PID)"}
         with Lease(self.host["state"]), self.observed_owner(observed):
             local.recover_local(self.host)
         self.assertIn(("delete", self.name), self.events)
@@ -1722,7 +1755,7 @@ class LocalRecoveryTests(unittest.TestCase):
 
     def test_legacy_owner_inspection_failure_preserves_the_active_lease(self):
         before = self.path.read_bytes()
-        observed = subprocess.CompletedProcess(["ps"], 1, "", "permission denied")
+        observed = {"status": "unobservable"}
         with (
             Lease(self.host["state"]),
             self.observed_owner(observed),
@@ -1841,15 +1874,10 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertFalse(pending.exists())
 
     def test_finished_checkpoint_precedes_journal_rename(self):
-        rename = Path.rename
-
-        def fail_active(path, target):
-            if path.name == ACTIVE_LOCAL_RECEIPT:
-                raise OSError("journal rename failed")
-            return rename(path, target)
-
         with (
-            patch.object(Path, "rename", fail_active),
+            patch.object(
+                local, "finalize_local_receipt", side_effect=OSError("journal rename failed")
+            ),
             self.assertRaisesRegex(OSError, "journal rename"),
         ):
             self.recover()

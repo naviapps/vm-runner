@@ -21,16 +21,13 @@ from .guest_environment import (
     windows_tool_path,
 )
 from .job_identity import local_job_lease
-from .state import ExecutionInterrupted, process_identity
+from .state import ExecutionInterrupted, kill_process_group, process_identity
 from .vm import DEFAULT_BOOT_TIMEOUT
 from .windows_guest_files import LEASE_RECORD
 from .windows_runner_guest import (
     LOG_CHUNK,
     LOG_LIMIT,
-    RUNNER_OBSERVED_PHASES,
     RUNNER_OWNER_FIELDS,
-    RUNNER_PROCESS_FIELDS,
-    RUNNER_TERMINAL_PHASES,
     STATUS_BYTES_LIMIT,
 )
 
@@ -44,7 +41,7 @@ STOP_PROBE_SECONDS = 15
 SOURCE_HELPER_LIMIT = 16 * 1024 * 1024
 SOURCE_PACK_HELPER = "vm-runner-source-pack.exe"
 WINDOWS_HELPER_DIRECTORY = ".windows-helper"
-WINDOWS_HELPER_PROTOCOL = 10
+WINDOWS_HELPER_PROTOCOL = 12
 
 
 class WindowsSourceHelperError(ValueError):
@@ -90,7 +87,8 @@ def prepare_windows_source_helper(host, *, companion=None, timeout=30):
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
     ):
         raise WindowsSourceHelperError(
-            "Windows source extraction and artifact collection require host.windows_source_helper "
+            "Windows hosted runner supervision, native commands, source extraction and artifact collection require "
+            "host.windows_source_helper "
             "and host.windows_source_helper_sha256"
         )
     return WindowsSourceHelper(path, digest, companion=companion, timeout=timeout)
@@ -110,32 +108,31 @@ def runner_source():
 
 def validate_machine(profile):
     """Validate an explicitly designated VM before inspecting it through Parallels."""
-    home = profile.get("home")
-    name = profile.get("vm_name")
-    dedicated = profile.get("dedicated", False)
-    if not isinstance(home, str) or "\0" in home or not Path(home).is_absolute():
-        raise ValueError("Designated Windows VM home must be absolute")
-    if type(dedicated) is not bool:
-        raise ValueError("Windows dedicated must be true or false")
-    if (
-        not isinstance(name, str)
-        or not name.strip()
-        or re.search(r"[\x00-\x1f\x7f]", name)
-        or (not name.startswith("vm-runner-") and not dedicated)
-    ):
-        raise ValueError(
-            "Select an explicitly designated CI VM; custom names require dedicated = true"
-        )
-    vm_id, baseline = profile.get("vm_id"), profile.get("baseline")
+    from .config import _policy
+
+    _policy("windows-machine", profile)
+
+
+def _host_policy(action, value, *, deadline=None, protocol_cache=None, invalid=RuntimeError):
+    def timeout():
+        if deadline is None:
+            return 30
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Windows host policy inspection deadline exceeded")
+        return min(30, remaining)
+
     try:
-        if str(uuid.UUID(vm_id)) != vm_id or "{" + str(uuid.UUID(baseline)) + "}" != baseline:
-            raise ValueError("Noncanonical VM or baseline ID")
-    except (ValueError, TypeError, AttributeError) as error:
-        raise ValueError("Explicit designated VM and baseline UUIDs are required") from error
-    windows_profile_environment(profile.get("environment", {}))
-    os_build = profile.get("os_build")
-    if type(os_build) is not int or os_build <= 0:
-        raise ValueError("Windows os_build must be a positive integer")
+        companion = _archive_tool(timeout=timeout(), protocol_cache=protocol_cache)
+        response = companion.run(
+            ["--windows-host-policy-v1"],
+            input=json.dumps([action, value]).encode(),
+            failure="Windows host policy validation failed",
+            timeout=timeout(),
+        )
+        return json.loads(response.stdout)
+    except ValueError as error:
+        raise invalid(str(error)) from None
 
 
 class LaunchUnacknowledged(RuntimeError):
@@ -149,18 +146,32 @@ class WindowsRunner:
     reads of the one launch's nonce, source hash and Windows process identities.
     """
 
-    def __init__(self, vm, record, log):
+    def __init__(self, vm, record, log, *, native_helper=None):
         self.vm, self.record, self.log = vm, record, log
         self.returncode = None
         self.identities = {}
         self.offset = 0
-        self.source = runner_source()
+        self.native_helper = native_helper
+        self.source = runner_source() if native_helper is None else None
         self.state = None
+        self.protocol_cache = set()
 
-    def request(self, action, *, deadline=None, setup="", **values):
-        if hashlib.sha256(self.source).hexdigest() != self.record["sourceSHA256"]:
-            raise RuntimeError("Windows runner supervisor source changed before launch")
-        script = python_stdin_script(self.vm.profile, self.source, isolated=True)
+    def request(self, action, *, deadline=None, **values):
+        if self.native_helper is not None:
+            if self.native_helper[2] != self.record["sourceSHA256"]:
+                raise RuntimeError("Windows runner supervisor helper changed")
+            script = _windows_helper_script(
+                *self.native_helper, _windows_helper_stdin("--hosted-runner-windows-v1")
+            )
+            values["lease"] = self.native_helper[1]
+        else:
+            # A prior controller may still own a Python-supervised Windows job.
+            # Only inspect its original claim and source. Never launch it again.
+            if action == "launch":
+                raise RuntimeError("Windows runner launch requires its native helper")
+            if hashlib.sha256(self.source).hexdigest() != self.record["sourceSHA256"]:
+                raise RuntimeError("Windows runner supervisor source changed before inspection")
+            script = python_stdin_script(self.vm.profile, self.source, isolated=True)
         payload = json.dumps(dict(self.record, action=action, **values)).encode()
         attempts = 1 if action == "launch" else 3
         for attempt in range(attempts):
@@ -171,7 +182,7 @@ class WindowsRunner:
                     raise TimeoutError("Windows runner inspection deadline exceeded")
             try:
                 result = self.vm.powershell(
-                    setup + script,
+                    script,
                     input=payload,
                     user=action != "status",
                     capture_output=True,
@@ -204,60 +215,28 @@ class WindowsRunner:
                     ) from None
                 time.sleep(1 if deadline is None else min(1, max(0, deadline - time.monotonic())))
 
-    def _accept_state(self, state):
-        if not isinstance(state, dict) or state.keys() - {
-            *RUNNER_OWNER_FIELDS,
-            *RUNNER_PROCESS_FIELDS,
-            "phase",
-            "returncode",
-        }:
-            raise RuntimeError("Invalid Windows runner state")
-        if any(state.get(key) != self.record[key] for key in RUNNER_OWNER_FIELDS):
-            raise RuntimeError("Windows runner state ownership changed")
-        phase = state.get("phase")
-        if phase not in RUNNER_OBSERVED_PHASES:
-            raise RuntimeError("Unknown Windows runner state")
-        if phase != "exited" and "returncode" in state:
-            raise RuntimeError("Unexpected Windows runner exit code")
-        if phase == "absent" and any(key in state for key in RUNNER_PROCESS_FIELDS):
-            raise RuntimeError("Absent Windows runner has process identities")
-        if self.state is not None:
-            if self.state["phase"] in RUNNER_TERMINAL_PHASES and self.state != state:
-                raise RuntimeError("Windows runner terminal state changed")
-            if (self.state["phase"] != "absent" and phase == "absent") or (
-                self.state["phase"] == "running" and phase == "starting"
-            ):
-                raise RuntimeError("Windows runner state regressed")
-        for key in RUNNER_PROCESS_FIELDS:
-            identity = state.get(key)
-            if identity is not None:
-                if (
-                    not isinstance(identity, dict)
-                    or set(identity) != {"pid", "created"}
-                    or any(
-                        type(identity[value]) is not int or identity[value] <= 0
-                        for value in identity
-                    )
-                ):
-                    raise RuntimeError("Invalid Windows runner process identity")
-                if key in self.identities and self.identities[key] != identity:
-                    raise RuntimeError("Windows runner process ownership changed")
-                self.identities[key] = identity
-        if phase in ("running", "exited") and any(
-            state.get(key) is None for key in RUNNER_PROCESS_FIELDS
-        ):
-            raise RuntimeError("Windows runner process identities missing")
+    def _accept_state(self, state, *, deadline=None):
+        result = _host_policy(
+            "runner-state",
+            {
+                "owner": {key: self.record[key] for key in RUNNER_OWNER_FIELDS},
+                "state": state,
+                "previous": self.state,
+                "identities": self.identities,
+            },
+            deadline=deadline,
+            protocol_cache=self.protocol_cache,
+        )
+        self.identities = result["identities"]
+        phase = result["phase"]
         if phase == "exited":
-            code = state.get("returncode")
-            if type(code) is not int:
-                raise RuntimeError("Windows runner exit code missing")
-            self.returncode = code
+            self.returncode = state["returncode"]
         self.state = state
         return phase
 
     def inspect(self, *, deadline=None):
         state = self.request("status", deadline=deadline)
-        phase = self._accept_state(state)
+        phase = self._accept_state(state, deadline=deadline)
         if self.vm.receipt.get("guestRunnerState") != state:
             self.vm.receipt["guestRunnerState"] = state
             self.vm.save()
@@ -473,35 +452,6 @@ def _pipe_stdin(command):
     )
 
 
-def invocation(prlctl, vm_id, user=True):
-    # Parallels limits command arguments. A short, static bootstrap reads the
-    # trusted controller script from stdin; a second frame carries its input.
-    stub = (
-        "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);"
-        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
-        "$ProgressPreference='SilentlyContinue';$ErrorActionPreference='Stop';"
-        "$s=[Console]::In.ReadLine();"
-        "& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s))))"
-    )
-    encoded = base64.b64encode(stub.encode("utf-16le")).decode()
-    return [
-        prlctl,
-        "exec",
-        vm_id,
-        *(["--current-user"] if user else []),
-        "powershell.exe",
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        encoded,
-    ]
-
-
-def script_frame(script):
-    return base64.b64encode(script.encode()) + b"\n"
-
-
 class Parallels:
     runner_platform = "windows"
 
@@ -516,6 +466,7 @@ class Parallels:
         self.process = None
         self.env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
         self.vm_id = profile["vm_id"]
+        self._rpc_protocol_cache = set()
 
     def run(self, *arguments, **kwargs):
         return subprocess.run(
@@ -583,10 +534,9 @@ class Parallels:
     def _baseline_snapshot(self):
         raw = self.run("snapshot-list", self.vm_id, "-j", capture_output=True).stdout
         snapshots = json.loads(raw) if raw.strip() else {}
-        snapshot = snapshots.get(self.profile["baseline"])
-        if snapshot is None or snapshot["state"] != "poweroff":
-            raise RuntimeError("Windows baseline must be an existing powered-off snapshot")
-        return snapshot
+        return _host_policy(
+            "baseline-snapshot", {"snapshots": snapshots, "baseline": self.profile["baseline"]}
+        )
 
     def _restore_baseline(self):
         self._require_stopped(self.verify())
@@ -606,57 +556,99 @@ class Parallels:
 
     @staticmethod
     def validate_policy(details):
-        if (
-            details["Host Shared Folders"]["enabled"]
-            or details["Guest Shared Folders"]["enabled"]
-            or details["Shared Profile"]["enabled"]
-            or details["SmartMount"]["enabled"]
-            or details["Miscellaneous Sharing"]["Shared clipboard mode"] != "off"
-            or details["Miscellaneous Sharing"]["Shared cloud"] != "off"
-            or details["Shared Applications"]["Host-to-guest apps sharing"] != "off"
-            or details["Shared Applications"]["Guest-to-host apps sharing"] != "off"
-            or any(
-                details["USB and Bluetooth"][key] != "off"
-                for key in (
-                    "Automatic sharing cameras",
-                    "Automatic sharing bluetooth",
-                    "Automatic sharing smart cards",
-                    "Automatic sharing gamepads",
-                )
-            )
-            or details["Advanced"]["Share host location"] != "off"
-            or details["Advanced"]["Public SSH keys synchronization"] != "off"
-            or details["Hardware"].get("sound0", {}).get("enabled", False)
-        ):
-            raise RuntimeError("CI guest sharing policy changed")
-        if details["Security"]["TPM enabled"] != "yes" or details["EFI Secure boot"] != "on":
-            raise RuntimeError("Windows CI TPM/Secure Boot policy changed")
+        _host_policy("sharing-policy", details)
 
     def powershell(self, script, *, user=True, deadline=None, require_running=False, **kwargs):
         timeout = kwargs.pop("timeout", 120)
+        payload = kwargs.pop("input", b"")
+        command = [self.host["prlctl"], "exec", self.vm_id]
 
         def remaining():
-            budget = min(timeout, deadline - time.monotonic())
-            if budget <= 0:
-                raise subprocess.TimeoutExpired("Parallels guest control", timeout)
+            budget = deadline - time.monotonic() if deadline is not None else None
+            if budget is not None and budget <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
             return budget
 
-        details = self.verify() if deadline is None else self.verify(timeout=remaining())
-        if require_running and not self.is_running(
-            details=details, timeout=None if deadline is None else remaining()
-        ):
-            raise RuntimeError("Windows VM process ownership changed; refusing local transport")
-        if deadline is not None:
-            timeout = remaining()
-        payload = kwargs.pop("input", b"")
-        return subprocess.run(
-            invocation(self.host["prlctl"], self.vm_id, user),
-            env=self.env,
-            check=True,
-            input=script_frame(script) + payload,
-            timeout=timeout,
-            **kwargs,
+        budget = remaining()
+        companion = _archive_tool(
+            timeout=5 if budget is None else min(5, budget),
+            protocol_cache=self._rpc_protocol_cache,
         )
+        budget = remaining()
+        if kwargs.pop("capture_output", False):
+            if kwargs.get("stdout") is not None or kwargs.get("stderr") is not None:
+                raise ValueError("capture_output cannot be combined with stdout/stderr")
+            kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        request = {
+            "prlctl": self.host["prlctl"],
+            "vm_id": self.vm_id,
+            "vm_name": self.profile["vm_name"],
+            "home": self.profile["home"],
+            "baseline": self.profile["baseline"],
+            "vm_identity": self.receipt.get("vmIdentity"),
+            "vm_process": self.receipt.get("vmProcess"),
+            "require_running": require_running,
+            "user": user,
+            "script": script,
+            "environment": self.env,
+            "timeout": timeout,
+            "remaining": budget,
+        }
+        frame = json.dumps(request, ensure_ascii=True).encode() + b"\n" + payload
+        read, write = os.pipe()
+        with os.fdopen(read, "rb") as status_stream:
+            try:
+                process = subprocess.Popen(
+                    [companion.path, "--parallels-rpc-v1", str(write)],
+                    stdin=subprocess.PIPE,
+                    pass_fds=(write,),
+                    start_new_session=True,
+                    **kwargs,
+                )
+            finally:
+                os.close(write)
+            with process:
+                try:
+                    output, stderr = process.communicate(
+                        input=frame, timeout=timeout + 240 if budget is None else budget + 0.25
+                    )
+                except subprocess.TimeoutExpired as error:
+                    kill_process_group(process)
+                    process.communicate()
+                    raise subprocess.TimeoutExpired(
+                        command, timeout, output=error.stdout, stderr=error.stderr
+                    ) from None
+                except BaseException:
+                    kill_process_group(process)
+                    process.communicate()
+                    raise
+            try:
+                companion.verify()
+            except ValueError:
+                kill_process_group(process)
+                raise
+            try:
+                status = json.loads(status_stream.read(4096))
+                if not isinstance(status, dict) or "status" not in status:
+                    raise ValueError("Invalid RPC outcome")
+            except ValueError:
+                kill_process_group(process)
+                raise OSError("Parallels native RPC returned no outcome") from None
+            if process.returncode:
+                kill_process_group(process)
+                raise OSError("Parallels native RPC failed")
+            if status["status"] == "timeout":
+                kill_process_group(process)
+                raise subprocess.TimeoutExpired(command, timeout, output=output, stderr=stderr)
+            if status["status"] == "refused":
+                raise RuntimeError(status["reason"])
+            if status["status"] != "exit":
+                kill_process_group(process)
+                raise OSError("Parallels native RPC failed")
+            code = status["code"]
+            if code:
+                raise subprocess.CalledProcessError(code, command, output=output, stderr=stderr)
+            return subprocess.CompletedProcess(command, code, output, stderr)
 
     def _idempotent_powershell(
         self,
@@ -795,27 +787,16 @@ class Parallels:
             if "failureStages" in diagnostics:
                 self.receipt["windowsGuestInspectionTransport"] = diagnostics
         value = json.loads(result.stdout)
-        mismatch = None
-        if value["architecture"] != "Arm64":
-            mismatch = "architecture"
-        elif value["session"] == 0:
-            mismatch = "session"
-        elif not value["activated"]:
-            mismatch = "activated"
-        elif value["build"] != str(self.profile["os_build"]):
-            mismatch = "build"
-        elif value["workEntries"] != 0:
-            mismatch = "workEntries"
-        elif value["workspaceEntries"] != 0:
-            mismatch = "workspaceEntries"
+        mismatch = _host_policy(
+            "guest-mismatch", {"guest": value, "build": str(self.profile["os_build"])}
+        )
         if mismatch is not None:
             self.receipt["windowsGuestInspectionProfileMismatch"] = mismatch
+            if mismatch == "toolsPythonPresent":
+                raise RuntimeError(MISSING_TRANSPORT_PYTHON)
             raise RuntimeError(
                 "Windows native, licensed, interactive baseline does not match its profile"
             )
-        if value.get("toolsPythonPresent") is not True:
-            self.receipt["windowsGuestInspectionProfileMismatch"] = "toolsPythonPresent"
-            raise RuntimeError(MISSING_TRANSPORT_PYTHON)
         return value
 
     def is_running(self, *, details=None, timeout=None):
@@ -832,15 +813,9 @@ class Parallels:
         Provisioning never promotes a baseline after arbitrary project execution.
         The caller retains the existing baseline until separate acceptance passes.
         """
-        if (
-            not isinstance(name, str)
-            or not 1 <= len(name) <= 128
-            or "\0" in name
-            or not isinstance(description, str)
-            or len(description) > 1024
-            or "\0" in description
-        ):
-            raise ValueError("Explicit bounded baseline name and description are required")
+        _host_policy(
+            "publication-name", {"name": name, "description": description}, invalid=ValueError
+        )
         self.validate_policy(self.verify())
         if not self.is_running():
             raise RuntimeError(
@@ -853,7 +828,7 @@ class Parallels:
             raise RuntimeError("A new Windows baseline must be powered off")
         self.validate_policy(details)
         before = json.loads(self.run("snapshot-list", self.vm_id, "-j", capture_output=True).stdout)
-        if any(item["name"] == name for item in before.values()):
+        if _host_policy("snapshot-name-exists", {"name": name, "snapshots": before}):
             raise FileExistsError("Baseline name already exists; leave it untouched")
         self.receipt["baselinePublicationAttempted"] = name
         self.save()
@@ -869,16 +844,9 @@ class Parallels:
             stderr=self.log,
         )
         after = json.loads(self.run("snapshot-list", self.vm_id, "-j", capture_output=True).stdout)
-        added = set(after) - set(before)
-        if len(added) != 1:
-            raise RuntimeError("Unknown snapshot outcome; inspect the recorded publication attempt")
-        baseline = added.pop()
-        if (
-            not re.fullmatch(r"\{[a-f0-9-]{36}\}", baseline)
-            or after[baseline]["name"] != name
-            or after[baseline]["state"] != "poweroff"
-        ):
-            raise RuntimeError("Published baseline identity or stopped state differs")
+        baseline = _host_policy(
+            "published-snapshot", {"name": name, "before": before, "after": after}
+        )
         self.validate_policy(self.details())
         self.receipt["publishedBaseline"] = baseline
         self.save()
@@ -988,6 +956,7 @@ class Parallels:
         if directory != expected or "guestRunner" in self.receipt:
             raise RuntimeError("Runner launch requires its exact unclaimed private job directory")
         self.verify()
+        native_helper = self._windows_helper_args(directory)
         job = PureWindowsPath(directory)
         paths = windows_tool_path(self.profile)
         environment = windows_profile_environment(self.profile.get("environment", {})) | {
@@ -1006,21 +975,14 @@ class Parallels:
                 }
             ),
         }
-        source = runner_source()
         record = {
             "directory": directory,
             "nonce": str(uuid.uuid4()),
-            "sourceSHA256": hashlib.sha256(source).hexdigest(),
+            "sourceSHA256": native_helper[2],
         }
         self.receipt["guestRunner"] = record
         self.save()  # Persist the attempt before any launch effect, including unknown outcomes.
-        process = self.process = WindowsRunner(self, record, log)
-        setup = (
-            RUNNER_PATH_CHECK + "$d=" + quote(directory) + ";"
-            "if(-not(Test-RunnerPath $d $true) -or -not(Test-RunnerPath ($d+'\\run.cmd') $false)){throw 'Runner directory changed'};"
-            "[void](Test-RunnerPath " + quote(job / "gitconfig") + " $false);"
-            "Set-Location -LiteralPath $d;"
-        )
+        process = self.process = WindowsRunner(self, record, log, native_helper=native_helper)
         # Prove the Session 0 inspection channel before sending launch input.
         # An unacknowledged frame only permits a replay if the exact claim is absent.
         launch_deadline = time.monotonic() + 30
@@ -1036,11 +998,9 @@ class Parallels:
                     process.request(
                         "launch",
                         deadline=launch_deadline,
-                        setup=setup,
                         path=paths,
                         environment=environment,
                         secret=secret,
-                        source=source.decode("utf-8"),
                     )
                 except LaunchUnacknowledged:
                     self.receipt["guestRunnerLaunch"] = "unacknowledged"
@@ -1068,29 +1028,34 @@ class Parallels:
             "Windows runner launch remains ambiguous; restore the baseline without replay"
         )
 
-    def _windows_helper_job(self, directory):
+    def _windows_helper_job(self, directory, *, protocol_cache=None):
         lease = local_job_lease(self.name)
         if lease is None or self.receipt.get("lease", lease) != lease:
             raise RuntimeError("Invalid Windows helper job lease")
-        job = PureWindowsPath(windows_path(self.profile["work_root"])) / self.name
+        job = (
+            PureWindowsPath(windows_path(self.profile["work_root"], protocol_cache=protocol_cache))
+            / self.name
+        )
         if str(PureWindowsPath(directory)) != str(job):
             raise RuntimeError("Windows helper requires its exact job directory")
         return job, lease
 
-    def _windows_helper_args(self, directory):
-        job, lease = self._windows_helper_job(directory)
+    def _windows_helper_args(self, directory, *, recovery=False, protocol_cache=None):
+        job, lease = self._windows_helper_job(directory, protocol_cache=protocol_cache)
         helper = self.receipt.get("windowsHelper")
         if helper is None:
             raise RuntimeError(
                 "Windows helper receipt missing; recover older jobs with their original controller"
             )
         digest = self.host.get("windows_source_helper_sha256")
+        protocols = (10, 11, WINDOWS_HELPER_PROTOCOL) if recovery else (WINDOWS_HELPER_PROTOCOL,)
         if (
             not isinstance(digest, str)
             or not re.fullmatch(r"[0-9a-f]{64}", digest)
             or not isinstance(helper, dict)
             or type(helper.get("protocol")) is not int
-            or helper != {"lease": lease, "sha256": digest, "protocol": WINDOWS_HELPER_PROTOCOL}
+            or helper["protocol"] not in protocols
+            or helper != {"lease": lease, "sha256": digest, "protocol": helper["protocol"]}
         ):
             raise RuntimeError(
                 "Windows helper receipt is incomplete or differs from its job or host pin"
@@ -1222,7 +1187,8 @@ class Parallels:
 
     def recover_artifacts(self, destination):
         directory = str(PureWindowsPath(self.profile["work_root"]) / self.name)
-        self._windows_helper_args(directory)
+        helper_args = self._windows_helper_args(directory, recovery=True)
+        native = self.receipt["windowsHelper"]["protocol"] == WINDOWS_HELPER_PROTOCOL
         record = self.receipt.get("guestRunner")
         previous = self.receipt.get("guestRunnerState")
         if (
@@ -1236,7 +1202,9 @@ class Parallels:
             raise RuntimeError("Recovery requires the recorded Windows job and running VM")
         self.verify()
         # The read-only system request rechecks ownership before retaining artifacts.
-        runner = WindowsRunner(self, record, self.log)
+        runner = WindowsRunner(
+            self, record, self.log, native_helper=helper_args if native else None
+        )
         runner._accept_state(previous)
         deadline = time.monotonic() + 30
         while True:
@@ -1249,12 +1217,17 @@ class Parallels:
             if remaining <= 0:
                 raise TimeoutError("Windows runner did not exit before recovery deadline")
             time.sleep(min(1, remaining))
+        options = {} if native else {"recovery": True}
         return self.collect_artifacts(
-            directory, destination, deadline=time.monotonic() + ARTIFACT_RECOVERY_SECONDS
+            directory, destination, deadline=time.monotonic() + ARTIFACT_RECOVERY_SECONDS, **options
         )
 
-    def collect_artifacts(self, directory, destination, *, deadline=None, protocol_cache=None):
-        job, lease, helper_digest = self._windows_helper_args(directory)
+    def collect_artifacts(
+        self, directory, destination, *, deadline=None, protocol_cache=None, recovery=False
+    ):
+        job, lease, helper_digest = self._windows_helper_args(
+            directory, recovery=recovery, protocol_cache=protocol_cache
+        )
         archive = job / "artifacts.zip"
         script = _windows_helper_script(
             job,

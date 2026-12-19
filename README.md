@@ -33,30 +33,29 @@ vm_runner_revision="<FULL_COMMIT_SHA>"
   "vm-runner @ git+https://github.com/naviapps/vm-runner.git@$vm_runner_revision"
 ```
 
-Verify the installation.
-
-```sh
-"$vm_runner_environment/bin/vm-runner" --help
-```
-
-Use the executable's absolute path or activate the environment for the examples
-below. Follow [host and worker setup](docs/OPERATIONS.md#host-setup) for provider tools.
-
-Job receipt discovery, local workspace capture and packaging, artifact collection,
-local result publication, host source ZIP creation and intake, and offline receipt
-verification use the Rust companion `vm-runner-receipt`. Build it from the same
-reviewed VM Runner commit as the Python installation. Preflight for these operations
-checks the host companion's protocol before use.
-To install it beside the host interpreter, run from that checkout:
+Build both Rust host executables from the same reviewed VM Runner revision as
+the Python installation and install them beside that interpreter:
 
 ```sh
 mise exec -- cargo install --locked --force --path . --root "$vm_runner_environment"
+"$vm_runner_environment/bin/vm-runner" --help
 ```
 
-On an offline execution host, place the corresponding verified host executable
-in the Python environment's `bin` directory. Set `VM_RUNNER_RECEIPT_BIN` to an
-absolute path when running VM Runner from a checkout or otherwise using a helper
-outside that environment. An owned Tart command can also use a guest-compatible
+On an offline execution host, place the verified `vm-runner` and
+`vm-runner-receipt` executables in the Python environment's `bin` directory.
+The native `vm-runner` serves configuration examples, config-only preflight,
+LaunchAgent generation, workspace snapshots and local source preparation
+directly. It replaces itself with the installed Python interpreter for commands
+that perform VM and controller operations. The existing `python -m vm_runner`
+entry point remains available for source development and installed runtime use.
+Follow [host and worker setup](docs/OPERATIONS.md#host-setup) for provider tools.
+
+Host GitHub CLI requests and queue discovery, job receipt discovery and queue
+diagnosis, Windows host ownership and baseline policy, local workspace capture and
+packaging, artifact collection, local result publication, host source ZIP creation
+and intake, and offline receipt verification use the Rust companion `vm-runner-receipt`. The Python runtime verifies its
+protocol before use. Set `VM_RUNNER_RECEIPT_BIN` to an absolute path when using a
+helper outside that environment. An owned Tart command can also use a guest-compatible
 copy for [offline source verification](docs/LOCAL-VERIFICATION.md#verify-source-inside-tart).
 
 Use `vm-runner-receipt restore-gzip INPUT OUTPUT SIZE SHA256` to restore an
@@ -121,10 +120,10 @@ mise exec -- uv build --out-dir "$vm_runner_source/dist" "$vm_runner_source"
 ```
 
 Use a checked wheel in a [versioned controller environment](docs/CONTROLLER-RELEASE.md#stage-and-identify-the-release).
-Use `cargo build --locked --release` from the same reviewed source for the
-host companion. Retain the executable's SHA-256 with the wheel and source revision.
-For Windows artifact collection or offline Git source delivery, build the ARM64
-source pack executable from that revision and configure its SHA-256 before
+Use `cargo build --locked --release` from the same reviewed source for both
+host executables. Retain their SHA-256 digests with the wheel and source revision.
+For Windows native local commands, artifact collection or offline Git source
+delivery, build the ARM64 source pack executable from that revision and configure its SHA-256 before
 starting the controller or running local workspace checks.
 See [Windows ARM64](docs/OPERATIONS.md#windows-arm64).
 The [manual lifecycle check](docs/OPERATIONS.md#native-lifecycle-check) exercises a dedicated worker.

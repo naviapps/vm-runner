@@ -628,8 +628,10 @@ Windows session methods:
   for archive limits, ownership checks and bounded recovery.
 - `execute(argv, cwd=..., env=..., input=..., timeout=...)` requires an absolute
   native `.exe`/`.com` path. JSON transports argv, including empty, quoted and Unicode
-  arguments, to guest Python's subprocess API without a shell. The command's own
-  stdin may contain at most 1 MiB of bytes. `environment` and `path` in the profile
+  arguments, to the pinned Rust Windows helper without a shell. Direct sessions
+  admit the configured helper on first native execution if it is not installed.
+  The command's own stdin may contain at most 1 MiB of bytes. `environment` and
+  `path` in the profile
   supply guest tool setup; call-specific `env` values override it, and null values
   remove variables. Native execution is attempted once. Captured output is bytes;
   the default streams stdout/stderr to `vm.log`. A guest deadline bounds the child,

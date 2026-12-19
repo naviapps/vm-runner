@@ -12,16 +12,27 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from tests._receipt_fixture import receipt_binary
 from vm_runner import windows_guest_files
 from vm_runner import windows_local_guest as local_guest
 from vm_runner import windows_runner_guest as guest
 from vm_runner.local_windows import local_guest_source
-from vm_runner.parallels import Parallels, WindowsRunner, runner_source
+from vm_runner.parallels import WINDOWS_HELPER_PROTOCOL, Parallels, WindowsRunner, runner_source
 
 
 class RunnerTransportTests(unittest.TestCase):
     def setUp(self):
-        self.receipt = {"name": "vm-runner-fixture"}
+        self.enterContext(patch.dict(os.environ, {"VM_RUNNER_RECEIPT_BIN": str(receipt_binary())}))
+        self.lease = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+        self.digest = "a" * 64
+        self.receipt = {
+            "name": "vm-runner-" + self.lease,
+            "windowsHelper": {
+                "lease": self.lease,
+                "sha256": self.digest,
+                "protocol": WINDOWS_HELPER_PROTOCOL,
+            },
+        }
         self.log = io.BytesIO()
         profile = {
             "vm_id": "fixture",
@@ -29,10 +40,14 @@ class RunnerTransportTests(unittest.TestCase):
             "work_root": r"C:\work",
         }
         self.vm = Parallels(
-            {"prlctl": "never-execute"}, profile, self.receipt, Mock(), io.BytesIO()
+            {"prlctl": "never-execute", "windows_source_helper_sha256": self.digest},
+            profile,
+            self.receipt,
+            Mock(),
+            io.BytesIO(),
         )
         self.vm.verify = Mock()
-        self.directory = r"C:\work\vm-runner-fixture"
+        self.directory = r"C:\work" + "\\" + self.receipt["name"]
         self.calls = []
         self.state = None
         self.failure = None
@@ -41,8 +56,10 @@ class RunnerTransportTests(unittest.TestCase):
         self.absent = False
         self.clock = 0
         self.addCleanup(patch.stopall)
-        patch("vm_runner.parallels.time.monotonic", side_effect=lambda: self.clock).start()
-        patch("vm_runner.parallels.time.sleep", side_effect=self.advance).start()
+        patch(
+            "vm_runner.parallels.time",
+            SimpleNamespace(monotonic=lambda: self.clock, sleep=self.advance),
+        ).start()
         self.vm.powershell = Mock(side_effect=self.transport)
 
     def advance(self, seconds):
@@ -52,14 +69,17 @@ class RunnerTransportTests(unittest.TestCase):
         spec = json.loads(options["input"])
         action = spec["action"]
         self.calls.append((action, script, options))
+        if spec["sourceSHA256"] == self.digest:
+            self.assertEqual(spec["lease"], self.lease)
+            self.assertIn("--hosted-runner-windows-v1", script)
+            self.assertIn(self.digest, script)
         if action == "launch":
             self.assertIs(options["user"], True)
             self.assertNotIn("jit-secret-fixture", script)
             self.assertNotIn("jit-secret-fixture", options.get("env", {}))
             self.assertEqual(spec["secret"], "jit-secret-fixture")
-            self.assertEqual(
-                spec["sourceSHA256"], hashlib.sha256(spec["source"].encode()).hexdigest()
-            )
+            self.assertEqual(spec["sourceSHA256"], self.digest)
+            self.assertNotIn("source", spec)
             if self.drop_before_start:
                 self.drop_before_start -= 1
                 raise subprocess.CalledProcessError(255, ["rpc"])
@@ -283,6 +303,24 @@ class RunnerTransportTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     process.poll()
         self.assertEqual(sum(call[0] == "launch" for call in self.calls), 1)
+
+    def test_invalid_observation_never_adopts_partial_process_identity(self):
+        record = {"nonce": "fixture", "sourceSHA256": hashlib.sha256(runner_source()).hexdigest()}
+        process = WindowsRunner(self.vm, record, self.log)
+        self.state = record | {"phase": "starting"}
+        self.assertEqual(process.inspect(), "starting")
+        self.state = record | {
+            "phase": "running",
+            "supervisor": {"pid": 10, "created": 100},
+            "runner": {"pid": 11, "created": True},
+        }
+        with self.assertRaisesRegex(RuntimeError, "Invalid Windows runner process identity"):
+            process.inspect()
+        self.assertEqual(process.identities, {})
+        self.state["supervisor"] = {"pid": 13, "created": 102}
+        self.state["runner"] = {"pid": 12, "created": 101}
+        self.assertEqual(process.inspect(), "running")
+        self.assertEqual(self.receipt["guestRunnerState"], self.state)
 
     def test_actual_runner_exit_and_logs_are_retained_separately(self):
         process = self.launch()

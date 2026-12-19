@@ -1,6 +1,6 @@
 """One job, one VM, one cleanup boundary. GitHub remains the scheduler."""
 
-import hashlib
+import json
 import os
 import re
 import subprocess
@@ -12,8 +12,9 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from .config import DEFAULT_POLL_SECONDS, match_profile
-from .github import GitHub, GitHubError, GitHubPaginationChanged, queued_job_reason
+from .archive_tool import _archive_tool
+from .config import DEFAULT_POLL_SECONDS
+from .github import GitHub, GitHubError, GitHubPaginationChanged, match_profiles, queued_job_reason
 from .parallels import (
     Parallels,
     WindowsRunner,
@@ -44,46 +45,54 @@ from .vm import (
     require_native_tart,
     require_tart_volume,
 )
-from .workspace_source import copy_with_digest
+from .workspace_source import copy_stream
 
 
-def _archive_version(stream):
-    info = os.fstat(stream.fileno())
-    return info.st_size, info.st_mtime_ns
+def _runner_archive(companion, stream, *arguments):
+    result = companion.run(
+        ["--runner-archive-v1", *arguments],
+        stdin=stream,
+        failure="Cannot verify the official runner archive",
+    )
+    version = json.loads(result.stdout)
+    return None if version is None else tuple(version)
+
+
+def _archive_version(stream, *, protocol_cache=None):
+    return _runner_archive(_archive_tool(protocol_cache=protocol_cache), stream, "version")
 
 
 @contextmanager
-def archive(config, platform):
+def archive(config, platform, *, protocol_cache=None):
     """Keep the verified runner archive open until the job finishes transferring it."""
     asset = config["runner"][platform]
     digest = asset["sha256"]
     directory = Path(config["host"]["state"]) / "downloads"
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / (digest + (".zip" if platform == "windows" else ".tar.gz"))
+    companion = _archive_tool(protocol_cache=protocol_cache)
     try:
-        stream = path.open("rb", buffering=0)
+        stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0)
     except FileNotFoundError:
         pass
     else:
         with stream:
-            version = _archive_version(stream)
-            if (
-                hashlib.file_digest(stream, "sha256").hexdigest() == digest
-                and _archive_version(stream) == version
-            ):
-                stream.seek(0)
+            version = _runner_archive(companion, stream, "verify", digest)
+            if version is not None:
                 yield stream, digest, version
                 return
     with tempfile.TemporaryDirectory(prefix=".runner-", dir=directory) as staging:
         temporary = Path(staging) / path.name
         with temporary.open("x+b", buffering=0) as stream:
             with urllib.request.urlopen(asset["url"], timeout=60) as source:
-                actual = copy_with_digest(source, stream)
-            if actual != digest:
-                raise RuntimeError("Official runner archive checksum mismatch")
-            stream.seek(0)
-            temporary.replace(path)
-            yield stream, digest, _archive_version(stream)
+                copy_stream(source, stream)
+            try:
+                version = _runner_archive(companion, stream, "publish", digest, temporary, path)
+            except ValueError as error:
+                if str(error) == "Official runner archive checksum mismatch":
+                    raise RuntimeError(str(error)) from error
+                raise
+            yield stream, digest, version
 
 
 def virtual_machine(host, profile, receipt, save, log):
@@ -394,12 +403,13 @@ def probe(config, profile):
     return directory
 
 
-def require_worker_resources(config, profile):
+def require_worker_resources(config, profile, *, protocol_cache=None):
     worker = config["profiles"][profile]
     host = config["host"]
+    options = {} if protocol_cache is None else {"protocol_cache": protocol_cache}
     if worker["provider"] == "tart":
-        require_tart_volume(host)
-        require_native_tart(host["tart"])
+        require_tart_volume(host, **options)
+        require_native_tart(host["tart"], **options)
         return
     if mount := external_mount(worker["home"]):
         tart_home = host.get("tart_home")
@@ -408,23 +418,23 @@ def require_worker_resources(config, profile):
             if tart_home is not None and mount == external_mount(tart_home)
             else None
         )
-        require_external_storage(worker["home"], uuid)
+        require_external_storage(worker["home"], uuid, **options)
 
 
-def _windows_source_helper_for_job(config, repository, profile):
+def _windows_source_helper_for_job(config, profile):
     worker = config["profiles"][profile]
-    policy = config["repositories"][repository]
-    if worker["provider"] == "parallels" and (
-        policy.get("sources") or policy.get("collect_artifacts")
-    ):
+    if worker["provider"] == "parallels":
         return prepare_windows_source_helper(config["host"])
     return None
 
 
 def run_job(config, repository, run, job, profile, github, *, windows_source_helper=None):
-    require_worker_resources(config, profile)
+    archive_options = (
+        {"protocol_cache": set()} if config["profiles"][profile]["provider"] == "tart" else {}
+    )
+    require_worker_resources(config, profile, **archive_options)
     if windows_source_helper is None:
-        windows_source_helper = _windows_source_helper_for_job(config, repository, profile)
+        windows_source_helper = _windows_source_helper_for_job(config, profile)
     else:
         _require_windows_helper_pin(config["host"], windows_source_helper)
     github.verify_repository(repository, config["repositories"][repository])
@@ -434,7 +444,7 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
 
     def still_queued():
         current = github.request(f"repos/{repository}/actions/jobs/{job['id']}")
-        reason = queued_job_reason(run, current, expected_id=job["id"])
+        reason = queued_job_reason(run, current, expected_id=job["id"], **archive_options)
         if reason is None:
             return True
         receipt.update(outcome="no-longer-queued", queueRejection=reason)
@@ -446,7 +456,6 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
         ExitStack() as inputs,
     ):
         vm = virtual_machine(config["host"], config["profiles"][profile], receipt, save, log)
-        archive_options = {"protocol_cache": set()} if vm.runner_platform == "macos" else {}
         try:
             if not still_queued():
                 return directory
@@ -479,10 +488,10 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
             save()
             with phase(receipt, "runner-archive"):
                 runner_archive, runner_digest, runner_version = inputs.enter_context(
-                    archive(config, vm.runner_platform)
+                    archive(config, vm.runner_platform, **archive_options)
                 )
             with phase(receipt, "create"):
-                require_worker_resources(config, profile)
+                require_worker_resources(config, profile, **archive_options)
                 vm.create()
             receipt["state"] = "booting"
             save()
@@ -491,7 +500,7 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
             with phase(receipt, "inspect-guest"):
                 receipt["guest"] = vm.info()
             with phase(receipt, "install-runner"):
-                if _archive_version(runner_archive) != runner_version:
+                if _archive_version(runner_archive, **archive_options) != runner_version:
                     raise RuntimeError("Verified runner archive changed before installation")
                 destination = vm.install_runner(runner_archive, runner_digest, log)
             if windows_source_helper is not None:
@@ -625,8 +634,10 @@ def run_job(config, repository, run, job, profile, github, *, windows_source_hel
 
 def ready_jobs(config, github, *, once):
     unavailable = set()
-    for repository, run, job in github.queued(config):
-        profile = match_profile(config, repository, run, job)
+    candidates = list(github.queued(config))
+    for (repository, run, job), profile in zip(
+        candidates, match_profiles(config, candidates), strict=True
+    ):
         if profile is None:
             continue
         provider = config["profiles"][profile]["provider"]
@@ -665,9 +676,7 @@ def serve(config, once=False):
                 try:
                     for candidate in ready_jobs(config, github, once=once):
                         try:
-                            source_helper = _windows_source_helper_for_job(
-                                config, candidate[0], candidate[-1]
-                            )
+                            source_helper = _windows_source_helper_for_job(config, candidate[-1])
                         except WindowsSourceHelperError as error:
                             if once:
                                 raise
