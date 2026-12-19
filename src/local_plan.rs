@@ -4,8 +4,8 @@ pub(crate) mod tart;
 pub(crate) mod windows;
 
 use crate::{
-    Check, archive, cli_policy, config, digest::hex_digest, process_identity, receipt,
-    state_inventory, state_journal,
+    Check, archive, candidate_config, cli_policy, config, digest::hex_digest, process_identity,
+    receipt, state_inventory, state_journal,
 };
 use rustix::fs::{Mode, OFlags, openat};
 use rustix::process::getuid;
@@ -17,7 +17,6 @@ use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,29 +104,29 @@ fn default_maximum_bytes() -> u64 {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Plan {
+pub(super) struct Plan {
     schema: u64,
     #[serde(default = "default_prefix")]
     prefix: String,
     #[serde(default)]
     context: Map<String, Value>,
-    source: Option<SourceSpec>,
-    git_sources: Option<GitSourceSpec>,
+    pub(super) source: Option<SourceSpec>,
+    pub(super) git_sources: Option<GitSourceSpec>,
     profile_overrides: Option<ProfileOverrides>,
     #[serde(default)]
-    guest_offline: bool,
+    pub(super) guest_offline: bool,
     #[serde(default)]
-    digest_owner_identity: bool,
+    pub(super) digest_owner_identity: bool,
     #[serde(default)]
-    announce_job_directory: bool,
-    workspace: Option<Value>,
-    command_input: Option<CommandInput>,
+    pub(super) announce_job_directory: bool,
+    pub(super) workspace: Option<Value>,
+    pub(super) command_input: Option<CommandInput>,
     #[serde(default)]
     probes: Vec<Probe>,
     #[serde(default)]
     receipt_checks: Vec<ReceiptCheck>,
-    steps: Vec<GuestCommand>,
-    collect: Option<Collection>,
+    pub(super) steps: Vec<GuestCommand>,
+    pub(super) collect: Option<Collection>,
     #[serde(default)]
     retained_files: Vec<RetainedFile>,
     postprocess: Option<Postprocess>,
@@ -153,30 +152,30 @@ pub(super) struct LocalSeed {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CommandInput {
-    path: PathBuf,
-    bytes: u64,
-    sha256: String,
+pub(super) struct CommandInput {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SourceSpec {
-    kind: String,
-    path: PathBuf,
-    bytes: u64,
-    sha256: String,
+pub(super) struct SourceSpec {
+    pub kind: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
     #[serde(default)]
-    read_only: bool,
+    pub read_only: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct GitSourceSpec {
-    path: PathBuf,
-    bytes: u64,
-    sha256: String,
-    manifest_sha256: String,
+pub(super) struct GitSourceSpec {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
+    pub manifest_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -813,6 +812,44 @@ fn validate_record(path: &Option<Vec<String>>) -> Check<()> {
 }
 
 impl Plan {
+    pub(super) fn direct_workspace(
+        profile: &str,
+        windows: bool,
+        source: SourceSpec,
+        workspace: Value,
+        step: GuestCommand,
+    ) -> Self {
+        Self {
+            schema: 1,
+            prefix: "workspace-".into(),
+            context: Map::from_iter([
+                ("kind".into(), json!("direct-workspace")),
+                ("profile".into(), json!(profile)),
+            ]),
+            source: Some(source),
+            git_sources: None,
+            profile_overrides: None,
+            guest_offline: false,
+            digest_owner_identity: false,
+            announce_job_directory: false,
+            workspace: Some(workspace),
+            command_input: None,
+            probes: Vec::new(),
+            receipt_checks: Vec::new(),
+            steps: vec![step],
+            collect: Some(Collection {
+                kind: if windows { "windows" } else { "tart" }.into(),
+                root: (!windows).then(|| "artifacts".into()),
+                exclude: Vec::new(),
+                timeout: default_timeout(),
+                maximum_bytes: default_maximum_bytes(),
+            }),
+            retained_files: Vec::new(),
+            postprocess: None,
+            publish_base: None,
+        }
+    }
+
     fn validate(&self, windows: bool) -> Check<()> {
         if self.schema != 1
             || !receipt::valid_vm_name(&format!(
@@ -1250,8 +1287,7 @@ fn run_postprocess(job: &mut Job, paths: &GuestPaths, post: &Postprocess) -> Che
     command
         .args(&post.argv[1..])
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .process_group(0);
+        .env("PATH", "/usr/bin:/bin");
     for key in ["HOME", "TMPDIR"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -1260,41 +1296,29 @@ fn run_postprocess(job: &mut Job, paths: &GuestPaths, post: &Postprocess) -> Che
     let mut input = tempfile::tempfile()?;
     serde_json::to_writer(&mut input, &request)?;
     input.rewind()?;
-    let mut child = command
+    command
         .stdin(Stdio::from(input))
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(job.log.try_clone()?))
-        .spawn()?;
-    let stdout = child.stdout.take().expect("piped host checker output");
-    let reader = std::thread::spawn(move || {
-        let mut data = Vec::new();
-        stdout
-            .take(MAXIMUM_HOST_RESPONSE + 1)
-            .read_to_end(&mut data)
-            .map(|_| data)
-    });
-    let deadline = Instant::now() + Duration::from_secs_f64(post.timeout);
-    let status = loop {
-        if reader.is_finished()
-            && let Some(status) = child.try_wait()?
-        {
-            break status;
+        .stderr(Stdio::from(job.log.try_clone()?));
+    let output = crate::process_supervisor::capture(
+        &mut command,
+        None::<fn(&mut std::process::ChildStdin) -> io::Result<()>>,
+        Instant::now() + Duration::from_secs_f64(post.timeout),
+        cancelled,
+        MAXIMUM_HOST_RESPONSE,
+        0,
+    )
+    .map_err(|error| match error {
+        crate::process_supervisor::Failure::Timeout { .. } => {
+            "Host result checker exceeded its deadline"
         }
-        if Instant::now() >= deadline {
-            if let Ok(pid) = i32::try_from(child.id()) {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
-            let _ = child.wait();
-            return Err("Host result checker exceeded its deadline".into());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let data = reader
-        .join()
-        .map_err(|_| "Host result checker output failed")??;
-    if !status.success() || data.len() as u64 > MAXIMUM_HOST_RESPONSE {
+        crate::process_supervisor::Failure::Interrupted => "Host result checker interrupted",
+        crate::process_supervisor::Failure::Transport => "Host result checker output failed",
+    })?;
+    if !output.status.success() || output.stdout_oversized {
         return Err("Host result checker failed; see vm.log".into());
     }
+    let data = output.stdout;
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Response {
@@ -1376,6 +1400,7 @@ pub(crate) fn run(
     config_path: &Path,
     profile_name: &str,
     results: &Path,
+    candidate: Option<&Path>,
     input: impl Read,
     output: impl Write,
 ) -> Check<ExitCode> {
@@ -1386,33 +1411,57 @@ pub(crate) fn run(
     }
     let plan: Plan = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Invalid local job plan: {error}"))?;
+    let destination = candidate
+        .map(|path| {
+            if plan.publish_base.is_none() {
+                return Err("--candidate-config requires publishBase in the local plan".into());
+            }
+            candidate_config::new_destination(path)
+        })
+        .transpose()?;
     let config = cli_policy::load_file(config_path, "run-local-plan")?["config"].clone();
-    run_plan(
+    let result = run_plan(
         config,
         profile_name,
         results,
         plan,
-        hex_digest(&Sha256::digest(&bytes)),
-        output,
-    )
+        Some(hex_digest(&Sha256::digest(&bytes))),
+    )?;
+    let status = result.report(output)?;
+    if result.exit_code == 0
+        && let Some(destination) = destination
+    {
+        candidate_config::write_new(
+            config_path,
+            profile_name,
+            &result.directory.join("lease.json"),
+            &destination,
+        )?;
+    }
+    Ok(status)
 }
 
-pub(crate) fn run_value(
+pub(super) fn run_direct(
     config: Value,
     profile_name: &str,
     results: &Path,
-    value: Value,
+    plan: Plan,
     output: impl Write,
 ) -> Check<ExitCode> {
-    let plan_sha256 = hex_digest(&Sha256::digest(serde_json::to_vec(&value)?));
-    run_plan(
-        config,
-        profile_name,
-        results,
-        serde_json::from_value(value)?,
-        plan_sha256,
-        output,
-    )
+    run_plan(config, profile_name, results, plan, None)?.report(output)
+}
+
+struct LocalJobResult {
+    directory: PathBuf,
+    exit_code: u8,
+}
+
+impl LocalJobResult {
+    fn report(&self, mut output: impl Write) -> Check<ExitCode> {
+        writeln!(output, "{}", self.directory.display())?;
+        output.flush()?;
+        Ok(ExitCode::from(self.exit_code))
+    }
 }
 
 fn run_plan(
@@ -1420,9 +1469,8 @@ fn run_plan(
     profile_name: &str,
     results: &Path,
     plan: Plan,
-    plan_sha256: String,
-    mut output: impl Write,
-) -> Check<ExitCode> {
+    plan_sha256: Option<String>,
+) -> Check<LocalJobResult> {
     if config["profiles"].get(profile_name).is_none() {
         return Err("Select a configured local VM profile".into());
     }
@@ -1452,6 +1500,9 @@ fn run_plan(
     plan.validate(windows)?;
     if let Some(publication) = &plan.publish_base {
         publication.validate(&config, &profile, windows)?;
+        if plan_sha256.is_none() {
+            return Err("Missing provisioning plan digest".into());
+        }
     }
     install_signals()?;
     let exe = std::env::current_exe()?.canonicalize()?;
@@ -1668,9 +1719,8 @@ fn run_plan(
     } else {
         directory
     };
-    writeln!(output, "{}", destination.display())?;
-    output.flush()?;
-    Ok(ExitCode::from(
-        job.receipt["exitCode"].as_u64().unwrap_or(1) as u8,
-    ))
+    Ok(LocalJobResult {
+        directory: destination,
+        exit_code: job.receipt["exitCode"].as_u64().unwrap_or(1) as u8,
+    })
 }

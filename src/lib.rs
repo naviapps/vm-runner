@@ -14,6 +14,7 @@ mod host_command;
 mod local_plan;
 mod local_workspace;
 mod process_identity;
+mod process_supervisor;
 mod receipt;
 mod runner_archive;
 mod runner_cli;
@@ -410,7 +411,7 @@ fn run_receipt(arguments: impl ExactSizeIterator<Item = OsString>) -> Check<()> 
                 .ok_or("Invalid guest artifact size limit")?;
             let artifact =
                 archive::collect_tart(io::stdin().lock(), Path::new(staging), root, limit)?;
-            writeln!(io::stdout().lock(), "{artifact}")?;
+            writeln!(io::stdout().lock(), "{}", serde_json::to_string(&artifact)?)?;
             return Ok(());
         }
         Some("--publish-tart-collection-v1") => {
@@ -432,7 +433,7 @@ fn run_receipt(arguments: impl ExactSizeIterator<Item = OsString>) -> Check<()> 
                     );
                 }
             };
-            let artifact = archive::publish_tart_collection(
+            let artifact = archive::publish_tart_collection_receipt(
                 Path::new(staging),
                 collection,
                 io::stdin().lock(),

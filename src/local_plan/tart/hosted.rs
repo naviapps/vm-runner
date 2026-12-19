@@ -446,7 +446,7 @@ impl HostedProvider for HostedTart {
         let mut published = archive::publish_tart_collection(
             staging.path(),
             TartCollection::Hosted(name),
-            serde_json::to_vec(&pending)?.as_slice(),
+            &pending,
         )?;
         published["path"] = json!(destination);
         Ok(published)

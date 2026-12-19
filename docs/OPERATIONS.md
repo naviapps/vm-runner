@@ -191,7 +191,7 @@ cat >"$recipe/plan.json" <<EOF
 EOF
 vm-runner --config provision.toml preflight --config-only
 job_directory=$(vm-runner --config provision.toml run-local-plan macos-26 \
-  --results "$recipe/results" <"$recipe/plan.json")
+  --results "$recipe/results" --candidate-config candidate.toml <"$recipe/plan.json")
 ```
 
 The execution lease is shared with local jobs and Actions. Publication follows
@@ -229,6 +229,13 @@ and the size and SHA-256 of supplied archives and command input.
 `guestShutdownCompleted` records clean shutdown, and `publishedClone` includes
 the base `name`, `manifest_sha256`, disk `identity` and vendor image provenance
 when present.
+
+The optional `--candidate-config OUTPUT` creates a new mode-0600 configuration
+from the exact successful publication receipt. The output parent directory
+must already exist, and the output name must be unused before provisioning.
+If candidate configuration creation fails, the finished receipt and published
+base remain available. For an earlier successful job, generate the configuration
+separately instead:
 
 ```sh
 (
@@ -333,7 +340,9 @@ window; incomplete provider cleanup remains explicit and blocks new execution.
 VM Runner invokes the configured GitHub CLI with host credentials,
 collects and validates queue inventories, and performs registration and removal.
 Mutation payloads travel on stdin. API errors retain only the HTTP status and
-command exit status alongside the requested endpoint.
+command exit status alongside the requested endpoint. Each API invocation has a
+60-second deadline and captures at most 64 MiB of response data and 1 MiB of
+diagnostics. An oversized response fails the API request.
 
 If GitHub pagination returns an inconsistent inventory, discovery discards all
 candidates and scans again from the first page once. If the second scan is also

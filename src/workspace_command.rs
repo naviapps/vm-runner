@@ -3,6 +3,7 @@
 use crate::Check;
 use crate::archive::MAXIMUM_BYTES;
 use crate::config::{RESERVED, guest_env, guest_paths, windows_path};
+use crate::local_plan::GuestCommand;
 use crate::receipt::lower_hex;
 use serde_json::{Map, Value, json};
 
@@ -275,7 +276,7 @@ fn command_data(request: &Request) -> Check<Command> {
 
 /// The provider applies the configured tool path and environment. Keep the
 /// generated metadata, working directory and command's timeout in the step.
-pub(crate) fn native_step(request: Request, timeout: Value, stdin: bool) -> Check<Value> {
+pub(crate) fn native_step(request: Request, timeout: f64, stdin: bool) -> Check<GuestCommand> {
     let Command {
         mut argv,
         mut environment,
@@ -299,7 +300,11 @@ pub(crate) fn native_step(request: Request, timeout: Value, stdin: bool) -> Chec
         wrapped.append(&mut argv);
         argv = wrapped;
     }
-    Ok(
-        json!({"argv":argv,"env":environment,"cwd":request.workspace,"timeout":timeout,"stdin":stdin}),
-    )
+    Ok(GuestCommand {
+        argv,
+        env: environment,
+        cwd: Some(request.workspace),
+        timeout,
+        stdin,
+    })
 }

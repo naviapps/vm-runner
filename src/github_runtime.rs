@@ -1,12 +1,12 @@
 //! Host-only GitHub CLI transport and complete queue observations.
 
-use crate::{Check, config::repository_policy, github_policy};
+use crate::{Check, config::repository_policy, github_policy, process_supervisor};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::{Read, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::io::Write;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -116,21 +116,6 @@ pub(crate) fn wait_delay(duration: Duration, cancel: &AtomicBool) -> Result<()> 
     }
 }
 
-fn terminate(child: &mut Child) {
-    // Each gh invocation is its own process group. Reap even when the group
-    // leader has exited and a descendant is still holding a capture pipe.
-    if let Ok(pid) = i32::try_from(child.id()) {
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    let _ = child.wait();
-}
-
-struct Output {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
 enum AttemptError {
     Timeout,
     Failure(Failure),
@@ -140,88 +125,40 @@ fn attempt(
     command: &mut Command,
     body: Option<Vec<u8>>,
     cancel: &AtomicBool,
-) -> std::result::Result<Output, AttemptError> {
-    if cancelled(cancel) {
-        return Err(AttemptError::Failure(Failure::Cancelled));
-    }
-    let transport_error = || AttemptError::Failure(Failure::runtime("GitHub CLI transport failed"));
-    let mut child = command
-        .process_group(0)
+) -> std::result::Result<process_supervisor::Output, AttemptError> {
+    const MAXIMUM_STDOUT: u64 = 64 * 1024 * 1024;
+    const MAXIMUM_STDERR: u64 = 1024 * 1024;
+    command
         .stdin(if body.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| transport_error())?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stdin = child.stdin.take();
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    thread::scope(|scope| {
-        let stdout = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let stderr = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let writer = scope.spawn(move || {
-            // Like communicate(), a peer closing its input early is not a
-            // transport failure when the command's own exit is available.
-            if let (Some(mut stdin), Some(body)) = (stdin, body)
-                && let Err(error) = stdin.write_all(&body)
-                && error.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(error);
-            }
-            Ok(())
-        });
-        loop {
-            // Do not reap the process-group leader while descendants may still
-            // hold its pipes: the PID must remain reserved until termination.
-            if stdout.is_finished() && stderr.is_finished() && writer.is_finished() {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        writer
-                            .join()
-                            .map_err(|_| transport_error())?
-                            .map_err(|_| transport_error())?;
-                        let stdout = stdout
-                            .join()
-                            .map_err(|_| transport_error())?
-                            .map_err(|_| transport_error())?;
-                        let stderr = stderr
-                            .join()
-                            .map_err(|_| transport_error())?
-                            .map_err(|_| transport_error())?;
-                        return Ok(Output {
-                            status,
-                            stdout,
-                            stderr,
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        terminate(&mut child);
-                        return Err(transport_error());
-                    }
-                }
-            }
-            if cancelled(cancel) {
-                terminate(&mut child);
-                return Err(AttemptError::Failure(Failure::Cancelled));
-            }
-            if Instant::now() >= deadline {
-                terminate(&mut child);
-                return Err(AttemptError::Timeout);
-            }
-            thread::sleep(CHECK_INTERVAL);
-        }
-    })
+        .stderr(Stdio::piped());
+    let transport_error = || AttemptError::Failure(Failure::runtime("GitHub CLI transport failed"));
+    let output = process_supervisor::capture(
+        command,
+        body.map(|body| move |stdin: &mut ChildStdin| stdin.write_all(&body)),
+        Instant::now() + REQUEST_TIMEOUT,
+        || cancelled(cancel),
+        MAXIMUM_STDOUT,
+        MAXIMUM_STDERR,
+    )
+    .map_err(|error| match error {
+        process_supervisor::Failure::Interrupted => AttemptError::Failure(Failure::Cancelled),
+        process_supervisor::Failure::Timeout { .. } => AttemptError::Timeout,
+        process_supervisor::Failure::Transport => transport_error(),
+    })?;
+    if output.input_result.is_err() {
+        return Err(transport_error());
+    }
+    if output.stdout_oversized {
+        return Err(AttemptError::Failure(Failure::runtime(
+            "GitHub CLI output exceeded its limit",
+        )));
+    }
+    Ok(output)
 }
 
 fn http_status(stderr: &[u8]) -> Option<u16> {

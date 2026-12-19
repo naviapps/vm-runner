@@ -1,12 +1,12 @@
 //! Direct host process execution with an exclusive process group and bounded I/O.
 
-use crate::Check;
+use crate::{Check, process_supervisor};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::io::{self, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -92,26 +92,6 @@ impl std::error::Error for Failure {}
 
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 
-fn kill(child: &mut Child) {
-    // Keep the leader unreaped while any capture pipe is open so its process
-    // group cannot have been reused before this signal.
-    if let Ok(pid) = i32::try_from(child.id()) {
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    let _ = child.wait();
-}
-
-fn read_bounded(mut input: impl Read, limit: u64) -> io::Result<(Vec<u8>, bool)> {
-    let mut data = Vec::new();
-    input.by_ref().take(limit + 1).read_to_end(&mut data)?;
-    let oversized = data.len() as u64 > limit;
-    if oversized {
-        data.truncate(limit as usize);
-        io::copy(&mut input, &mut io::sink())?;
-    }
-    Ok((data, oversized))
-}
-
 pub(super) struct Output {
     pub stdout: Vec<u8>,
 }
@@ -149,14 +129,7 @@ fn run_with_input(
     capture: bool,
     log: &mut File,
 ) -> Result<Output> {
-    if super::super::cancelled() {
-        return Err(Failure::Interrupted);
-    }
-    if Instant::now() >= deadline {
-        return Err(Failure::Timeout { stderr: vec![] });
-    }
-    let mut child = command
-        .process_group(0)
+    command
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -167,75 +140,40 @@ fn run_with_input(
         } else {
             Stdio::from(log.try_clone().map_err(|_| Failure::Transport)?)
         })
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| Failure::Transport)?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take().expect("piped diagnostics");
-    let stdin = child.stdin.take();
-    let result = thread::scope(|scope| {
-        let reader = scope.spawn(move || match stdout {
-            Some(stdout) => read_bounded(stdout, MAXIMUM_STDOUT),
-            None => Ok((Vec::new(), false)),
-        });
-        let diagnostics = scope.spawn(move || read_bounded(stderr, MAXIMUM_STDERR));
-        let writer = scope.spawn(move || {
-            if let (Some(mut stdin), Some(write_input)) = (stdin, input)
-                && let Err(error) = write_input(&mut stdin)
-                && error.kind() != io::ErrorKind::BrokenPipe
-            {
-                return Err(error);
-            }
-            Ok(())
-        });
-        let status: Result<ExitStatus> = loop {
-            if reader.is_finished() && diagnostics.is_finished() && writer.is_finished() {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => {}
-                    Err(_) => {
-                        kill(&mut child);
-                        break Err(Failure::Transport);
-                    }
-                }
-            }
-            if super::super::cancelled() {
-                kill(&mut child);
-                break Err(Failure::Interrupted);
-            }
-            if Instant::now() >= deadline {
-                kill(&mut child);
-                break Err(Failure::Timeout { stderr: vec![] });
-            }
-            thread::sleep(INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
-        };
-        let (stderr, _) = diagnostics
-            .join()
-            .map_err(|_| Failure::Transport)?
-            .map_err(|_| Failure::Transport)?;
-        let (stdout, oversized) = reader
-            .join()
-            .map_err(|_| Failure::Transport)?
-            .map_err(|_| Failure::Transport)?;
-        let input_result = writer.join().map_err(|_| Failure::Transport)?;
-        let status = match status {
-            Ok(status) => status,
-            Err(Failure::Timeout { .. }) => return Err(Failure::Timeout { stderr }),
-            Err(error) => return Err(error),
-        };
-        if !status.success() {
+        .stderr(Stdio::piped());
+    let result = process_supervisor::capture(
+        &mut command,
+        input,
+        deadline,
+        super::super::cancelled,
+        MAXIMUM_STDOUT,
+        MAXIMUM_STDERR,
+    )
+    .map_err(|error| match error {
+        process_supervisor::Failure::Timeout { stderr } => Failure::Timeout { stderr },
+        process_supervisor::Failure::Interrupted => Failure::Interrupted,
+        process_supervisor::Failure::Transport => Failure::Transport,
+    })
+    .and_then(|output| {
+        if !output.status.success() {
             return Err(Failure::Exit {
-                code: status
+                code: output
+                    .status
                     .code()
-                    .unwrap_or_else(|| -status.signal().unwrap_or(1)),
-                stderr,
+                    .unwrap_or_else(|| -output.status.signal().unwrap_or(1)),
+                stderr: output.stderr,
             });
         }
-        input_result.map_err(|_| Failure::Transport)?;
-        if oversized {
+        output.input_result.map_err(|_| Failure::Transport)?;
+        if output.stdout_oversized {
             return Err(Failure::Oversized);
         }
-        Ok((Output { stdout }, stderr))
+        Ok((
+            Output {
+                stdout: output.stdout,
+            },
+            output.stderr,
+        ))
     });
     match result {
         Ok((output, stderr)) => {

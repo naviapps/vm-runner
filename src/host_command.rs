@@ -57,11 +57,7 @@ pub(crate) fn run_cancellable(
         &mut reaped,
     );
     if result.is_err() && !reaped {
-        if let Ok(pid) = i32::try_from(child.id()) {
-            // This invocation owns the group, including Git credential helpers.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-        }
-        let _ = child.wait();
+        crate::process_supervisor::kill_group(&mut child);
     }
     result
 }

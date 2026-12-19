@@ -239,36 +239,56 @@ fn plan(
     input: Option<Value>,
     staging: &Path,
     windows: bool,
-    timeout: Value,
-) -> Check<Value> {
+    timeout: f64,
+) -> Check<local_plan::Plan> {
+    let profile = options
+        .profile
+        .as_deref()
+        .ok_or("Missing workspace profile")?;
     let source = &capture["source"];
     let archive = &source["archive"];
     let selection = &source["sourceFiles"];
     let sources = &capture["sourceReceipt"];
-    let mut workspace = json!({"kind":"direct-workspace", "profile":options.profile, "command":options.argv, "source":source});
-    let mut job = json!({
-        "schema":1,
-        "prefix":"workspace-",
-        "context":{"kind":"direct-workspace","profile":options.profile},
-        "source":{"kind":archive["format"],"path":staging.join("workspace.archive"),"bytes":archive["bytes"],"sha256":archive["sha256"]},
-        "announceJobDirectory":options.announce,
-        "guestOffline":options.offline,
-        "digestOwnerIdentity":input.is_some(),
-        "collect":if windows { json!({"kind":"windows"}) } else { json!({"kind":"tart","root":"artifacts","maximumBytes":archive::MAXIMUM_BYTES}) },
-    });
-    if !sources.is_null() {
-        workspace["sources"] = sources.clone();
-        job["gitSources"] = json!({"path":staging.join("sources.zip"),"bytes":sources["bytes"],"sha256":sources["sha256"],"manifestSha256":sources["manifestSHA256"]});
-    }
-    if let Some(input) = input {
-        workspace["commandInput"] = input.clone();
-        job["commandInput"] = json!({"path":staging.join("command.stdin"),"bytes":input["bytes"],"sha256":input["sha256"]});
-    }
     let text = |value: &Value, name: &str| -> Check<String> {
         Ok(value[name]
             .as_str()
             .ok_or_else(|| format!("Missing workspace capture {name}"))?
             .to_owned())
+    };
+    let bytes = |value: &Value| -> Check<u64> {
+        value["bytes"]
+            .as_u64()
+            .ok_or("Missing workspace capture bytes".into())
+    };
+    let source_spec = local_plan::SourceSpec {
+        kind: text(archive, "format")?,
+        path: staging.join("workspace.archive"),
+        bytes: bytes(archive)?,
+        sha256: text(archive, "sha256")?,
+        read_only: false,
+    };
+    let mut workspace = json!({"kind":"direct-workspace", "profile":profile, "command":options.argv, "source":source});
+    let git_sources = if sources.is_null() {
+        None
+    } else {
+        workspace["sources"] = sources.clone();
+        Some(local_plan::GitSourceSpec {
+            path: staging.join("sources.zip"),
+            bytes: bytes(sources)?,
+            sha256: text(sources, "sha256")?,
+            manifest_sha256: text(sources, "manifestSHA256")?,
+        })
+    };
+    let command_input = if let Some(input) = input {
+        let spec = local_plan::CommandInput {
+            path: staging.join("command.stdin"),
+            bytes: bytes(&input)?,
+            sha256: text(&input, "sha256")?,
+        };
+        workspace["commandInput"] = input;
+        Some(spec)
+    } else {
+        None
     };
     let request = workspace_command::Request {
         windows,
@@ -283,15 +303,17 @@ fn plan(
         source_fingerprint: text(source, "contentSha256")?,
         selection_file: text(selection, "file")?,
         selection_sha256: text(selection, "sha256")?,
-        sources: !sources.is_null(),
+        sources: git_sources.is_some(),
     };
-    job["workspace"] = workspace;
-    job["steps"] = json!([workspace_command::native_step(
-        request,
-        timeout,
-        options.guest_stdin.is_some()
-    )?]);
-    Ok(job)
+    let step = workspace_command::native_step(request, timeout, options.guest_stdin.is_some())?;
+    let mut plan =
+        local_plan::Plan::direct_workspace(profile, windows, source_spec, workspace, step);
+    plan.git_sources = git_sources;
+    plan.digest_owner_identity = command_input.is_some();
+    plan.command_input = command_input;
+    plan.announce_job_directory = options.announce;
+    plan.guest_offline = options.offline;
+    Ok(plan)
 }
 
 pub(crate) fn run(
@@ -348,10 +370,11 @@ pub(crate) fn run(
         .map(|path| capture_stdin(path, &staging.join("command.stdin"), limit))
         .transpose()?;
     let capture = capture(&options, &root, &staging, limit, windows)?;
+    let timeout = timeout.as_f64().ok_or("Invalid workspace timeout")?;
     let plan = plan(
         &options, prepared, capture, input, &staging, windows, timeout,
     )?;
-    local_plan::run_value(config, profile_name, &results, plan, output)
+    local_plan::run_direct(config, profile_name, &results, plan, output)
 }
 
 #[cfg(test)]
@@ -471,30 +494,37 @@ mod tests {
                 input,
                 &staging,
                 windows,
-                json!(25),
+                25.0,
             )?;
-            assert_eq!(job["workspace"]["source"], captured["source"]);
-            assert_eq!(job["workspace"]["command"], json!(options.argv));
-            assert_eq!(job["announceJobDirectory"], true);
-            assert_eq!(job["steps"][0]["stdin"], !windows);
-            assert_eq!(job["steps"][0]["timeout"], 25);
-            assert_eq!(job["steps"][0]["cwd"], "{workspace}");
-            let environment = &job["steps"][0]["env"];
+            let workspace = job.workspace.as_ref().unwrap();
+            assert_eq!(workspace["source"], captured["source"]);
+            assert_eq!(workspace["command"], json!(options.argv));
+            let source = job.source.as_ref().unwrap();
+            assert_eq!(source.kind, if windows { "zip" } else { "tar" });
+            assert_eq!(
+                source.bytes,
+                captured["source"]["archive"]["bytes"].as_u64().unwrap()
+            );
+            assert_eq!(
+                source.sha256,
+                captured["source"]["archive"]["sha256"].as_str().unwrap()
+            );
+            assert!(job.announce_job_directory);
+            let step = &job.steps[0];
+            assert_eq!(step.stdin, !windows);
+            assert_eq!(step.timeout, 25.0);
+            assert_eq!(step.cwd.as_deref(), Some("{workspace}"));
+            let environment = &step.env;
             assert_eq!(
                 environment["VM_RUNNER_SOURCE_FINGERPRINT"],
                 captured["source"]["contentSha256"]
             );
             assert_eq!(environment["VM_RUNNER_SOURCE_MANIFEST"], Value::Null);
             assert_eq!(environment["CUSTOM"], "{workspace}");
-            let argv = job["steps"][0]["argv"].as_array().unwrap();
+            let argv = &step.argv;
             assert_eq!(
                 argv[argv.len() - 4..],
-                [
-                    json!(""),
-                    json!("$(literal); &"),
-                    json!("{other}"),
-                    json!("{workspace}")
-                ]
+                ["", "$(literal); &", "{other}", "{workspace}"]
             );
             let archive = fs::File::open(staging.join("workspace.archive"))?;
             if windows {
@@ -506,7 +536,7 @@ mod tests {
                     environment["VM_RUNNER_SOURCE_FILES"],
                     r"{workspace}\.vm-runner-source-files.json"
                 );
-                assert_eq!(job["collect"]["kind"], "windows");
+                assert_eq!(job.collect.as_ref().unwrap().kind, "windows");
             } else {
                 let mut tar = tar::Archive::new(archive);
                 let mut names = Vec::new();
@@ -523,9 +553,10 @@ mod tests {
                     environment["PATH"],
                     "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
                 );
-                assert_eq!(job["workspace"]["commandInput"]["bytes"], 0);
-                assert!(job["workspace"]["commandInput"].get("path").is_none());
-                assert_eq!(job["digestOwnerIdentity"], true);
+                assert_eq!(workspace["commandInput"]["bytes"], 0);
+                assert!(workspace["commandInput"].get("path").is_none());
+                assert!(job.digest_owner_identity);
+                assert_eq!(job.command_input.as_ref().unwrap().bytes, 0);
             }
         }
         Ok(())

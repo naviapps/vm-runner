@@ -270,11 +270,7 @@ fn download(file: &File, url: &str, cancelled: &impl Fn() -> bool) -> Check<()> 
             };
         }
         if cancelled() || result.is_err() {
-            if let Ok(pid) = i32::try_from(child.id()) {
-                // Own the download process group and reap it before cleanup.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
-            let _ = child.wait();
+            crate::process_supervisor::kill_group(&mut child);
             return Err("Official runner download interrupted".into());
         }
         std::thread::sleep(Duration::from_millis(50));

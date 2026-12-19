@@ -147,19 +147,23 @@ fn run(arguments: Vec<OsString>) -> Check<ExitCode> {
         "run-local-plan" => {
             if help {
                 println!(
-                    "Usage: vm-runner --config PATH run-local-plan PROFILE --results DIRECTORY < PLAN_JSON"
+                    "Usage: vm-runner --config PATH run-local-plan PROFILE --results DIRECTORY [--candidate-config OUTPUT] < PLAN_JSON"
                 );
             } else {
-                let [profile, flag, results] = remaining else {
-                    return invalid_arguments(command);
+                let (profile, results, candidate) = match remaining {
+                    [profile, flag, results] if flag == "--results" => (profile, results, None),
+                    [profile, flag, results, option, destination]
+                        if flag == "--results" && option == "--candidate-config" =>
+                    {
+                        (profile, results, Some(Path::new(destination)))
+                    }
+                    _ => return invalid_arguments(command),
                 };
-                if flag != "--results" {
-                    return invalid_arguments(command);
-                }
                 return local_plan::run(
                     &configuration_path(config.as_deref(), command)?,
                     profile.to_str().ok_or("Profile must be UTF-8")?,
                     Path::new(results),
+                    candidate,
                     io::stdin().lock(),
                     io::stdout().lock(),
                 );

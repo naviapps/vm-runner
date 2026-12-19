@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 struct Fixture {
@@ -73,15 +73,23 @@ tools_root = "/Users/runner/tools"
     }
 
     fn run(&self, plan: &Value) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vm-runner"))
-            .args([
-                "--config",
-                self.directory.join("config.toml").to_str().unwrap(),
-                "run-local-plan",
-                "fixture",
-                "--results",
-                self.directory.join("results").to_str().unwrap(),
-            ])
+        self.run_candidate(plan, None)
+    }
+
+    fn run_candidate(&self, plan: &Value, candidate: Option<&Path>) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vm-runner"));
+        command.args([
+            "--config",
+            self.directory.join("config.toml").to_str().unwrap(),
+            "run-local-plan",
+            "fixture",
+            "--results",
+            self.directory.join("results").to_str().unwrap(),
+        ]);
+        if let Some(candidate) = candidate {
+            command.arg("--candidate-config").arg(candidate);
+        }
+        let mut child = command
             .env_clear()
             .env("HOME", &self.directory)
             .env("PATH", "/usr/bin:/bin")
@@ -227,4 +235,45 @@ fn source_free_provisioning_plan_retains_exact_input_identity_on_failure() {
     assert!(receipt["provisioningInputs"]["source"].is_null());
     assert!(receipt["cacheCreateAttempted"].is_null());
     assert!(receipt["publishedClone"].is_null());
+}
+
+#[test]
+fn candidate_configuration_preflight_and_failed_run_preserve_destination() {
+    let fixture = Fixture::new();
+    let destination = fixture.directory.join("candidate.toml");
+    let output = fixture.run_candidate(&fixture.plan, Some(&destination));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires publishBase"));
+    assert!(!destination.exists());
+    fixture.assert_no_job();
+
+    let mut plan = fixture.plan.clone();
+    plan["publishBase"] = json!({"name":"candidate"});
+    fs::write(&destination, "existing candidate").unwrap();
+    let output = fixture.run_candidate(&plan, Some(&destination));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
+    assert_eq!(
+        fs::read_to_string(&destination).unwrap(),
+        "existing candidate"
+    );
+    fixture.assert_no_job();
+    fs::remove_file(&destination).unwrap();
+
+    std::os::unix::fs::symlink(fixture.directory.join("missing"), &destination).unwrap();
+    let output = fixture.run_candidate(&plan, Some(&destination));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
+    assert!(fs::symlink_metadata(&destination).unwrap().is_symlink());
+    fixture.assert_no_job();
+    fs::remove_file(&destination).unwrap();
+
+    let output = fixture.run_candidate(&plan, Some(&destination));
+    assert_eq!(output.status.code(), Some(1), "{:?}", output.stderr);
+    let path = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    let record: Value =
+        serde_json::from_slice(&fs::read(path.join("lease.json")).unwrap()).unwrap();
+    assert_eq!(record["state"], "finished");
+    assert_eq!(record["exitCode"], 1);
+    assert!(!destination.exists());
 }

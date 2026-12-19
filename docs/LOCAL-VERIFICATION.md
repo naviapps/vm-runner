@@ -362,6 +362,8 @@ Optional plan fields include:
   containing `context`, `artifactsCollected`, `exitCode` or `error`.
   This is suitable for project-owned checks of collected evidence.
 - `publishBase` for [Tart candidate base creation](OPERATIONS.md#create-a-candidate-base).
+  Add `--candidate-config OUTPUT` after `--results DIRECTORY` to create a private,
+  new configuration from this job's finished successful publication receipt.
   Specify a new VM `name`, an optional expected `manifestSha256`, and an optional
   stopped local `seed` with `name` and exact `identity`. A provisioning plan can
   omit `source` when it publishes a Tart base using commands and command input.

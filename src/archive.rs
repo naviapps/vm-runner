@@ -31,6 +31,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use rustix::process::RawUid;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
@@ -113,17 +114,28 @@ pub(super) fn stat_identity(stat: &Stat) -> impl PartialEq {
     )
 }
 
+// Keep the established identity array on the wire while using native integers
+// internally. Device and inode types vary across Unix targets.
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct StagedIdentity(i128, i128, i128, i128, i64, i64);
+
+impl StagedIdentity {
+    fn read(metadata: &Stat) -> Result<Self> {
+        let nanoseconds =
+            |seconds: i128, fraction: i128| i64::try_from(seconds * 1_000_000_000 + fraction);
+        Ok(Self(
+            metadata.st_dev.into(),
+            metadata.st_ino.into(),
+            metadata.st_mode.into(),
+            metadata.st_size.into(),
+            nanoseconds(metadata.st_mtime.into(), metadata.st_mtime_nsec.into())?,
+            nanoseconds(metadata.st_ctime.into(), metadata.st_ctime_nsec.into())?,
+        ))
+    }
+}
+
 pub(super) fn staged_identity(metadata: &Stat) -> Result<Value> {
-    let nanoseconds =
-        |seconds: i128, fraction: i128| i64::try_from(seconds * 1_000_000_000 + fraction);
-    Ok(json!([
-        metadata.st_dev,
-        metadata.st_ino,
-        metadata.st_mode,
-        metadata.st_size,
-        nanoseconds(metadata.st_mtime.into(), metadata.st_mtime_nsec.into())?,
-        nanoseconds(metadata.st_ctime.into(), metadata.st_ctime_nsec.into())?,
-    ]))
+    Ok(serde_json::to_value(StagedIdentity::read(metadata)?)?)
 }
 
 fn require_directory_owner(directory: &File, owner: RawUid) -> io::Result<()> {
@@ -526,6 +538,18 @@ impl<R: Read, W: Write> Read for RetainedTar<R, W> {
 const TART_COLLECTION_ARCHIVE: &str = "guest-results.tar";
 const TART_HOSTED_ARCHIVE: &str = "pending";
 const TART_HOSTED_CHANGED: &str = "Guest artifact archive differs from its collection receipt";
+const TART_LOCAL_CHANGED: &str = "Guest artifact collection changed before publication";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StagedTartCollection {
+    bytes: u64,
+    sha256: String,
+    staged_identity: StagedIdentity,
+    stage_identity: StagedIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory_identity: Option<StagedIdentity>,
+}
 
 // The caller owns staging and supplies this receipt after Tart exits cleanly.
 pub(super) fn collect_tart(
@@ -533,28 +557,36 @@ pub(super) fn collect_tart(
     staging: &Path,
     root: &str,
     limit: u64,
-) -> Result<Value> {
+) -> Result<StagedTartCollection> {
     require_tart_collection_root(root)?;
-    let mut receipt = stage_artifact(&staging.join(TART_COLLECTION_ARCHIVE), |output| {
-        let retained = RetainedTar {
-            input,
-            output: ArchiveStream::new(
-                BufWriter::new(output),
-                limit,
-                "Guest artifact archive exceeds size limit",
-            ),
-        };
-        let mut stream = BufReader::with_capacity(64 * 1024, retained);
-        extract_tart_contents(&mut stream, staging, root, limit)?;
-        // The TAR reader stops at the end marker. Retain and hash the full transport.
-        io::copy(&mut stream, &mut io::sink())?;
-        stream.into_inner().output.finish()
-    })?;
+    let (bytes, sha256, staged_identity) =
+        stage_artifact(&staging.join(TART_COLLECTION_ARCHIVE), |output| {
+            let retained = RetainedTar {
+                input,
+                output: ArchiveStream::new(
+                    BufWriter::new(output),
+                    limit,
+                    "Guest artifact archive exceeds size limit",
+                ),
+            };
+            let mut stream = BufReader::with_capacity(64 * 1024, retained);
+            extract_tart_contents(&mut stream, staging, root, limit)?;
+            // The TAR reader stops at the end marker. Retain and hash the full transport.
+            io::copy(&mut stream, &mut io::sink())?;
+            stream.into_inner().output.finish()
+        })?;
     let stage = open_root(staging)?;
-    receipt["stageIdentity"] = staged_identity(&fstat(&stage)?)?;
-    receipt["directoryIdentity"] =
-        staged_identity(&statat(&stage, root, AtFlags::SYMLINK_NOFOLLOW)?)?;
-    Ok(receipt)
+    Ok(StagedTartCollection {
+        bytes,
+        sha256,
+        staged_identity,
+        stage_identity: StagedIdentity::read(&fstat(&stage)?)?,
+        directory_identity: Some(StagedIdentity::read(&statat(
+            &stage,
+            root,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?)?),
+    })
 }
 
 fn require_tart_collection_root(root: &str) -> Result<()> {
@@ -569,35 +601,28 @@ pub(super) enum TartCollection<'a> {
     Hosted(&'a OsStr),
 }
 
-pub(super) fn publish_tart_collection(
+impl TartCollection<'_> {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Local(root) => require_tart_collection_root(root),
+            Self::Hosted(name) if Path::new(name).file_name() != Some(*name) => {
+                Err("Expected an artifact destination filename".into())
+            }
+            Self::Hosted(_) => Ok(()),
+        }
+    }
+}
+
+pub(super) fn publish_tart_collection_receipt(
     staging: &Path,
     collection: TartCollection<'_>,
     input: impl Read,
 ) -> Result<Value> {
     const RECEIPT_BYTES: u64 = 4 * 1024;
-    let (pending, name, root, changed, exists) = match collection {
-        TartCollection::Local(root) => {
-            require_tart_collection_root(root)?;
-            (
-                TART_COLLECTION_ARCHIVE,
-                OsStr::new(TART_COLLECTION_ARCHIVE),
-                Some(root),
-                "Guest artifact collection changed before publication",
-                "Guest artifact destination already exists",
-            )
-        }
-        TartCollection::Hosted(name) => {
-            if Path::new(name).file_name() != Some(name) {
-                return Err("Expected an artifact destination filename".into());
-            }
-            (
-                TART_HOSTED_ARCHIVE,
-                name,
-                None,
-                TART_HOSTED_CHANGED,
-                "Refusing to replace an existing artifact",
-            )
-        }
+    collection.validate()?;
+    let changed = match collection {
+        TartCollection::Local(_) => TART_LOCAL_CHANGED,
+        TartCollection::Hosted(_) => TART_HOSTED_CHANGED,
     };
     let mut encoded = Vec::new();
     input.take(RECEIPT_BYTES + 1).read_to_end(&mut encoded)?;
@@ -605,12 +630,38 @@ pub(super) fn publish_tart_collection(
         return Err(changed.into());
     }
     let receipt: Value = serde_json::from_slice(&encoded).map_err(|_| changed)?;
-    if root.is_none()
-        && (receipt.as_object().is_none_or(|fields| fields.len() != 4)
-            || receipt["bytes"]
-                .as_u64()
-                .is_none_or(|bytes| bytes > MAXIMUM_BYTES))
+    if matches!(collection, TartCollection::Hosted(_))
+        && receipt.as_object().is_none_or(|fields| fields.len() != 4)
     {
+        return Err(changed.into());
+    }
+    let receipt: StagedTartCollection = serde_json::from_value(receipt).map_err(|_| changed)?;
+    publish_tart_collection(staging, collection, &receipt)
+}
+
+pub(super) fn publish_tart_collection(
+    staging: &Path,
+    collection: TartCollection<'_>,
+    receipt: &StagedTartCollection,
+) -> Result<Value> {
+    collection.validate()?;
+    let (pending, name, root, changed, exists) = match collection {
+        TartCollection::Local(root) => (
+            TART_COLLECTION_ARCHIVE,
+            OsStr::new(TART_COLLECTION_ARCHIVE),
+            Some(root),
+            TART_LOCAL_CHANGED,
+            "Guest artifact destination already exists",
+        ),
+        TartCollection::Hosted(name) => (
+            TART_HOSTED_ARCHIVE,
+            name,
+            None,
+            TART_HOSTED_CHANGED,
+            "Refusing to replace an existing artifact",
+        ),
+    };
+    if root.is_none() && (receipt.directory_identity.is_some() || receipt.bytes > MAXIMUM_BYTES) {
         return Err(changed.into());
     }
     let destination = open_root(staging.parent().ok_or(changed)?)?;
@@ -630,12 +681,10 @@ pub(super) fn publish_tart_collection(
         || FileType::from_raw_mode(archive.st_mode) != FileType::RegularFile
         || archive.st_nlink != 1
         || archive.st_size <= 0
-        || receipt["bytes"].as_u64() != Some(u64::try_from(archive.st_size)?)
-        || !receipt["sha256"]
-            .as_str()
-            .is_some_and(|digest| crate::receipt::lower_hex(digest, &[64]))
-        || receipt["stageIdentity"] != staged_identity(&stage_info)?
-        || receipt["stagedIdentity"] != staged_identity(&archive)?
+        || receipt.bytes != u64::try_from(archive.st_size)?
+        || !crate::receipt::lower_hex(&receipt.sha256, &[64])
+        || receipt.stage_identity != StagedIdentity::read(&stage_info)?
+        || receipt.staged_identity != StagedIdentity::read(&archive)?
     {
         return Err(changed.into());
     }
@@ -644,7 +693,7 @@ pub(super) fn publish_tart_collection(
         if !private(&fstat(&destination)?)
             || !private(&directory)
             || FileType::from_raw_mode(directory.st_mode) != FileType::Directory
-            || receipt["directoryIdentity"] != staged_identity(&directory)?
+            || receipt.directory_identity.as_ref() != Some(&StagedIdentity::read(&directory)?)
         {
             return Err(changed.into());
         }
@@ -669,7 +718,7 @@ pub(super) fn publish_tart_collection(
         renameat_with(&destination, name, &stage, pending, rename)?;
         return Err(conflict(error));
     }
-    Ok(json!({"bytes": receipt["bytes"], "sha256": receipt["sha256"]}))
+    Ok(json!({"bytes": receipt.bytes, "sha256": receipt.sha256}))
 }
 
 // Hosted jobs retain an opaque ZIP. Admit the same guest TAR entries as local collection
@@ -678,7 +727,7 @@ pub(super) fn archive_tart_artifacts(
     input: impl Read,
     pending: &Path,
     limit: u64,
-) -> Result<Option<Value>> {
+) -> Result<Option<StagedTartCollection>> {
     let mut input = BufReader::new(input.take(limit + 1));
     if input.fill_buf()?.is_empty() {
         return match pending.symlink_metadata() {
@@ -687,7 +736,7 @@ pub(super) fn archive_tart_artifacts(
             Ok(_) => Err(TART_HOSTED_CHANGED.into()),
         };
     }
-    let mut receipt = stage_artifact(pending, |output| {
+    let (bytes, sha256, staged_identity) = stage_artifact(pending, |output| {
         let mut zip = ZipWriter::new(
             BufWriter::new(output),
             limit,
@@ -732,8 +781,13 @@ pub(super) fn archive_tart_artifacts(
             .parent()
             .ok_or("Expected a staged artifact directory")?,
     )?;
-    receipt["stageIdentity"] = staged_identity(&fstat(&stage)?)?;
-    Ok(Some(receipt))
+    Ok(Some(StagedTartCollection {
+        bytes,
+        sha256,
+        staged_identity,
+        stage_identity: StagedIdentity::read(&fstat(&stage)?)?,
+        directory_identity: None,
+    }))
 }
 
 fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u64) -> Result<()> {
@@ -901,7 +955,7 @@ fn receive_windows_artifact(
 fn stage_artifact(
     pending: &Path,
     write: impl FnOnce(&mut File) -> Result<(u64, String)>,
-) -> Result<Value> {
+) -> Result<(u64, String, StagedIdentity)> {
     let name = pending
         .file_name()
         .ok_or("Expected a staged artifact filename")?;
@@ -914,8 +968,8 @@ fn stage_artifact(
             file.sync_all()?;
             Ok(result)
         })?;
-    let identity = staged_identity(&fstat(&file)?)?;
-    Ok(json!({ "bytes": bytes, "sha256": sha256, "stagedIdentity": identity }))
+    let identity = StagedIdentity::read(&fstat(&file)?)?;
+    Ok((bytes, sha256, identity))
 }
 
 pub(super) fn capture_tart_helper(
@@ -1131,5 +1185,119 @@ mod test_support {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tart_collection_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn archive_bytes() -> Result<Vec<u8>> {
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(7);
+        header.set_mode(0o644);
+        archive.append_data(&mut header, "artifacts/result.txt", &b"success"[..])?;
+        Ok(archive.into_inner()?)
+    }
+
+    #[test]
+    fn typed_tart_collection_preserves_cli_receipt_and_publication() -> Result<()> {
+        let bytes = archive_bytes()?;
+        for hosted in [false, true] {
+            for through_cli in [false, true] {
+                let root = tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir()?;
+                let root_path = root.path().canonicalize()?;
+                let stage = tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir_in(&root_path)?;
+                let collection = || {
+                    if hosted {
+                        TartCollection::Hosted(OsStr::new("archive.zip"))
+                    } else {
+                        TartCollection::Local("artifacts")
+                    }
+                };
+                let receipt = if hosted {
+                    archive_tart_artifacts(
+                        bytes.as_slice(),
+                        &stage.path().join(TART_HOSTED_ARCHIVE),
+                        MAXIMUM_BYTES,
+                    )?
+                    .unwrap()
+                } else {
+                    collect_tart(bytes.as_slice(), stage.path(), "artifacts", MAXIMUM_BYTES)?
+                };
+                let wire = serde_json::to_value(&receipt)?;
+                assert_eq!(wire["bytes"], receipt.bytes);
+                assert_eq!(wire["sha256"], receipt.sha256);
+                assert_eq!(wire["stageIdentity"].as_array().unwrap().len(), 6);
+                assert_eq!(wire["stagedIdentity"].as_array().unwrap().len(), 6);
+                assert_eq!(wire.as_object().unwrap().len(), if hosted { 4 } else { 5 });
+                assert_eq!(wire.get("directoryIdentity").is_some(), !hosted);
+                let published = if through_cli {
+                    publish_tart_collection_receipt(
+                        stage.path(),
+                        collection(),
+                        serde_json::to_vec(&receipt)?.as_slice(),
+                    )?
+                } else {
+                    publish_tart_collection(stage.path(), collection(), &receipt)?
+                };
+                assert_eq!(
+                    published,
+                    json!({"bytes": receipt.bytes, "sha256": receipt.sha256})
+                );
+                let filename = if hosted {
+                    "archive.zip"
+                } else {
+                    TART_COLLECTION_ARCHIVE
+                };
+                assert_eq!(fs::metadata(root_path.join(filename))?.len(), receipt.bytes);
+                if !hosted {
+                    assert_eq!(
+                        fs::read(root_path.join("artifacts/result.txt"))?,
+                        b"success"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tart_collection_rejects_invalid_receipt_and_staged_archive_change() -> Result<()> {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let root_path = root.path().canonicalize()?;
+        let stage = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&root_path)?;
+        let pending = stage.path().join(TART_HOSTED_ARCHIVE);
+        let receipt =
+            archive_tart_artifacts(archive_bytes()?.as_slice(), &pending, MAXIMUM_BYTES)?.unwrap();
+        let mut wire = serde_json::to_value(&receipt)?;
+        wire["extra"] = json!(true);
+        let destination = OsStr::new("archive.zip");
+        let error = publish_tart_collection_receipt(
+            stage.path(),
+            TartCollection::Hosted(destination),
+            serde_json::to_vec(&wire)?.as_slice(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), TART_HOSTED_CHANGED);
+        fs::write(&pending, b"changed")?;
+        let error =
+            publish_tart_collection(stage.path(), TartCollection::Hosted(destination), &receipt)
+                .unwrap_err();
+        assert_eq!(error.to_string(), TART_HOSTED_CHANGED);
+        assert!(pending.exists());
+        assert!(!root_path.join(destination).exists());
+        Ok(())
     }
 }

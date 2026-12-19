@@ -8,6 +8,7 @@ use super::{
 use crate::archive::{self, TartCollection};
 use crate::digest::{DigestReader, hex_digest};
 use crate::process_identity::{self, Observation};
+use crate::process_supervisor::kill_group;
 use crate::tart_runtime::Context;
 use crate::{Check, config, receipt, tart_host};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -154,14 +155,6 @@ fn deadline(timeout: Duration) -> Check<Instant> {
     Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| "Invalid Tart command timeout".into())
-}
-
-fn kill_group(child: &mut Child) {
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // The short-lived command's process group is dedicated to this execution.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    let _ = child.wait();
 }
 
 fn wait(child: &mut Child, deadline: Instant) -> Check<ExitStatus> {
@@ -1258,7 +1251,7 @@ impl Provider for TartJob {
         let mut published = archive::publish_tart_collection(
             staging.path(),
             TartCollection::Local(root),
-            serde_json::to_vec(&pending)?.as_slice(),
+            &pending,
         )?;
         published["file"] = json!("guest-results.tar");
         job.receipt["artifactArchive"] = published;
