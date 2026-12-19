@@ -3,6 +3,7 @@
 mod archive;
 mod archive_policy;
 mod archive_writer;
+mod candidate_config;
 mod cli_policy;
 mod config;
 mod controller_runtime;

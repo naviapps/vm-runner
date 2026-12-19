@@ -50,6 +50,8 @@ example with no private dependencies, use the [independent project check](exampl
 - [Local verification](docs/LOCAL-VERIFICATION.md) covers source capture and results.
 - [Operations](docs/OPERATIONS.md) covers [macOS](docs/OPERATIONS.md#macos-arm64),
   [Windows](docs/OPERATIONS.md#windows-arm64) and [Actions enrollment](docs/OPERATIONS.md#workflow-eligibility).
+- [Prepared macOS bases](docs/OPERATIONS.md#macos-profile-adoption-and-storage-migration)
+  covers creation, verification and adoption of custom tool environments.
 - [Controller releases](docs/CONTROLLER-RELEASE.md) covers idle switches and rollback.
 
 ## Develop VM Runner

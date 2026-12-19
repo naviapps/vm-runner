@@ -255,19 +255,11 @@ Normal Tart jobs and Actions keep their usual networking.
 
 ## Prepared guest environments
 
-Use [profile adoption](OPERATIONS.md#macos-profile-adoption-and-storage-migration)
+Use [candidate base creation and adoption](OPERATIONS.md#macos-profile-adoption-and-storage-migration)
 to record the identity and tool manifest of a prepared macOS base. The profile
 checks the stopped base's disk identity before cloning and its
 `tools_root/manifest.json` before project code. A missing or changed base or
 manifest fails the job. The guest is always a separate clone.
-
-Prepare a vendor-derived base using a dedicated provisioning clone. Install
-and verify its tools, remove setup inputs, shut down the guest cleanly and use
-Tart to clone the stopped provisioning VM to its prepared-base name. Follow the
-[profile adoption procedure](OPERATIONS.md#macos-profile-adoption-and-storage-migration)
-for disk identity and tool manifest verification. Enroll the stopped clone in a
-candidate profile and verify the native tools on a fresh clone before adoption.
-Keep project outputs in their developer workspace.
 
 For Windows, follow the [baseline setup](OPERATIONS.md#windows-arm64) and
 [baseline publication procedure](#publish-a-windows-baseline). Source-only caches
@@ -369,6 +361,10 @@ Optional plan fields include:
   directory, receipt, profile and guest paths. It may return a JSON object
   containing `context`, `artifactsCollected`, `exitCode` or `error`.
   This is suitable for project-owned checks of collected evidence.
+- `publishBase` for [Tart candidate base creation](OPERATIONS.md#create-a-candidate-base).
+  Specify a new VM `name`, an optional expected `manifestSha256`, and an optional
+  stopped local `seed` with `name` and exact `identity`. A provisioning plan can
+  omit `source` when it publishes a Tart base using commands and command input.
 
 Each local job has a UUID, private result directory, `vm.log` and durable
 `lease.json`. The caller's selections and test evidence stay in `context`;

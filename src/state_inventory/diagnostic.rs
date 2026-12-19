@@ -19,6 +19,7 @@ const STATES: &[&str] = &[
     "registering",
     "running",
     "collecting",
+    "publishing-base",
     "cancelling",
     "cleanup-required",
     "finished",

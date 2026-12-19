@@ -381,6 +381,19 @@ pub(crate) fn windows_execution(value: &Value) -> Check<Value> {
     }))
 }
 
+pub(crate) fn tart_base_identity(identity: &Value) -> bool {
+    identity.as_object().is_some_and(|identity| {
+        identity.len() == 5
+            && absolute(identity.get("path"))
+            && ["device", "inode"]
+                .iter()
+                .all(|key| identity.get(*key).and_then(Value::as_u64).is_some())
+            && ["ecid", "macAddress"]
+                .iter()
+                .all(|key| text(identity.get(*key)).is_some_and(|value| !value.is_empty()))
+    })
+}
+
 pub(crate) fn tart_source(profile: &Table) -> Check<Option<&str>> {
     if let Some(environment) = profile.get("environment").and_then(Value::as_object) {
         reject_reserved(environment)?;
@@ -412,19 +425,9 @@ pub(crate) fn tart_source(profile: &Table) -> Check<Option<&str>> {
                 );
             }
         }
-        let identity = prepared.get("identity").and_then(Value::as_object);
         if !absolute(profile.get("tools_root"))
             || !digest(prepared.get("manifest_sha256"))
-            || !identity.is_some_and(|identity| {
-                identity.len() == 5
-                    && absolute(identity.get("path"))
-                    && ["device", "inode"]
-                        .iter()
-                        .all(|key| identity.get(*key).and_then(Value::as_u64).is_some())
-                    && ["ecid", "macAddress"]
-                        .iter()
-                        .all(|key| text(identity.get(*key)).is_some_and(|value| !value.is_empty()))
-            })
+            || !prepared.get("identity").is_some_and(tart_base_identity)
         {
             return Err(
                 "Prepared bases require tools_root, exact disk identity and tool manifest".into(),

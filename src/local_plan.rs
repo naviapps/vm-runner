@@ -9,7 +9,7 @@ use crate::{
 };
 use rustix::fs::{Mode, OFlags, openat};
 use rustix::process::getuid;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -111,7 +111,7 @@ struct Plan {
     prefix: String,
     #[serde(default)]
     context: Map<String, Value>,
-    source: SourceSpec,
+    source: Option<SourceSpec>,
     git_sources: Option<GitSourceSpec>,
     profile_overrides: Option<ProfileOverrides>,
     #[serde(default)]
@@ -131,6 +131,24 @@ struct Plan {
     #[serde(default)]
     retained_files: Vec<RetainedFile>,
     postprocess: Option<Postprocess>,
+    publish_base: Option<PublishBase>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PublishBase {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<LocalSeed>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LocalSeed {
+    name: String,
+    identity: Value,
 }
 
 #[derive(Deserialize)]
@@ -423,15 +441,23 @@ impl GuestPaths {
 pub(super) trait Provider {
     fn paths(&self) -> GuestPaths;
     fn create(&mut self, job: &mut Job) -> Check<()>;
-    fn boot(&mut self, job: &mut Job, source: &VerifiedInput, guest_offline: bool) -> Check<()>;
+    fn boot(
+        &mut self,
+        job: &mut Job,
+        source: Option<&VerifiedInput>,
+        guest_offline: bool,
+    ) -> Check<()>;
     fn upload(
         &mut self,
         job: &mut Job,
-        source: &VerifiedInput,
+        source: Option<&VerifiedInput>,
         git_sources: Option<&VerifiedInput>,
     ) -> Check<()>;
     fn execute(&mut self, job: &mut Job, command: &GuestCommand, capture: bool) -> Check<Vec<u8>>;
     fn collect(&mut self, job: &mut Job, collection: &Collection) -> Check<()>;
+    fn publish_base(&mut self, _job: &mut Job, _publication: &PublishBase) -> Check<()> {
+        Err("Prepared base publication requires Tart".into())
+    }
     fn cleanup(&mut self, job: &mut Job) -> Check<()>;
 }
 
@@ -797,12 +823,14 @@ impl Plan {
         {
             return Err("Invalid local job schema, prefix or steps".into());
         }
-        if self.source.kind != if windows { "zip" } else { "tar" }
-            || windows
-                && (self.guest_offline
-                    || self.digest_owner_identity
-                    || self.source.read_only
-                    || self.command_input.is_some())
+        if self.source.as_ref().map_or(
+            windows || self.publish_base.is_none() || self.workspace.is_some(),
+            |source| source.kind != if windows { "zip" } else { "tar" },
+        ) || windows
+            && (self.guest_offline
+                || self.digest_owner_identity
+                || self.source.as_ref().is_some_and(|source| source.read_only)
+                || self.command_input.is_some())
         {
             return Err("Source archive or plan options do not match the VM provider".into());
         }
@@ -875,6 +903,44 @@ impl Plan {
             if !Path::new(&post.argv[0]).is_absolute() {
                 return Err("Host result checker must be an absolute executable".into());
             }
+        }
+        Ok(())
+    }
+}
+
+impl PublishBase {
+    fn validate(&self, config: &Value, profile: &Value, windows: bool) -> Check<()> {
+        if windows {
+            return Err("Prepared base publication requires Tart".into());
+        }
+        if !receipt::valid_vm_name(&self.name)
+            || self
+                .manifest_sha256
+                .as_deref()
+                .is_some_and(|digest| !receipt::lower_hex(digest, &[64]))
+        {
+            return Err("Invalid prepared base name or manifest SHA-256".into());
+        }
+        if !profile["tools_root"].is_string()
+            || profile["os_major"].as_u64().is_none_or(|major| major == 0)
+        {
+            return Err("Prepared base publication requires tools_root and os_major".into());
+        }
+        if let Some(seed) = &self.seed
+            && (!receipt::valid_vm_name(&seed.name)
+                || !config::tart_base_identity(&seed.identity)
+                || seed.name.eq_ignore_ascii_case(&self.name))
+        {
+            return Err("Invalid local Tart seed or candidate name".into());
+        }
+        if config["profiles"].as_object().is_some_and(|profiles| {
+            profiles.values().any(|profile| {
+                profile["prepared_base"]["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&self.name))
+            })
+        }) {
+            return Err("Candidate destination is a configured prepared base".into());
         }
         Ok(())
     }
@@ -1262,13 +1328,15 @@ fn run_postprocess(job: &mut Job, paths: &GuestPaths, post: &Postprocess) -> Che
 fn execute(
     job: &mut Job,
     vm: &mut dyn Provider,
-    source: &VerifiedInput,
+    source: Option<&VerifiedInput>,
     git: Option<&VerifiedInput>,
     plan: &Plan,
     windows: bool,
 ) -> Check<()> {
     collect_retained(job, &plan.retained_files)?;
-    source.verify()?;
+    if let Some(source) = source {
+        source.verify()?;
+    }
     if let Some(git) = git {
         git.verify()?;
     }
@@ -1285,7 +1353,12 @@ fn execute(
     execute_probes(job, vm, &paths, plan, windows)?;
     check_cancelled()?;
     job.state("running")?;
-    job.phase("source-transfer", |job| vm.upload(job, source, git))?;
+    let setup = if source.is_some() || git.is_some() {
+        "source-transfer"
+    } else {
+        "prepare-work"
+    };
+    job.phase(setup, |job| vm.upload(job, source, git))?;
     job.uploaded = true;
     job.phase("operation", |job| {
         for step in &plan.steps {
@@ -1314,7 +1387,14 @@ pub(crate) fn run(
     let plan: Plan = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Invalid local job plan: {error}"))?;
     let config = cli_policy::load_file(config_path, "run-local-plan")?["config"].clone();
-    run_plan(config, profile_name, results, plan, output)
+    run_plan(
+        config,
+        profile_name,
+        results,
+        plan,
+        hex_digest(&Sha256::digest(&bytes)),
+        output,
+    )
 }
 
 pub(crate) fn run_value(
@@ -1324,11 +1404,13 @@ pub(crate) fn run_value(
     value: Value,
     output: impl Write,
 ) -> Check<ExitCode> {
+    let plan_sha256 = hex_digest(&Sha256::digest(serde_json::to_vec(&value)?));
     run_plan(
         config,
         profile_name,
         results,
         serde_json::from_value(value)?,
+        plan_sha256,
         output,
     )
 }
@@ -1338,11 +1420,13 @@ fn run_plan(
     profile_name: &str,
     results: &Path,
     plan: Plan,
+    plan_sha256: String,
     mut output: impl Write,
 ) -> Check<ExitCode> {
     if config["profiles"].get(profile_name).is_none() {
         return Err("Select a configured local VM profile".into());
     }
+    let configured_profile = config["profiles"][profile_name].clone();
     if let Some(overrides) = &plan.profile_overrides {
         if let Some(environment) = &overrides.environment {
             config["profiles"][profile_name]["environment"] = json!(environment);
@@ -1366,17 +1450,26 @@ fn run_plan(
         _ => return Err("Invalid local VM provider".into()),
     };
     plan.validate(windows)?;
+    if let Some(publication) = &plan.publish_base {
+        publication.validate(&config, &profile, windows)?;
+    }
     install_signals()?;
     let exe = std::env::current_exe()?.canonicalize()?;
     let executable_sha256 = digest_file(&File::open(&exe)?)?;
-    let source = VerifiedInput::seal(
-        &plan.source.path,
-        plan.source.bytes,
-        &plan.source.sha256,
-        &plan.source.kind,
-        plan.source.read_only,
-        None,
-    )?;
+    let source = plan
+        .source
+        .as_ref()
+        .map(|source| {
+            VerifiedInput::seal(
+                &source.path,
+                source.bytes,
+                &source.sha256,
+                &source.kind,
+                source.read_only,
+                None,
+            )
+        })
+        .transpose()?;
     let git = plan
         .git_sources
         .as_ref()
@@ -1482,6 +1575,17 @@ fn run_plan(
             job.receipt["sourceHelperSHA256"] = json!(helper_digest);
         }
     }
+    if let Some(publication) = &plan.publish_base {
+        job.receipt["basePublication"] = json!(publication);
+        job.receipt["profileName"] = json!(profile_name);
+        job.receipt["configuredProfile"] = configured_profile;
+        job.receipt["provisioningInputs"] = json!({
+            "planSha256": plan_sha256,
+            "source": source.as_ref().map(|input| json!({"bytes": input.bytes, "sha256": input.sha256})),
+            "gitSources": git.as_ref().map(|input| json!({"bytes": input.bytes, "sha256": input.sha256, "manifestSha256": input.manifest_sha256})),
+            "commandInput": job.command_input.as_ref().map(|input| json!({"bytes": input.bytes, "sha256": input.sha256})),
+        });
+    }
     job.save()?;
     state_journal::sync_parents(&directory)?;
     if plan.announce_job_directory {
@@ -1489,14 +1593,21 @@ fn run_plan(
     }
     let mut vm = provider(&job, windows_helper, tart_helper, plan.guest_offline);
     let operation = match vm.as_mut() {
-        Ok(vm) => execute(&mut job, vm.as_mut(), &source, git.as_ref(), &plan, windows),
+        Ok(vm) => execute(
+            &mut job,
+            vm.as_mut(),
+            source.as_ref(),
+            git.as_ref(),
+            &plan,
+            windows,
+        ),
         Err(error) => Err(error.to_string().into()),
     };
     if let Err(error) = operation {
         job.receipt["error"] = json!(error.to_string());
         job.receipt["exitCode"] = json!(1);
     }
-    let _guard = CleanupGuard::begin();
+    let guard = CleanupGuard::begin();
     if let Ok(vm) = vm.as_mut() {
         if job.uploaded
             && let Some(collection) = &plan.collect
@@ -1522,6 +1633,18 @@ fn run_plan(
             job.receipt["exitCode"] = json!(1);
         }
     }
+    drop(guard);
+    if !INTERRUPTED.load(Ordering::Relaxed)
+        && job.receipt["exitCode"] == 0
+        && let Some(publication) = &plan.publish_base
+        && let Ok(vm) = vm.as_mut()
+        && let Err(error) = job
+            .state("publishing-base")
+            .and_then(|()| job.phase("publish-base", |job| vm.publish_base(job, publication)))
+    {
+        job.receipt["error"] = json!(error.to_string());
+        job.receipt["exitCode"] = json!(1);
+    }
     if INTERRUPTED.load(Ordering::Relaxed) {
         job.receipt["exitCode"] = json!(1);
         job.receipt
@@ -1530,6 +1653,7 @@ fn run_plan(
             .entry("error")
             .or_insert(json!("VM execution interrupted"));
     }
+    let _guard = CleanupGuard::begin();
     let cleanup = match vm.as_mut() {
         Ok(vm) => job.phase("cleanup-vm", |job| vm.cleanup(job)),
         Err(_) => Ok(()),

@@ -56,6 +56,7 @@ image = "ghcr.io/example/base@sha256:{}"
 os_major = 27
 cpu = 2
 memory = 4096
+tools_root = "/Users/runner/tools"
 "#,
                 directory.display(),
                 directory.display(),
@@ -156,4 +157,74 @@ fn failed_provider_admission_publishes_a_finished_failure_and_releases_lease() {
     assert!(!state.join("active-lease.json").exists());
     let lock = fs::File::open(fixture.directory.join("state/controller.lock")).unwrap();
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+}
+
+#[test]
+fn candidate_publication_validates_options_before_taking_host_lease() {
+    let fixture = Fixture::new();
+    let mut plan = fixture.plan.clone();
+    plan.as_object_mut().unwrap().remove("source");
+    assert!(!fixture.run(&plan).status.success());
+    fixture.assert_no_job();
+
+    for publication in [
+        json!({"name":"../candidate"}),
+        json!({"name":"candidate","manifestSha256":"bad"}),
+        json!({"name":"candidate","seed":{"name":"seed","identity":{}}}),
+        json!({"name":"candidate","seed":{"name":"CANDIDATE","identity":{
+            "path":"/inventory/CANDIDATE","device":1,"inode":2,"ecid":"3","macAddress":"00:00"
+        }}}),
+    ] {
+        plan["publishBase"] = publication;
+        let output = fixture.run(&plan);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid"));
+        fixture.assert_no_job();
+    }
+}
+
+#[test]
+fn source_free_provisioning_plan_retains_exact_input_identity_on_failure() {
+    let fixture = Fixture::new();
+    let mut plan = fixture.plan.clone();
+    plan.as_object_mut().unwrap().remove("source");
+    plan["publishBase"] = json!({"name":"candidate"});
+    let recipe = b"exit 0\n";
+    let path = fixture.directory.join("recipe.sh");
+    fs::write(&path, recipe).unwrap();
+    let recipe_sha256: String = Sha256::digest(recipe)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    plan["commandInput"] = json!({"path":path,"bytes":recipe.len(),"sha256":recipe_sha256});
+    plan["steps"][0]["argv"] = json!(["/bin/sh"]);
+    plan["steps"][0]["stdin"] = json!(true);
+    let plan_sha256: String = Sha256::digest(serde_json::to_vec(&plan).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let output = fixture.run(&plan);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(path.join("lease.json")).unwrap()).unwrap();
+    assert_eq!(receipt["state"], "finished");
+    assert_eq!(receipt["exitCode"], 1);
+    assert_eq!(receipt["profileName"], "fixture");
+    assert_eq!(receipt["configuredProfile"], receipt["vmProfile"]);
+    assert_eq!(receipt["basePublication"]["name"], "candidate");
+    assert_eq!(receipt["provisioningInputs"]["planSha256"], plan_sha256);
+    assert_eq!(
+        receipt["provisioningInputs"]["commandInput"]["sha256"],
+        recipe_sha256
+    );
+    assert!(receipt["provisioningInputs"]["source"].is_null());
+    assert!(receipt["cacheCreateAttempted"].is_null());
+    assert!(receipt["publishedClone"].is_null());
 }

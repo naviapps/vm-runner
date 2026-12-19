@@ -2,14 +2,17 @@
 
 pub(crate) mod hosted;
 
-use super::{Collection, GuestCommand, GuestPaths, Job, Provider, VerifiedInput, cancelled};
+use super::{
+    Collection, GuestCommand, GuestPaths, Job, Provider, PublishBase, VerifiedInput, cancelled,
+};
 use crate::archive::{self, TartCollection};
-use crate::digest::DigestReader;
+use crate::digest::{DigestReader, hex_digest};
 use crate::process_identity::{self, Observation};
 use crate::tart_runtime::Context;
 use crate::{Check, config, receipt, tart_host};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
@@ -28,6 +31,7 @@ use tempfile::TempDir;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const WAIT_SLICE: Duration = Duration::from_millis(40);
 const SOURCE_SHARE: &str = "vm-runner-input";
+const MAXIMUM_TOOL_MANIFEST_BYTES: usize = 1024 * 1024;
 const SOURCE_SETUP: &str = r#"
 /bin/mkdir -m 700 "$1" || exit 73
 if [ "$3" = tar ]; then
@@ -49,6 +53,19 @@ elif [ "$3" = shared-tar ]; then
     /usr/bin/tar -xf - -C "$1" <&4 || exit 66
 fi
 (umask 077; set -C; printf '%s' "$2" > "$1/lease.json") || exit 74
+"#;
+const REMOVE_WORK: &str = r#"
+set -eu
+[ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || exit 2
+marker=$1/lease.json
+[ -f "$marker" ] && [ ! -L "$marker" ] && [ -O "$marker" ] || exit 2
+[ "$(/bin/cat "$marker")" = "$2" ]
+/bin/rm -rf -- "$1"
+"#;
+const READ_TOOL_MANIFEST: &str = r#"
+set -eu
+[ -f "$1" ] && [ ! -L "$1" ] || exit 2
+exec /usr/bin/head -c "$2" "$1"
 "#;
 const TRANSFER_SOURCE_HELPER: &str = r#"
 set -eu
@@ -268,17 +285,41 @@ fn run_command_status(
 }
 
 fn context(job: &Job, share: Option<&Path>) -> Check<Context> {
+    let seed = &job.receipt["basePublication"]["seed"];
     Ok(serde_json::from_value(json!({
         "tart": job.host["tart"],
         "home": job.host["tart_home"],
         "volumeUuid": job.host["tart_volume_uuid"],
         "name": job.receipt["name"],
         "image": job.profile["image"],
-        "preparedBase": job.profile["prepared_base"],
+        "preparedBase": if seed.is_null() { &job.profile["prepared_base"] } else { seed },
         "vmIdentity": job.receipt["vmIdentity"],
         "vmProcess": job.receipt["vmProcess"],
         "sourceShare": share,
     }))?)
+}
+
+fn tool_manifest_digest(bytes: &[u8], expected: Option<&str>) -> Check<String> {
+    if bytes.is_empty()
+        || bytes.len() > MAXIMUM_TOOL_MANIFEST_BYTES
+        || serde_json::from_slice::<Value>(bytes).is_err()
+    {
+        return Err("Prepared tool manifest must be nonempty JSON within the size limit".into());
+    }
+    let digest = hex_digest(&Sha256::digest(bytes));
+    if expected.is_some_and(|expected| expected != digest.as_str()) {
+        return Err("Prepared tool manifest SHA-256 differs from publication request".into());
+    }
+    Ok(digest)
+}
+
+fn wait_for_guest_shutdown(process: &mut Child, timeout: Duration) -> Check<()> {
+    let status = wait(process, deadline(timeout)?)
+        .map_err(|error| format!("Guest did not shut down cleanly: {error}"))?;
+    if !status.success() {
+        return Err(format!("Guest did not shut down cleanly ({status})").into());
+    }
+    Ok(())
 }
 
 fn owned_command(context: &Context, argv: &[String]) -> Check<Command> {
@@ -884,9 +925,10 @@ impl TartJob {
             }
         }
         remaining(boot_deadline)?;
-        if let Some(expected) = job.profile["prepared_base"]["manifest_sha256"]
-            .as_str()
-            .map(str::to_owned)
+        if job.receipt["basePublication"]["seed"].is_null()
+            && let Some(expected) = job.profile["prepared_base"]["manifest_sha256"]
+                .as_str()
+                .map(str::to_owned)
         {
             let manifest = format!("{}/manifest.json", text(&job.profile, "tools_root")?);
             let argv = strings(&["/usr/bin/shasum", "-a", "256", &manifest]);
@@ -991,6 +1033,9 @@ impl Provider for TartJob {
             self.require_guest_offline(job)?;
         }
         let initial = context(job, None)?;
+        if let Some(destination) = job.receipt["basePublication"]["name"].as_str() {
+            initial.require_fresh_destination(destination)?;
+        }
         let plan = initial.prepare_clone_with(|mut command, arguments, operation| {
             command.args(arguments);
             run_command(
@@ -1002,7 +1047,9 @@ impl Provider for TartJob {
                 operation,
             )
         })?;
-        if !job.profile["prepared_base"].is_null() {
+        if !job.receipt["basePublication"]["seed"].is_null() {
+            job.receipt["cloneSource"] = job.receipt["basePublication"]["seed"].clone();
+        } else if !job.profile["prepared_base"].is_null() {
             job.receipt["cloneSource"] = job.profile["prepared_base"].clone();
         }
         job.receipt["tartVersion"] = plan["version"].clone();
@@ -1039,17 +1086,24 @@ impl Provider for TartJob {
         Ok(())
     }
 
-    fn boot(&mut self, job: &mut Job, source: &VerifiedInput, guest_offline: bool) -> Check<()> {
-        self.boot_inner(job, Some(source), guest_offline)
+    fn boot(
+        &mut self,
+        job: &mut Job,
+        source: Option<&VerifiedInput>,
+        guest_offline: bool,
+    ) -> Check<()> {
+        self.boot_inner(job, source, guest_offline)
     }
 
     fn upload(
         &mut self,
         job: &mut Job,
-        source: &VerifiedInput,
+        source: Option<&VerifiedInput>,
         git_sources: Option<&VerifiedInput>,
     ) -> Check<()> {
-        source.verify()?;
+        if let Some(source) = source {
+            source.verify()?;
+        }
         let workspace = self.paths.work.clone();
         let marker = json!({"lease": self.paths.lease}).to_string();
         let mut args = strings(&[
@@ -1060,7 +1114,7 @@ impl Provider for TartJob {
             &workspace,
             &marker,
         ]);
-        if source.read_only {
+        if let Some(source) = source.filter(|source| source.read_only) {
             let share = self
                 .share
                 .as_ref()
@@ -1086,7 +1140,7 @@ impl Provider for TartJob {
                 Ok(())
             })?;
             job.receipt["tartSourceArchive"] = json!({"bytes": source.bytes, "sha256": source.sha256, "transport":"read-only-directory"});
-        } else {
+        } else if let Some(source) = source {
             args.push("tar".into());
             self.guest(
                 job,
@@ -1097,8 +1151,21 @@ impl Provider for TartJob {
                 "source transfer",
             )?;
             job.uploaded = true;
+        } else {
+            args.push("none".into());
+            self.guest(
+                job,
+                &args,
+                None,
+                Output::Log,
+                COMMAND_TIMEOUT,
+                "prepare provisioning work",
+            )?;
+            job.uploaded = true;
         }
-        source.verify()?;
+        if let Some(source) = source {
+            source.verify()?;
+        }
         if let Some(git_sources) = git_sources {
             self.install_git_sources(job, git_sources)?;
         }
@@ -1199,6 +1266,140 @@ impl Provider for TartJob {
         Ok(())
     }
 
+    fn publish_base(&mut self, job: &mut Job, publication: &PublishBase) -> Check<()> {
+        let context = context(job, None)?;
+        // The clone command also checks the destination immediately before use.
+        // Here the source is still running, so verify the name after shutdown.
+        let work = self.paths.work.clone();
+        let marker = json!({"lease": self.paths.lease}).to_string();
+        self.guest(
+            job,
+            &strings(&["/bin/sh", "-c", REMOVE_WORK, "vm-runner", &work, &marker]),
+            None,
+            Output::Log,
+            COMMAND_TIMEOUT,
+            "remove provisioning work",
+        )?;
+        let manifest = format!("{}/manifest.json", text(&job.profile, "tools_root")?);
+        let read_limit = (MAXIMUM_TOOL_MANIFEST_BYTES + 1).to_string();
+        let bytes = self.guest(
+            job,
+            &strings(&[
+                "/bin/sh",
+                "-c",
+                READ_TOOL_MANIFEST,
+                "vm-runner",
+                &manifest,
+                &read_limit,
+            ]),
+            None,
+            Output::Capture,
+            COMMAND_TIMEOUT,
+            "read prepared tool manifest",
+        )?;
+        let manifest_sha256 = tool_manifest_digest(&bytes, publication.manifest_sha256.as_deref())?;
+        self.guest(
+            job,
+            &strings(&["/usr/bin/sudo", "-n", "-l", "/sbin/shutdown", "-h", "now"]),
+            None,
+            Output::Log,
+            Duration::from_secs(15),
+            "guest shutdown authorization",
+        )?;
+        self.guest(
+            job,
+            &strings(&["/bin/sync"]),
+            None,
+            Output::Log,
+            COMMAND_TIMEOUT,
+            "sync guest",
+        )?;
+        let shutdown = self.guest_command(
+            job,
+            &strings(&["/usr/bin/sudo", "-n", "/sbin/shutdown", "-h", "now"]),
+            false,
+        )?;
+        job.receipt["guestShutdownRequested"] = json!(true);
+        job.save()?;
+        if run_command(
+            shutdown,
+            &job.log,
+            None,
+            Output::Log,
+            Duration::from_secs(30),
+            "guest shutdown",
+        )
+        .is_err()
+        {
+            // The guest agent may disconnect before acknowledging shutdown.
+            job.receipt["shutdownAcknowledgementLost"] = json!(true);
+            job.save()?;
+        }
+        wait_for_guest_shutdown(
+            self.process.as_mut().ok_or("Missing owned Tart process")?,
+            Duration::from_secs(120),
+        )?;
+        if self.listed_running(&context, self.name(job)?)? {
+            return Err("Guest did not shut down cleanly; source remains running".into());
+        }
+        context.verify()?;
+        job.receipt["guestShutdownCompleted"] = json!(true);
+        job.save()?;
+
+        let clone = strings(&["clone", self.name(job)?, &publication.name]);
+        let command = owned_command(&context, &clone)?;
+        job.receipt["cacheCreateAttempted"] = json!(publication.name);
+        job.save()?;
+        run_command(
+            command,
+            &job.log,
+            None,
+            Output::Log,
+            timeout(&job.profile, "clone_timeout", 1800)?,
+            "publish prepared clone",
+        )?;
+        let destination = context.directory(&publication.name)?;
+        let identity = tart_host::fingerprint(&destination)?;
+        context.verify()?;
+        if !config::tart_base_identity(&identity)
+            || identity["device"] != job.receipt["vmIdentity"]["device"]
+            || identity["inode"] == job.receipt["vmIdentity"]["inode"]
+            || !context
+                .inventory()?
+                .iter()
+                .any(|entry| entry.name == publication.name && !entry.running)
+            || tart_host::fingerprint(&destination)? != identity
+        {
+            return Err("Published clone identity could not be verified".into());
+        }
+        let mut candidate = json!({
+            "name": publication.name,
+            "identity": identity,
+            "manifest_sha256": manifest_sha256,
+        });
+        if publication.seed.is_none()
+            && let Some(image) = job.profile["image"].as_str()
+        {
+            candidate["image"] = json!(image);
+        }
+        let mut candidate_profile = job.profile.clone();
+        if publication.seed.is_some() {
+            candidate_profile
+                .as_object_mut()
+                .ok_or("Invalid Tart publication profile")?
+                .remove("image");
+        }
+        candidate_profile["prepared_base"] = candidate.clone();
+        config::tart_source(
+            candidate_profile
+                .as_object()
+                .ok_or("Invalid Tart publication profile")?,
+        )?;
+        job.receipt["publishedClone"] = candidate;
+        job.receipt["candidateProfile"] = candidate_profile;
+        job.save()
+    }
+
     fn cleanup(&mut self, job: &mut Job) -> Check<()> {
         let result = self.cleanup_owned(job);
         if let Some(mut ethernet) = self.ethernet.take() {
@@ -1217,6 +1418,88 @@ impl Provider for TartJob {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn provisioning_work_requires_the_lease_marker_before_removal() -> Check<()> {
+        let fixture = tempfile::tempdir()?;
+        let work = fixture.path().join("owned-work");
+        let marker = r#"{"lease":"fixture-lease"}"#;
+        let setup = Command::new("/bin/sh")
+            .args(["-c", SOURCE_SETUP, "fixture"])
+            .arg(&work)
+            .args([marker, "none"])
+            .status()?;
+        assert!(setup.success());
+        assert_eq!(fs::read_to_string(work.join("lease.json"))?, marker);
+        fs::write(work.join("input"), b"recipe")?;
+        let remove = |marker: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", REMOVE_WORK, "fixture"])
+                .arg(&work)
+                .arg(marker)
+                .status()
+        };
+        assert!(!remove("another lease")?.success());
+        assert!(work.join("input").exists());
+        let lease = work.join("lease.json");
+        let foreign = fixture.path().join("foreign-marker");
+        fs::rename(&lease, &foreign)?;
+        std::os::unix::fs::symlink(&foreign, &lease)?;
+        assert!(!remove(marker)?.success());
+        assert!(work.join("input").exists());
+        fs::remove_file(&lease)?;
+        fs::rename(&foreign, &lease)?;
+        assert!(remove(marker)?.success());
+        assert!(!work.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_manifest_requires_exact_bounded_json_bytes() -> Check<()> {
+        let fixture = tempfile::tempdir()?;
+        let manifest = fixture.path().join("manifest.json");
+        let bytes = b"{ \"version\": 42 }\n";
+        fs::write(&manifest, bytes)?;
+        let read = |path: &Path| {
+            Command::new("/bin/sh")
+                .args(["-c", READ_TOOL_MANIFEST, "fixture"])
+                .arg(path)
+                .arg((MAXIMUM_TOOL_MANIFEST_BYTES + 1).to_string())
+                .output()
+        };
+        let output = read(&manifest)?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, bytes);
+        let digest = hex_digest(&Sha256::digest(bytes));
+        assert_eq!(tool_manifest_digest(bytes, Some(&digest))?, digest);
+        assert_eq!(tool_manifest_digest(bytes, None)?, digest);
+        assert!(tool_manifest_digest(bytes, Some(&"0".repeat(64))).is_err());
+        assert!(tool_manifest_digest(b"not json", None).is_err());
+        assert!(tool_manifest_digest(b"", None).is_err());
+        let link = fixture.path().join("link");
+        std::os::unix::fs::symlink(&manifest, &link)?;
+        assert!(!read(&link)?.status.success());
+        fs::write(&manifest, vec![b' '; MAXIMUM_TOOL_MANIFEST_BYTES + 2])?;
+        let oversized = read(&manifest)?;
+        assert!(oversized.status.success());
+        assert_eq!(oversized.stdout.len(), MAXIMUM_TOOL_MANIFEST_BYTES + 1);
+        assert!(tool_manifest_digest(&oversized.stdout, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn base_publication_requires_a_successful_observed_vm_exit() -> Check<()> {
+        let mut exited = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn()?;
+        wait_for_guest_shutdown(&mut exited, Duration::from_secs(2))?;
+        let mut failed = Command::new("/bin/sh").args(["-c", "exit 1"]).spawn()?;
+        assert!(wait_for_guest_shutdown(&mut failed, Duration::from_secs(2)).is_err());
+        let mut running = Command::new("/bin/sleep").arg("30").spawn()?;
+        let result = wait_for_guest_shutdown(&mut running, Duration::from_millis(80));
+        running.kill()?;
+        running.wait()?;
+        assert!(result.is_err());
+        Ok(())
+    }
 
     #[test]
     fn direct_workspace_is_nested_beneath_the_owned_tart_work_directory() -> Check<()> {

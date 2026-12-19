@@ -126,43 +126,143 @@ Windows VM and snapshot IDs before any Windows probe.
 ## macOS profile adoption and storage migration
 
 Use a separate candidate configuration and set `host.tart_home` to the absolute
-path of its Tart inventory. Keep `host.state`, repository allowlists, runner
-pins and Windows profiles unchanged during a Tart storage move.
+path of its Tart inventory. Keep the same `host.state` to share the execution
+lease. During a Tart storage move, retain the repository allowlists, runner
+pins and Windows profiles.
 
 A pinned vendor image can run directly. Use `prepared_base` when a project
-needs a locally prepared VM with a sealed tool manifest. Install the project's
-tools in a [dedicated Tart guest](#macos-arm64). Write a `manifest.json` listing
-the inputs you installed under the guest directory configured as `tools_root`,
-such as `/Users/runner/tools`. Supply that path in jobs through
-`VM_RUNNER_TOOLS_ROOT`. Record the digest of the exact manifest bytes from the
-running guest, then shut it down through macOS.
+needs a locally prepared VM with a sealed tool manifest.
+
+### Create a candidate base
+
+Run a project-owned [local plan](LOCAL-VERIFICATION.md#local-execution-api-and-cli)
+with `publishBase` to install tools in an owned Tart clone and retain a new
+stopped base. The selected profile must specify `os_major` and an absolute
+guest `tools_root`. Start from its pinned vendor image or existing prepared
+base. The guest account must be able to shut down macOS noninteractively with
+`sudo -n /sbin/shutdown -h now`.
+
+Keep the provisioning recipe and inputs outside controller state. Install and
+check the tools, write `manifest.json` under `tools_root` describing their
+inputs and revisions, and remove temporary setup files. Keep repositories,
+credentials and runner registrations out of the resulting image. The runner
+removes its lease-owned guest work directory before publication. Leave its
+lease marker intact.
+
+For example, in a private copy of the current configuration `provision.toml`, set
+`tools_root = "/Users/admin/tools"` in the macOS 26 vendor image profile,
+adjusting the path to its guest account. The following source-free recipe
+installs a small executable and its manifest. Choose a new base name for each
+candidate.
 
 ```sh
-TART_HOME="$tart_home" "$tart" exec "$base" \
-  /usr/bin/shasum -a 256 /Users/runner/tools/manifest.json
+recipe=$(mktemp -d)
+cat >"$recipe/provision.sh" <<'SH'
+set -eu
+tools_root=$1
+mkdir -p "$tools_root"
+cat >"$tools_root/example-check" <<'TOOL'
+#!/bin/sh
+set -eu
+test "$(/usr/bin/uname -m)" = arm64
+printf 'example-check 1\n'
+TOOL
+chmod 755 "$tools_root/example-check"
+"$tools_root/example-check"
+tool_sha256=$(shasum -a 256 "$tools_root/example-check" | cut -d ' ' -f 1)
+printf '{"example-check":{"sha256":"%s"}}\n' "$tool_sha256" >"$tools_root/manifest.json"
+SH
+recipe_bytes=$(stat -f %z "$recipe/provision.sh")
+recipe_sha256=$(shasum -a 256 "$recipe/provision.sh" | cut -d ' ' -f 1)
+
+cat >"$recipe/plan.json" <<EOF
+{
+  "schema": 1,
+  "commandInput": {
+    "path": "$recipe/provision.sh",
+    "bytes": $recipe_bytes,
+    "sha256": "$recipe_sha256"
+  },
+  "steps": [
+    { "argv": ["/bin/sh", "-s", "--", "{tools_root}"], "stdin": true, "timeout": 60 }
+  ],
+  "publishBase": { "name": "macos-26-example-v1" }
+}
+EOF
+vm-runner --config provision.toml preflight --config-only
+job_directory=$(vm-runner --config provision.toml run-local-plan macos-26 \
+  --results "$recipe/results" <"$recipe/plan.json")
 ```
 
-Use the [installed VM Runner](../README.md#install) to read the
-stopped base's identity from the same Tart inventory used by the controller.
+The execution lease is shared with local jobs and Actions. Publication follows
+successful installation, checks and any requested collection and postprocessing.
+The runner hashes the nonempty JSON manifest (an ordinary file of at most 1 MiB),
+checks the optional `manifestSha256`, syncs the guest and observes clean shutdown
+before cloning. The destination must be a new name. An existing base is
+preserved. A failed or interrupted publication can require inspection of a
+partial destination through the recovery receipt. When the recipe needs
+additional files, supply a checksummed source TAR as for a regular local plan.
+
+### Start from a local seed
+
+For a VM created from an Apple restore image, complete the initial
+[macOS setup](#macos-arm64) and shut it down cleanly. Read the stopped seed's
+identity from the Tart inventory used by the runner.
 
 ```sh
-vm-runner-receipt --tart-host-v1 fingerprint "$tart_home/vms/$base"
+vm-runner-receipt --tart-host-v1 fingerprint "$tart_home/vms/$seed"
 ```
 
-Set the profile's `os_major` to the running guest's observed macOS major version
-and `tools_root` to the manifest directory. Set `name` and `manifest_sha256`
-in `profiles.<profile>.prepared_base` and copy `path`, `device`, `inode`, `ecid`
-and `macAddress` from the output into its `identity` TOML table. For a base
-prepared from a vendor image, copy the same immutable `image` reference to the
-profile and its `prepared_base` table. Omit both `image` fields for a guest
-created from an Apple restore image. A move to a different inventory requires
-observing the new disk identity.
+Add `seed` to the plan's `publishBase` object with its local VM `name` and the
+complete fingerprint as `identity`. Use a valid configured Tart profile with
+the seed's observed `os_major`, desired `tools_root` and resource settings.
+The seed overrides the profile's clone source for this plan. Provisioning
+uses the same steps and does not require an existing tool manifest in the seed.
+The published candidate has no vendor image provenance.
+
+### Verify and adopt the candidate
+
+The result directory printed by `run-local-plan` contains `lease.json` and
+`vm.log`. Retain the plan, exact provisioning inputs and finished receipt in
+private maintenance storage. `provisioningInputs` records the exact plan digest
+and the size and SHA-256 of supplied archives and command input.
+`guestShutdownCompleted` records clean shutdown, and `publishedClone` includes
+the base `name`, `manifest_sha256`, disk `identity` and vendor image provenance
+when present.
+
+```sh
+(
+  umask 077
+  set -C
+  vm-runner --config provision.toml candidate-config macos-26 \
+    "$job_directory/lease.json" >candidate.toml
+)
+```
+
+`candidate-config` requires a finished successful receipt matching the selected
+configured profile and host storage settings. It prints an updated configuration
+with the published `prepared_base` and its image provenance. Temporary plan
+overrides of `path` and `environment` apply only to provisioning. Keep the
+source configuration and the previous base available for rollback.
+
+If relocating a previously prepared stopped base to another Tart inventory,
+refresh its `identity` with the same `fingerprint` command at the new path.
+The candidate still needs to pass verification with its recorded tool manifest.
 
 1. Verify a fresh clone of each candidate and run representative checks for its
    intended consumers. Cover the project's native toolchain and any cold
-   dependency setup. If a consumer pins the old manifest, update its approved
-   value together with the profile after verifying the candidate.
-2. Keep the original configuration, release and stopped Tart inventory for
+   dependency setup. For the sample tool, use an existing Git workspace:
+
+   ```sh
+   vm-runner --config candidate.toml preflight --config-only
+   vm-runner --config candidate.toml verify-workspace macos-26 \
+     --workspace /absolute/path/to/project --results "$recipe/acceptance" \
+     -- '{tools_root}/example-check'
+   ```
+
+   If a consumer pins the old manifest, update its approved value together with
+   the profile after verifying the candidate.
+2. Keep the original configuration, release and stopped Tart base for
    rollback. Use the [idle switch](CONTROLLER-RELEASE.md#switch-an-idle-host)
    to point launchd at the verified release and candidate configuration. Do
    not move controller state as part of the VM storage change. If state must be
@@ -172,12 +272,12 @@ observing the new disk identity.
    with self-hosted jobs for the affected profiles and consumers. Ensure each
    receipt's clone source identifies the candidate inventory. Local probes and
    UI tests provide separate evidence.
-4. Retire the old Tart inventory only after macOS CI works without it. Check
+4. Retire the old base or inventory only after macOS CI works without it. Check
    the live configuration, process and outstanding recovery records for old
-   storage references. Stop or finish all jobs that can still use that inventory,
-   and check that all VMs in it are stopped. Delete only the identified Tart VMs
-   and the owned Tart storage. Preserve unrelated VM storage and its backups;
-   retiring a Tart inventory does not retire a Parallels VM or its snapshots.
+   base or storage references, and stop or finish any jobs that still use them.
+   Delete only the identified stopped Tart VMs. For a storage migration, retire
+   the old owned Tart storage after checking all VMs in it are stopped. Preserve
+   unrelated storage, Parallels VMs, snapshots and their backups.
 
 ## Operation
 
@@ -503,18 +603,18 @@ and VM cleanup. For an unfinished receipt, follow the
 ### macOS ARM64
 
 Use a pinned ARM64 [Tart vendor image](https://tart.run/quick-start/#vm-images) with a
-working guest agent, such as the image in the macOS 26 example profile. Install
-project tools inside a dedicated guest when a base needs a custom toolchain.
+working guest agent, such as the image in the macOS 26 example profile. For a
+custom toolchain, follow [candidate base creation](#create-a-candidate-base).
 To [start from a reviewed Apple restore image](https://tart.run/quick-start/#creating-a-macos-vm-image-from-scratch),
-use the native Tart executable and the inventory configured in the candidate
-host settings.
+create a dedicated seed VM with the native Tart executable and the inventory
+configured in the candidate host settings.
 
 ```sh
 tart='/absolute/path/to/tart.app/Contents/MacOS/tart'
 tart_home='/absolute/path/to/tart-inventory'
-base=macos-arm64-base
-TART_HOME="$tart_home" "$tart" create --from-ipsw=/absolute/path/to/restore.ipsw "$base"
-TART_HOME="$tart_home" "$tart" run "$base"
+seed=macos-arm64-seed
+TART_HOME="$tart_home" "$tart" create --from-ipsw=/absolute/path/to/restore.ipsw "$seed"
+TART_HOME="$tart_home" "$tart" run "$seed"
 ```
 
 Finish macOS setup in the guest with a dedicated non-root account. Install
@@ -531,6 +631,9 @@ starts a headless clone. Enable automatic login for that isolated account if
 needed. From a second host terminal, confirm `tart exec` can run `/usr/bin/id -u` as the
 non-root account, `/usr/bin/uname -m` returns `arm64`, and
 `/usr/bin/sw_vers -productVersion` reports the intended OS.
+Complete any required OS setup and agreements in the guest. When the seed is
+ready, shut it down through macOS and use the [local seed](#start-from-a-local-seed)
+procedure to create a prepared base.
 
 Profiles that install Git source archives need `/usr/bin/git` from the
 guest's selected Xcode or Command Line Tools. Build the reviewed native

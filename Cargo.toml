@@ -36,6 +36,7 @@ tempfile = "3.27.0"
 toml = { version = "1.2.3", default-features = false, features = [
   "std",
   "parse",
+  "display",
   "serde",
   "preserve_order",
 ] }

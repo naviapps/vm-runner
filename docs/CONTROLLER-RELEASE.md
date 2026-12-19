@@ -54,7 +54,7 @@ On an existing host, compare both parsed plists. A code-only switch points
 `WorkingDirectory` and the native executable to the new installation. The absolute
 configuration path, environment, and label must agree. Keep the configuration
 and its recorded SHA-256 unchanged.
-For a [Tart storage migration](OPERATIONS.md#macos-profile-adoption-and-storage-migration),
+For [prepared base adoption or Tart storage migration](OPERATIONS.md#macos-profile-adoption-and-storage-migration),
 stage a separate private configuration and generate the plist with that path.
 Review its storage and macOS profile changes before switching. The execution
 state and Windows profile must be unchanged. Keep the previous configuration
@@ -119,9 +119,10 @@ separate evidence; do not inject failures into ordinary live jobs.
 
 Record the repository check SHA, deployed commit and fingerprint, runtime path,
 configuration and plist hashes, old runtime and backup plist, and verification run
-links. For a storage migration, record both configurations, the stopped base
-receipts and the cleanup evidence before removing old storage. Keep this record
-and rollback material in private maintenance storage.
+links. For a base adoption or storage migration, record both configurations,
+the stopped base receipts and cleanup evidence before retiring the previous
+base or storage. Keep this record and rollback material in private maintenance
+storage.
 
 If startup fails, keep the execution lease while restoring the prior service.
 If a later job exposes a deployment regression, wait for an idle window and
@@ -129,9 +130,9 @@ reacquire the same lease. Verify the previous runtime's fingerprint and the
 backup plist against the retained versioned release.
 Unload the candidate if it is still loaded, copy the saved plist into a new
 private temporary file in `LaunchAgents`, lint it, rename it to the canonical
-path, and bootstrap. For a storage migration the old plist must point to the
-retained configuration, and the old base identities must still be valid;
-matching mount paths alone are not enough. Check the restored daemon's PID,
+path, and bootstrap. For a base adoption or storage migration, the old plist
+must point to the retained configuration, and the old base identities must
+still be valid. Check the restored daemon's PID,
 working directory and lease ownership before releasing execution. A code-only
 rollback does not change the host configuration or restore a different VM
 baseline.

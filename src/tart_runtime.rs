@@ -195,6 +195,20 @@ impl Context {
         Ok(json!({"image": source, "version": String::from_utf8(version)?.trim()}))
     }
 
+    pub(crate) fn require_fresh_destination(&self, destination: &str) -> Check<()> {
+        self.volume()?;
+        if destination.eq_ignore_ascii_case(&self.name)
+            || exists(&self.directory(destination)?)?
+            || self.inventory()?.iter().any(|entry| {
+                entry.name.eq_ignore_ascii_case(destination)
+                    || (entry.name == self.name && entry.running)
+            })
+        {
+            return Err("Prepared VM destination already exists or source is still running; leave it untouched".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_start(&self) -> Check<Value> {
         self.tart()?;
         self.verify()?;
@@ -306,15 +320,11 @@ impl Context {
                     }
                 } else {
                     self.verify()?;
-                    if source != name
-                        || exists(&self.directory(destination_name)?)?
-                        || self.inventory()?.iter().any(|entry| {
-                            entry.name == destination_name
-                                || (entry.name == self.name && entry.running)
-                        })
-                    {
-                        return Err("Prepared VM destination already exists or source is still running; leave it untouched".into());
+                    if source != name {
+                        return Err("Tart publication source changed".into());
                     }
+                    self.require_fresh_destination(destination_name)?;
+                    self.verify()?;
                 }
             }
             [verb, target, cpu, _, memory, _]
@@ -470,6 +480,58 @@ mod tests {
         );
         own_disk(&mut context)?;
         assert!(context.guard(&args(&["clone", &source, &name])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_seed_requires_the_fingerprinted_stopped_disk() -> Check<()> {
+        let (_temp, mut context) = fixture()?;
+        let seed = context.directory("seed")?;
+        fs::create_dir_all(&seed)?;
+        fs::write(
+            seed.join("config.json"),
+            br#"{"ecid":"seed","macAddress":"00:00"}"#,
+        )?;
+        context.prepared_base = Some(PreparedBase {
+            name: "seed".into(),
+            identity: tart_host::fingerprint(&seed)?,
+        });
+        let plan = |context: &Context, running: bool| {
+            context.prepare_clone_with(|_, arguments, _| {
+                if arguments == ["--version"] {
+                    Ok(b"fixture version\n".to_vec())
+                } else {
+                    Ok(serde_json::to_vec(
+                        &json!([{"Name":"seed","Running":running}]),
+                    )?)
+                }
+            })
+        };
+        assert_eq!(plan(&context, false)?["image"], "seed");
+        assert!(plan(&context, true).is_err());
+        context.prepared_base.as_mut().unwrap().identity["ecid"] = json!("replacement");
+        assert!(plan(&context, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_collisions_are_rejected_without_touching_the_disk() -> Check<()> {
+        let (_temp, mut context) = fixture()?;
+        own_disk(&mut context)?;
+        let candidate = context.directory("candidate")?;
+        fs::create_dir(&candidate)?;
+        fs::write(candidate.join("retained"), b"original")?;
+        assert!(context.require_fresh_destination("candidate").is_err());
+        assert!(
+            context
+                .guard(&args(&["clone", &context.name, "candidate"]))
+                .is_err()
+        );
+        assert_eq!(fs::read(candidate.join("retained"))?, b"original");
+        fs::remove_dir_all(&candidate)?;
+        std::os::unix::fs::symlink(context.home.join("missing"), &candidate)?;
+        assert!(context.require_fresh_destination("candidate").is_err());
+        assert!(candidate.symlink_metadata()?.file_type().is_symlink());
         Ok(())
     }
 

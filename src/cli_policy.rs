@@ -279,13 +279,21 @@ struct LoadRequest {
     cli: Option<Cli>,
 }
 
-fn load_configuration(source: &str, cli: Option<&Cli>) -> Check<Value> {
-    let table = source
+fn parse_configuration(source: &str) -> Check<toml::Table> {
+    source
         .parse::<toml::Table>()
-        .map_err(|error| format!("Invalid TOML configuration: {}", error.message()))?;
+        .map_err(|error| format!("Invalid TOML configuration: {}", error.message()).into())
+}
+
+pub(crate) fn normalize_configuration(table: toml::Table) -> Check<(Value, Table)> {
     let mut config = convert_toml(toml::Value::Table(table))
         .ok_or("Configuration cannot include TOML dates or nonfinite numbers")?;
     let captured = normalize(&mut config)?;
+    Ok((config, captured))
+}
+
+fn load_configuration(table: toml::Table, cli: Option<&Cli>) -> Check<Value> {
+    let (config, captured) = normalize_configuration(table)?;
     let plan = plan(&config, cli);
     Ok(json!({"config": config, "pathEnvironment": captured, "plan": plan}))
 }
@@ -294,18 +302,21 @@ pub(crate) fn load(input: impl Read, output: impl Write) -> Check<()> {
     let request: LoadRequest = serde_json::from_reader(input)?;
     serde_json::to_writer(
         output,
-        &load_configuration(&request.toml, request.cli.as_ref())?,
+        &load_configuration(parse_configuration(&request.toml)?, request.cli.as_ref())?,
     )?;
     Ok(())
 }
 
-pub(crate) fn load_file(path: &Path, command: &str) -> Check<Value> {
+pub(crate) fn read_configuration(path: &Path) -> Check<toml::Table> {
     let source =
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     // Keep line ending handling identical to the existing module entry point.
-    let source = source.replace("\r\n", "\n").replace('\r', "\n");
+    parse_configuration(&source.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+pub(crate) fn load_file(path: &Path, command: &str) -> Check<Value> {
     load_configuration(
-        &source,
+        read_configuration(path)?,
         Some(&Cli {
             command: command.into(),
             profile: None,

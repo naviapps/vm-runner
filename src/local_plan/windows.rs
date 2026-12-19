@@ -627,11 +627,16 @@ impl Provider for Windows {
         windows_host_policy::sharing_policy(&self.restore_baseline(job)?)
     }
 
-    fn boot(&mut self, job: &mut Job, source: &VerifiedInput, guest_offline: bool) -> Check<()> {
+    fn boot(
+        &mut self,
+        job: &mut Job,
+        source: Option<&VerifiedInput>,
+        guest_offline: bool,
+    ) -> Check<()> {
         if guest_offline {
             return Err("Guest offline mode requires Tart".into());
         }
-        source.verify()?;
+        source.ok_or("Missing Windows source archive")?.verify()?;
         self.boot_vm(job)?;
         job.receipt["guest"] = self.inspect(job)?;
         job.save()
@@ -640,9 +645,10 @@ impl Provider for Windows {
     fn upload(
         &mut self,
         job: &mut Job,
-        source: &VerifiedInput,
+        source: Option<&VerifiedInput>,
         git_sources: Option<&VerifiedInput>,
     ) -> Check<()> {
+        let source = source.ok_or("Missing Windows source archive")?;
         source.verify()?;
         job.receipt["sourceArchive"] =
             json!({"bytes": source.bytes, "sha256": source.sha256, "complete": false});

@@ -1,6 +1,9 @@
 //! Public native entry point for configuration, local verification, and Actions.
 
-use crate::{Check, cli_policy, controller_runtime, local_plan, local_workspace, run_receipt};
+use crate::{
+    Check, candidate_config, cli_policy, controller_runtime, local_plan, local_workspace,
+    run_receipt,
+};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +15,7 @@ Usage: vm-runner [--config PATH] COMMAND [OPTIONS]
 
 Commands:
   config-example        Print the bundled example configuration
+  candidate-config      Print configuration using a successfully published Tart base
   preflight             Verify the configured host and repository identities
     --config-only       Validate configuration without host tools or GitHub access
   launch-agent          Print the host's launchd service configuration
@@ -96,6 +100,21 @@ fn run(arguments: Vec<OsString>) -> Check<ExitCode> {
                     .write_all(include_bytes!("../config.example.toml"))?;
             } else {
                 return invalid_arguments(command);
+            }
+        }
+        "candidate-config" => {
+            if help {
+                println!("Usage: vm-runner --config PATH candidate-config PROFILE RECEIPT_JSON");
+            } else {
+                let [profile, receipt] = remaining else {
+                    return invalid_arguments(command);
+                };
+                candidate_config::write(
+                    &configuration_path(config.as_deref(), command)?,
+                    profile.to_str().ok_or("Profile must be UTF-8")?,
+                    Path::new(receipt),
+                    io::stdout().lock(),
+                )?;
             }
         }
         "preflight" if help => println!("Usage: vm-runner --config PATH preflight [--config-only]"),

@@ -184,3 +184,158 @@ fn native_host_operations_do_not_require_an_installed_interpreter() {
     assert_eq!(blocked.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("owns this host: daemon.lock"));
 }
+
+#[test]
+fn candidate_config_uses_successful_publication_without_changing_the_current_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("local.toml");
+    let receipt = root.path().join("lease.json");
+    let candidate_config = root.path().join("candidate.toml");
+    let source = format!(
+        r#"[host]
+state = "~/state"
+tart_home = "~/tart"
+tart = "/missing/tart"
+poll_seconds = 90
+
+[profiles.macos-26]
+provider = "tart"
+enabled = false
+image = "ghcr.io/example/image@sha256:{digest}"
+os_major = 26
+cpu = 6
+memory = 16384
+tools_root = "/opt/tools"
+path = ["/opt/tools/bin"]
+
+[profiles.macos-26.environment]
+KIND = "configured"
+
+[profiles.macos-27]
+provider = "tart"
+enabled = false
+image = "ghcr.io/example/future@sha256:{digest}"
+cpu = 4
+memory = 8192
+
+[repositories."example/app"]
+enabled = false
+id = 1
+workflows = [".github/workflows/check.yml"]
+profiles = ["macos-26", "macos-27"]
+visibility = "private"
+default_branch = "main"
+events = ["push"]
+collect_artifacts = false
+"#,
+        digest = "a".repeat(64)
+    );
+    fs::write(&config, &source).unwrap();
+    let original: toml::Table = source.parse().unwrap();
+    let configured = serde_json::to_value(&original["profiles"]["macos-26"]).unwrap();
+    let mut executed = configured.clone();
+    executed["environment"]["KIND"] = json!("provisioning");
+    executed["path"] = json!(["/tmp/bin"]);
+    let identity = |name: &str, inode: u64| {
+        json!({
+            "path": root.path().join("tart/vms").join(name),
+            "device": 17, "inode": inode, "ecid": "ecid", "macAddress": "mac",
+        })
+    };
+    let arguments = [
+        "--config",
+        config.to_str().unwrap(),
+        "candidate-config",
+        "macos-26",
+        receipt.to_str().unwrap(),
+    ];
+    for from_seed in [false, true] {
+        let mut prepared = json!({"name": "candidate-26", "identity": identity("candidate-26", 1234), "manifest_sha256":"b".repeat(64)});
+        let seed = from_seed
+            .then(|| json!({"name": "apple-seed", "identity": identity("apple-seed", 5678)}));
+        let mut candidate = executed.clone();
+        if from_seed {
+            candidate.as_object_mut().unwrap().remove("image");
+        } else {
+            prepared["image"] = configured["image"].clone();
+        }
+        candidate["prepared_base"] = prepared.clone();
+        let record = json!({
+            "schema": 1, "lease": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "state": "finished", "exitCode": 0, "backend": "tart", "profileName": "macos-26",
+            "host": {"state": root.path().join("state"), "tart_home": root.path().join("tart"), "tart": "/missing/tart"},
+            "configuredProfile": configured, "vmProfile": executed,
+            "basePublication": {"name": "candidate-26", "seed": seed},
+            "publishedClone": prepared, "candidateProfile": candidate,
+        });
+        let record_bytes = serde_json::to_vec(&record).unwrap();
+        fs::write(&receipt, &record_bytes).unwrap();
+        let result = run(root.path(), &arguments);
+        assert!(result.status.success(), "{:?}", result.stderr);
+        let generated: toml::Table = std::str::from_utf8(&result.stdout)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut expected = original.clone();
+        let profile = expected["profiles"]["macos-26"].as_table_mut().unwrap();
+        if from_seed {
+            profile.remove("image");
+        }
+        profile.insert(
+            "prepared_base".into(),
+            serde_json::from_value(prepared).unwrap(),
+        );
+        assert_eq!(generated, expected);
+        assert_eq!(fs::read_to_string(&config).unwrap(), source);
+        assert_eq!(fs::read(&receipt).unwrap(), record_bytes);
+        fs::write(&candidate_config, &result.stdout).unwrap();
+        let checked = run(
+            root.path(),
+            &[
+                "--config",
+                candidate_config.to_str().unwrap(),
+                "preflight",
+                "--config-only",
+            ],
+        );
+        assert!(checked.status.success(), "{:?}", checked.stderr);
+
+        let invalid = [
+            ("state", json!("cleanup-required")),
+            ("exitCode", json!(1)),
+            ("backend", json!("parallels")),
+            ("profileName", json!("macos-27")),
+            ("configuredProfile", json!({})),
+            ("host", json!({})),
+            ("publishedClone", Value::Null),
+            ("candidateProfile", json!({})),
+        ];
+        for (field, value) in [
+            ("manifest_sha256", json!("not-a-digest")),
+            ("identity", json!({"path": "/vm"})),
+            ("name", json!("../unsafe")),
+        ] {
+            let mut broken = record.clone();
+            broken["publishedClone"][field] = value.clone();
+            broken["candidateProfile"]["prepared_base"][field] = value.clone();
+            if field == "name" {
+                broken["basePublication"]["name"] = value;
+            }
+            fs::write(&receipt, serde_json::to_vec(&broken).unwrap()).unwrap();
+            let rejected = run(root.path(), &arguments);
+            assert_eq!(rejected.status.code(), Some(2), "{field}");
+            assert!(rejected.stdout.is_empty(), "{field}");
+        }
+        for (field, value) in invalid {
+            let mut broken = record.clone();
+            broken[field] = value;
+            fs::write(&receipt, serde_json::to_vec(&broken).unwrap()).unwrap();
+            let rejected = run(root.path(), &arguments);
+            assert_eq!(rejected.status.code(), Some(2), "{field}");
+            assert!(rejected.stdout.is_empty(), "{field}");
+        }
+        assert_eq!(fs::read_to_string(&config).unwrap(), source);
+        assert!(!root.path().join("state").exists());
+        assert!(!root.path().join("tart").exists());
+    }
+}
