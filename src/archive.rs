@@ -523,6 +523,8 @@ impl<R: Read, W: Write> Read for RetainedTar<R, W> {
 }
 
 const TART_COLLECTION_ARCHIVE: &str = "guest-results.tar";
+const TART_HOSTED_ARCHIVE: &str = "pending";
+const TART_HOSTED_CHANGED: &str = "Guest artifact archive differs from its collection receipt";
 
 // The caller owns staging and supplies this receipt after Tart exits cleanly.
 pub(super) fn collect_tart(
@@ -561,38 +563,69 @@ fn require_tart_collection_root(root: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) enum TartCollection<'a> {
+    Local(&'a str),
+    Hosted(&'a OsStr),
+}
+
 pub(super) fn publish_tart_collection(
     staging: &Path,
-    root: &str,
+    collection: TartCollection<'_>,
     input: impl Read,
 ) -> Result<Value> {
-    const CHANGED: &str = "Guest artifact collection changed before publication";
     const RECEIPT_BYTES: u64 = 4 * 1024;
-    require_tart_collection_root(root)?;
+    let (pending, name, root, changed, exists) = match collection {
+        TartCollection::Local(root) => {
+            require_tart_collection_root(root)?;
+            (
+                TART_COLLECTION_ARCHIVE,
+                OsStr::new(TART_COLLECTION_ARCHIVE),
+                Some(root),
+                "Guest artifact collection changed before publication",
+                "Guest artifact destination already exists",
+            )
+        }
+        TartCollection::Hosted(name) => {
+            if Path::new(name).file_name() != Some(name) {
+                return Err("Expected an artifact destination filename".into());
+            }
+            (
+                TART_HOSTED_ARCHIVE,
+                name,
+                None,
+                TART_HOSTED_CHANGED,
+                "Refusing to replace an existing artifact",
+            )
+        }
+    };
     let mut encoded = Vec::new();
     input.take(RECEIPT_BYTES + 1).read_to_end(&mut encoded)?;
     if encoded.len() as u64 > RECEIPT_BYTES {
-        return Err(CHANGED.into());
+        return Err(changed.into());
     }
-    let receipt: Value = serde_json::from_slice(&encoded).map_err(|_| CHANGED)?;
-    let destination = open_root(staging.parent().ok_or(CHANGED)?)?;
+    let receipt: Value = serde_json::from_slice(&encoded).map_err(|_| changed)?;
+    if root.is_none()
+        && (receipt.as_object().is_none_or(|fields| fields.len() != 4)
+            || receipt["bytes"]
+                .as_u64()
+                .is_none_or(|bytes| bytes > MAXIMUM_BYTES))
+    {
+        return Err(changed.into());
+    }
+    let destination = open_root(staging.parent().ok_or(changed)?)?;
     let stage: File = openat(
         &destination,
-        staging.file_name().ok_or(CHANGED)?,
+        staging.file_name().ok_or(changed)?,
         DIRECTORY_FLAGS,
         Mode::empty(),
     )?
     .into();
     let owner = rustix::process::geteuid().as_raw();
+    let private = |info: &Stat| info.st_uid == owner && info.st_mode & 0o077 == 0;
     let stage_info = fstat(&stage)?;
-    let destination_info = fstat(&destination)?;
-    let directory = statat(&stage, root, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
-    let archive =
-        statat(&stage, TART_COLLECTION_ARCHIVE, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
-    if [stage_info, destination_info, directory, archive]
-        .iter()
-        .any(|info| info.st_uid != owner || info.st_mode & 0o077 != 0)
-        || FileType::from_raw_mode(directory.st_mode) != FileType::Directory
+    let archive = statat(&stage, pending, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| changed)?;
+    if !private(&stage_info)
+        || !private(&archive)
         || FileType::from_raw_mode(archive.st_mode) != FileType::RegularFile
         || archive.st_nlink != 1
         || archive.st_size <= 0
@@ -601,28 +634,38 @@ pub(super) fn publish_tart_collection(
             .as_str()
             .is_some_and(|digest| crate::receipt::lower_hex(digest, &[64]))
         || receipt["stageIdentity"] != staged_identity(&stage_info)?
-        || receipt["directoryIdentity"] != staged_identity(&directory)?
         || receipt["stagedIdentity"] != staged_identity(&archive)?
     {
-        return Err(CHANGED.into());
+        return Err(changed.into());
+    }
+    if let Some(root) = root {
+        let directory = statat(&stage, root, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| changed)?;
+        if !private(&fstat(&destination)?)
+            || !private(&directory)
+            || FileType::from_raw_mode(directory.st_mode) != FileType::Directory
+            || receipt["directoryIdentity"] != staged_identity(&directory)?
+        {
+            return Err(changed.into());
+        }
     }
 
     let rename = RenameFlags::NOREPLACE;
-    let raw = TART_COLLECTION_ARCHIVE;
     let conflict = |error| {
         if error == Errno::EXIST {
-            "Guest artifact destination already exists".into()
+            exists.into()
         } else {
             Box::<dyn std::error::Error>::from(error)
         }
     };
-    renameat_with(&stage, raw, &destination, raw, rename).map_err(conflict)?;
-    if let Err(error) = renameat_with(&stage, root, &destination, root, rename) {
-        let current = statat(&destination, raw, AtFlags::SYMLINK_NOFOLLOW)?;
+    renameat_with(&stage, pending, &destination, name, rename).map_err(conflict)?;
+    if let Some(root) = root
+        && let Err(error) = renameat_with(&stage, root, &destination, root, rename)
+    {
+        let current = statat(&destination, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if (current.st_dev, current.st_ino) != (archive.st_dev, archive.st_ino) {
-            return Err(CHANGED.into());
+            return Err(changed.into());
         }
-        renameat_with(&destination, raw, &stage, raw, rename)?;
+        renameat_with(&destination, name, &stage, pending, rename)?;
         return Err(conflict(error));
     }
     Ok(json!({"bytes": receipt["bytes"], "sha256": receipt["sha256"]}))
@@ -637,9 +680,13 @@ pub(super) fn archive_tart_artifacts(
 ) -> Result<Option<Value>> {
     let mut input = BufReader::new(input.take(limit + 1));
     if input.fill_buf()?.is_empty() {
-        return Ok(None);
+        return match pending.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(TART_HOSTED_CHANGED.into()),
+        };
     }
-    stage_artifact(pending, |output| {
+    let mut receipt = stage_artifact(pending, |output| {
         let mut zip = ZipWriter::new(
             BufWriter::new(output),
             limit,
@@ -678,8 +725,14 @@ pub(super) fn archive_tart_artifacts(
             return Err("Guest artifact TAR exceeds size limit".into());
         }
         zip.finish()
-    })
-    .map(Some)
+    })?;
+    let stage = open_root(
+        pending
+            .parent()
+            .ok_or("Expected a staged artifact directory")?,
+    )?;
+    receipt["stageIdentity"] = staged_identity(&fstat(&stage)?)?;
+    Ok(Some(receipt))
 }
 
 fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u64) -> Result<()> {

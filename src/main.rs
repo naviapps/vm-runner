@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
-const HOST_ARCHIVE_PROTOCOL: &str = "52";
+const HOST_ARCHIVE_PROTOCOL: &str = "53";
 
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
@@ -392,12 +392,26 @@ fn run() -> Check<()> {
         }
         Some("--publish-tart-collection-v1") => {
             let args: Vec<_> = arguments.skip(1).collect();
-            let [staging, root] = args.as_slice() else {
-                return Err("--publish-tart-collection-v1 requires STAGING ROOT".into());
+            let (staging, collection) = match args.as_slice() {
+                [staging, root] => (
+                    staging,
+                    archive::TartCollection::Local(
+                        root.to_str().ok_or("Guest artifact root is not UTF-8")?,
+                    ),
+                ),
+                [staging, zip, name] if zip == "--zip" => {
+                    (staging, archive::TartCollection::Hosted(name))
+                }
+                _ => {
+                    return Err(
+                        "--publish-tart-collection-v1 requires STAGING ROOT or STAGING --zip NAME"
+                            .into(),
+                    );
+                }
             };
             let artifact = archive::publish_tart_collection(
                 Path::new(staging),
-                root.to_str().ok_or("Guest artifact root is not UTF-8")?,
+                collection,
                 io::stdin().lock(),
             )?;
             writeln!(io::stdout().lock(), "{artifact}")?;

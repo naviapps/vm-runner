@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .archive_tool import _archive_tool, _ArchiveTool
-from .artifacts import staged_artifact_receipt, staged_output
+from .artifacts import staged_output
 from .parallels import Parallels, _require_windows_helper_pin, prepare_windows_source_helper
 from .state import (
     ACTIVE_LOCAL_RECEIPT,
@@ -196,16 +196,6 @@ def tart_archive_command(directory, root, *, exclude=()):
     command = ["/usr/bin/tar", "-cf", "-", "--no-mac-metadata"]
     command.extend("--exclude=" + item for item in exclude)
     return [*command, "-C", directory, root]
-
-
-def collect_tart_archive(
-    vm, command, tool, arguments, pending, limit, *, timeout, log, optional=False
-):
-    native_pending = pending.parent.resolve(strict=True) / pending.name
-    reply = _receive_tart_archive(
-        vm, command, tool, [*arguments, native_pending, str(limit)], timeout=timeout, log=log
-    )
-    return staged_artifact_receipt(pending, reply, limit, optional=optional)
 
 
 def _receive_tart_archive(vm, command, tool, arguments, *, timeout, log):

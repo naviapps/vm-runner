@@ -1,5 +1,6 @@
 """GitHub Actions runner installation on the shared owned Tart lifecycle."""
 
+import json
 import re
 import shlex
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .archive_tool import _archive_tool
-from .artifacts import MAXIMUM_BYTES, staged_output
+from .artifacts import MAXIMUM_BYTES
 from .guest_environment import guest_environment, posix_profile_environment, posix_profile_path
 from .sources import VerifiedSourceArchive
 from .vm import DEFAULT_COMMAND_TIMEOUT, TartVM
@@ -288,7 +289,7 @@ class Tart(TartVM):
         source.verify()
 
     def collect_artifacts(self, directory, destination, *, protocol_cache=None):
-        from .local import collect_tart_archive, tart_archive_command
+        from .local import _receive_tart_archive, tart_archive_command
 
         destination = Path(destination)
         tool = _archive_tool(protocol_cache=protocol_cache)
@@ -300,23 +301,26 @@ class Tart(TartVM):
             directory + "/artifacts",
             *tart_archive_command(directory, "artifacts"),
         ]
-        with staged_output(
-            destination,
-            prefix=".artifact-",
-            optional=True,
-            conflict=RuntimeError("Refusing to replace an existing artifact"),
-        ) as pending:
-            archive = collect_tart_archive(
+        with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".artifact-") as staging:
+            staging = Path(staging).resolve(strict=True)
+            pending = _receive_tart_archive(
                 self,
                 command,
                 tool,
-                ["--archive-tart-artifacts-v2"],
-                pending,
-                MAXIMUM_BYTES,
+                ["--archive-tart-artifacts-v2", staging / "pending", str(MAXIMUM_BYTES)],
                 timeout=4 * DEFAULT_COMMAND_TIMEOUT,
                 log=self.log,
-                optional=True,
             )
-            if archive is None:
+            if pending == b"null\n":
                 return None
-        return {"path": str(destination), **archive}
+            try:
+                published = tool.run(
+                    ["--publish-tart-collection-v1", staging, "--zip", destination.name],
+                    input=pending,
+                    failure="Cannot publish guest artifacts",
+                )
+            except ValueError as error:
+                if str(error) == "Refusing to replace an existing artifact":
+                    raise RuntimeError(str(error)) from None
+                raise
+        return {"path": str(destination), **json.loads(published.stdout)}

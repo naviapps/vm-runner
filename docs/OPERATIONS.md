@@ -336,8 +336,9 @@ mode `0600`.
 Tart streams TAR to the matching Rust host companion. It applies the same path
 and file validation as local Tart collection, caps both the transport and expanded
 bytes, and writes the hosted ZIP without extracting artifact files on the host.
-Hosted TAR input and retained ZIP output may each use up to 64 MiB. Publication
-requires a successful Tart exit.
+Hosted TAR input and retained ZIP output may each use up to 64 MiB. After a
+successful Tart exit, the companion rechecks the staged ZIP and publishes it
+without replacing an existing path.
 
 Windows collection uses the reviewed ARM64 Rust helper. It supports long paths
 and hidden files, rejects reparse points and transfers bounded chunks. It clamps

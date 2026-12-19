@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import io
+import json
 import os
 import socket
 import subprocess
@@ -115,6 +116,7 @@ class TartArtifactTransferTests(unittest.TestCase):
         destination = self.root / "retained.zip"
         receipt = self.vm.collect_artifacts(str(self.root), str(destination))
         packed = destination.read_bytes()
+        self.assertEqual(destination.stat().st_mode & 0o7777, 0o600)
         self.assertFalse((self.root / "artifacts.zip").exists())
         self.assertEqual(
             receipt,
@@ -207,15 +209,35 @@ class TartArtifactTransferTests(unittest.TestCase):
 
         def replace(companion, arguments, **options):
             result = run(companion, arguments, **options)
-            pending = arguments[1]
-            changed = pending.with_name("substitution")
-            changed.write_bytes(b"x" * pending.stat().st_size)
-            changed.chmod(0o600)
-            changed.replace(pending)
+            if arguments[0] == "--archive-tart-artifacts-v2":
+                pending = arguments[1]
+                changed = pending.with_name("substitution")
+                changed.write_bytes(b"x" * pending.stat().st_size)
+                changed.chmod(0o600)
+                changed.replace(pending)
             return result
 
         with (
             patch.object(archive_tool._ArchiveTool, "run", replace),
+            self.assertRaisesRegex(ValueError, "differs from its collection receipt"),
+        ):
+            self.transfer(self.tar_bytes(tarfile.TarInfo("artifacts/file")), destination)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_unexpected_hosted_receipt_fields_cannot_publish(self):
+        destination = self.root / "retained.zip"
+        run = archive_tool._ArchiveTool.run
+
+        def add_field(companion, arguments, **options):
+            result = run(companion, arguments, **options)
+            if arguments[0] == "--archive-tart-artifacts-v2":
+                receipt = json.loads(result.stdout)
+                receipt["unexpected"] = True
+                result.stdout = json.dumps(receipt).encode()
+            return result
+
+        with (
+            patch.object(archive_tool._ArchiveTool, "run", add_field),
             self.assertRaisesRegex(ValueError, "differs from its collection receipt"),
         ):
             self.transfer(self.tar_bytes(tarfile.TarInfo("artifacts/file")), destination)
