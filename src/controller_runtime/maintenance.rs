@@ -4,6 +4,7 @@ use crate::github_policy::{self, QUEUE_STATUSES};
 use crate::github_runtime::{self, Client, Failure, query_value};
 use crate::{Check, cli_policy, config, local_plan, state_inventory, state_journal};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{FlockOperation, flock};
 use serde_json::{Map, Value, json};
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
@@ -67,43 +68,51 @@ fn hold_idle_with(
 ) -> Check<()> {
     let host = &config["host"];
     let state = Path::new(host["state"].as_str().ok_or("Missing host state")?);
-    let _lease = state_journal::acquire(state, OsStr::new("controller.lock"))?;
-    if !state_inventory::unfinished_local(host)?.is_empty() {
-        return Err("A local job still owns recovery".into());
-    }
-    if !state_inventory::unfinished_actions(state)?.is_empty() {
-        return Err("Unfinished Actions receipt requires recovery".into());
-    }
-    for (repository, identity) in config["repositories"]
-        .as_object()
-        .ok_or("Missing repository configuration")?
-    {
-        if identity["enabled"] != true {
-            continue;
+    let lease = state_journal::acquire(state, OsStr::new("controller.lock"))?;
+    let result = (|| {
+        if !state_inventory::unfinished_local(host)?.is_empty() {
+            return Err("A local job still owns recovery".into());
         }
-        let (branch, _, _) = config::repository_policy(identity)?;
-        github.verify(repository, identity)?;
-        for status in QUEUE_STATUSES
-            .iter()
-            .copied()
-            .chain(["waiting", "requested"])
+        if !state_inventory::unfinished_actions(state)?.is_empty() {
+            return Err("Unfinished Actions receipt requires recovery".into());
+        }
+        for (repository, identity) in config["repositories"]
+            .as_object()
+            .ok_or("Missing repository configuration")?
         {
-            let endpoint = format!(
-                "repos/{repository}/actions/runs?branch={}&status={status}&per_page=1",
-                query_value(branch)
-            );
-            let response = github.request(&endpoint)?;
-            let count = response["total_count"].as_u64().ok_or_else(|| {
-                format!("Cannot establish the idle configured queue: {repository}")
-            })?;
-            if count != 0 {
-                return Err(
-                    format!("An enabled repository has an active run: {repository}").into(),
+            if identity["enabled"] != true {
+                continue;
+            }
+            let (branch, _, _) = config::repository_policy(identity)?;
+            github.verify(repository, identity)?;
+            for status in QUEUE_STATUSES
+                .iter()
+                .copied()
+                .chain(["waiting", "requested"])
+            {
+                let endpoint = format!(
+                    "repos/{repository}/actions/runs?branch={}&status={status}&per_page=1",
+                    query_value(branch)
                 );
+                let response = github.request(&endpoint)?;
+                let count = response["total_count"].as_u64().ok_or_else(|| {
+                    format!("Cannot establish the idle configured queue: {repository}")
+                })?;
+                if count != 0 {
+                    return Err(
+                        format!("An enabled repository has an active run: {repository}").into(),
+                    );
+                }
             }
         }
-    }
-    wait()
+        wait()
+    })();
+    // The idle guard never transfers its lease. Release the flock before a
+    // possible concurrent fork's inherited descriptor can delay its closure.
+    let release = flock(&lease, FlockOperation::Unlock);
+    result?;
+    release?;
+    Ok(())
 }
 
 fn wait_for_return() -> Check<()> {
