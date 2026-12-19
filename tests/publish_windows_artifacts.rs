@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::fs::{self, Permissions};

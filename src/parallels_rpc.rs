@@ -63,27 +63,30 @@ impl Request {
     }
 
     fn guest_command(&self) -> Command {
-        let encoded = STANDARD.encode(
-            BOOTSTRAP
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<_>>(),
-        );
-        let mut command = self.command();
-        command.args(["exec", &self.vm_id]);
-        if self.user {
-            command.arg("--current-user");
-        }
-        command.args([
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            &encoded,
-        ]);
-        command
+        guest_command(self.command(), &self.vm_id, self.user)
     }
+}
+
+pub(crate) fn guest_command(mut command: Command, vm_id: &str, user: bool) -> Command {
+    let encoded = STANDARD.encode(
+        BOOTSTRAP
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    command.args(["exec", vm_id]);
+    if user {
+        command.arg("--current-user");
+    }
+    command.args([
+        "powershell.exe",
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        &encoded,
+    ]);
+    command
 }
 
 fn stage_deadline(timeout: Duration, deadline: Option<Instant>) -> Result<Instant, Response> {
@@ -288,7 +291,7 @@ pub(crate) fn command(fd: i32) -> Check<()> {
     if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
         return Err("Expected an inherited status pipe".into());
     }
-    // SAFETY: The Python owner passed this descriptor exclusively for the RPC status.
+    // SAFETY: The caller passed this descriptor exclusively for the RPC status.
     let mut status = unsafe { File::from_raw_fd(fd) };
     if !status.metadata()?.file_type().is_fifo() {
         return Err("Expected an inherited status pipe".into());

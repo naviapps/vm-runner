@@ -187,8 +187,8 @@ fn action_id(fields: &Fields, state: &str) -> Check<Option<i64>> {
 }
 
 // Receipts written before the Rust inventory was introduced may use the legacy
-// UTF-8 BOM, UTF-16 or UTF-32 encodings accepted by Python's JSON decoder.
-fn decode(data: &[u8]) -> Check<Cow<'_, str>> {
+// UTF-8 BOM, UTF-16 or UTF-32 encodings accepted by the earlier decoder.
+pub(super) fn decode(data: &[u8]) -> Check<Cow<'_, str>> {
     enum Encoding {
         Utf8,
         Utf16(bool),

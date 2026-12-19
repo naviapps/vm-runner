@@ -3,40 +3,39 @@ rust = { version = "1.100.0", profile = "minimal", components = "rustfmt,clippy"
   "macos",
   "linux",
 ] }
-python = "3.15.2"
 actionlint = "1.7.12"
 shellcheck = "0.11.0"
-ruff = "0.17.6"
 dprint = "0.65.0"
-uv = { version = "0.13.10", os = ["macos", "linux"] }
-"pypi:pyflakes" = { version = "4.1.0", os = ["macos", "linux"], depends = ["uv"] }
 
 [tasks.check]
 description = "Check the source, lifecycle boundaries, and installed CLI"
 run = [
   { task = "lint" },
   { task = "check-rust" },
-  "mise exec -- python3 -B tools/check-package.py --test-source",
 ]
 
 [tasks.check-package]
-description = "Build and accept an installed VM Runner CLI outside its checkout"
-run = "mise exec -- python3 -B tools/check-package.py"
+description = "Check both native executables in an isolated installation"
+run = "cargo test --locked --test native_cli"
 
 [tasks.check-rust]
-description = "Check the offline receipt verifier"
+description = "Check the native controller and verification tools"
 run = [
   "cargo fmt --all --check",
   "cargo test --locked --all-targets",
   "cargo clippy --locked --all-targets -- -D warnings",
 ]
 
-[tasks.test-python]
-hide = true
-run = "mise exec -- python3 -B -m unittest discover -s tests"
-
 [tasks.lint]
-run = "mise exec -- python3 -B -m tools.quality check"
+run = [
+  "dprint check --config .dprint.json -- .dprint.json .github docs examples README.md Cargo.toml config.example.toml mise.toml",
+  "sh -n examples/minimal/source/check.sh",
+  "shellcheck -- examples/minimal/source/check.sh",
+  "actionlint -shellcheck=shellcheck -pyflakes=",
+]
 
 [tasks.format]
-run = ["mise exec -- python3 -B -m tools.quality format", "cargo fmt --all"]
+run = [
+  "dprint fmt --config .dprint.json -- .dprint.json .github docs examples README.md Cargo.toml config.example.toml mise.toml",
+  "cargo fmt --all",
+]

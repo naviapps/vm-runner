@@ -129,12 +129,12 @@ impl From<&Metadata> for FileFingerprint {
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct SourceIdentity {
+pub(crate) struct SourceIdentity {
     directory: FileFingerprint,
     archive: FileFingerprint,
 }
 
-fn source_identity(path: &Path, sha: &str) -> Check<SourceIdentity> {
+pub(crate) fn source_identity(path: &Path, sha: &str) -> Check<SourceIdentity> {
     if path.as_os_str().as_encoded_bytes().contains(&b':') || !receipt::lower_hex(sha, &[64]) {
         return Err("Invalid Tart source archive path or SHA-256".into());
     }
@@ -170,7 +170,7 @@ fn source_identity(path: &Path, sha: &str) -> Check<SourceIdentity> {
     Ok(identity)
 }
 
-fn verify_source(path: &Path, sha: &str, expected: &SourceIdentity) -> Check<()> {
+pub(crate) fn verify_source(path: &Path, sha: &str, expected: &SourceIdentity) -> Check<()> {
     if source_identity(path, sha)? != *expected {
         return Err(SOURCE_CHANGED.into());
     }
@@ -255,7 +255,7 @@ fn read_source_members(
     Ok(())
 }
 
-fn verify_link(path: &Path, expected: &SourceIdentity) -> Check<()> {
+pub(crate) fn verify_link(path: &Path, expected: &SourceIdentity) -> Check<()> {
     let linked = fs::symlink_metadata(path)?;
     if linked.nlink() != 2 || FileFingerprint::from(&linked) != expected.archive {
         return Err("Shared Tart archive does not match the sealed file".into());

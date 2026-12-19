@@ -18,11 +18,11 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const INVALID: &str = "Invalid GitHub API snapshot";
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-type Result<T> = std::result::Result<T, Failure>;
+pub(crate) type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Failure {
+pub(crate) enum Failure {
     Http {
         method: String,
         endpoint: String,
@@ -36,6 +36,9 @@ enum Failure {
     },
     PaginationLimit,
     Cancelled,
+    Timeout {
+        message: String,
+    },
     Policy {
         message: String,
     },
@@ -44,8 +47,43 @@ enum Failure {
     },
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http {
+                method,
+                endpoint,
+                status,
+                returncode,
+            } => write!(
+                output,
+                "GitHub {method} {endpoint} failed (HTTP {}, exit {returncode})",
+                status.map_or_else(|| "None".into(), |status| status.to_string())
+            ),
+            Self::PaginationChanged {
+                endpoint,
+                page,
+                reason,
+            } => write!(
+                output,
+                "GitHub pagination {reason} for {endpoint} (page {page}); refusing an incomplete inventory"
+            ),
+            Self::PaginationLimit => write!(
+                output,
+                "GitHub pagination limit exceeded; refusing an incomplete inventory"
+            ),
+            Self::Cancelled => write!(output, "GitHub discovery cancelled"),
+            Self::Timeout { message } | Self::Policy { message } | Self::Runtime { message } => {
+                output.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
 impl Failure {
-    fn runtime(message: impl Into<String>) -> Self {
+    pub(crate) fn runtime(message: impl Into<String>) -> Self {
         Self::Runtime {
             message: message.into(),
         }
@@ -60,14 +98,16 @@ fn integer(value: &Value) -> Result<i64> {
     value.as_i64().ok_or_else(|| Failure::runtime(INVALID))
 }
 
-fn convert<T>(value: Check<T>) -> Result<T> {
+pub(crate) fn convert<T>(value: Check<T>) -> Result<T> {
     value.map_err(|error| Failure::Policy {
         message: error.to_string(),
     })
 }
 
 fn cancelled(cancel: &AtomicBool) -> bool {
-    cancel.load(Ordering::Relaxed) || INTERRUPTED.load(Ordering::Relaxed)
+    cancel.load(Ordering::Relaxed)
+        || INTERRUPTED.load(Ordering::Relaxed)
+        || crate::local_plan::cancelled()
 }
 
 extern "C" fn interrupted(_: libc::c_int) {
@@ -89,7 +129,7 @@ fn install_signal_handlers() -> Check<()> {
     Ok(())
 }
 
-fn wait_delay(duration: Duration, cancel: &AtomicBool) -> Result<()> {
+pub(crate) fn wait_delay(duration: Duration, cancel: &AtomicBool) -> Result<()> {
     let deadline = Instant::now() + duration;
     loop {
         if cancelled(cancel) {
@@ -220,12 +260,16 @@ fn http_status(stderr: &[u8]) -> Option<u16> {
     })
 }
 
-struct Client<'a> {
+pub(crate) struct Client<'a> {
     executable: &'a str,
 }
 
-impl Client<'_> {
-    fn request(
+impl<'a> Client<'a> {
+    pub(crate) fn new(executable: &'a str) -> Self {
+        Self { executable }
+    }
+
+    pub(crate) fn request(
         &self,
         endpoint: &str,
         method: &str,
@@ -298,7 +342,7 @@ impl Client<'_> {
         unreachable!("every attempt returns or retries only while attempts remain")
     }
 
-    fn page_batches(
+    pub(crate) fn page_batches(
         &self,
         endpoint: &str,
         key: &str,
@@ -384,7 +428,7 @@ impl Client<'_> {
             .collect())
     }
 
-    fn verify_repository(
+    pub(crate) fn verify_repository(
         &self,
         repository: &str,
         expected: &Value,
@@ -489,7 +533,7 @@ impl Client<'_> {
         })
     }
 
-    fn queued(&self, config: &Value) -> Result<Vec<Candidate>> {
+    pub(crate) fn queued(&self, config: &Value) -> Result<Vec<Candidate>> {
         let mut candidates = match self.scan_queue(config) {
             Err(Failure::PaginationChanged { .. }) => self.scan_queue(config)?,
             result => result?,
@@ -506,7 +550,7 @@ impl Client<'_> {
         Ok(candidates)
     }
 
-    fn remove(
+    pub(crate) fn remove(
         &self,
         repository: &str,
         name: &str,
@@ -585,9 +629,9 @@ fn retain_failure(failure: &mut Option<Failure>, error: Failure) {
     }
 }
 
-type Candidate = (String, Value, Value);
+pub(crate) type Candidate = (String, Value, Value);
 
-fn query_value(value: &str) -> String {
+pub(crate) fn query_value(value: &str) -> String {
     let mut encoded = String::new();
     for byte in value.bytes() {
         match byte {
@@ -602,9 +646,7 @@ fn query_value(value: &str) -> String {
 }
 
 fn operation(request: &Value, batches: &mut Vec<Value>) -> Result<Value> {
-    let client = Client {
-        executable: field(request, "executable")?,
-    };
+    let client = Client::new(field(request, "executable")?);
     let cancel = &AtomicBool::new(false);
     let result = match field(request, "operation")? {
         "request" => client.request(field(request, "endpoint")?, field(request, "method")?, request.get("body").filter(|body| !body.is_null()), request["missing_ok"] == true, cancel)?,
@@ -621,6 +663,7 @@ fn operation(request: &Value, batches: &mut Vec<Value>) -> Result<Value> {
             client.remove(field(request, "repository")?, field(request, "name")?, runner_id, cancel)?;
             Value::Null
         }
+        operation if operation.starts_with("controller-") => crate::controller_runtime::operation(operation, &client, request, cancel)?,
         _ => return Err(Failure::runtime("Unknown GitHub runtime operation")),
     };
     Ok(result)

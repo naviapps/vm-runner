@@ -1,11 +1,10 @@
-//! Public native entry point. VM effects still use the installed runtime bridge.
+//! Public native entry point for configuration, local verification, and Actions.
 
-use crate::{Check, cli_policy, run_receipt};
+use crate::{Check, cli_policy, controller_runtime, local_plan, local_workspace, run_receipt};
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 const USAGE: &str = r#"Run local native verification and trusted Actions in disposable VMs.
 
@@ -21,7 +20,10 @@ Commands:
   recover               Recover unfinished VM jobs
   probe PROFILE         Probe an explicitly provisioned VM profile
   serve [--once]        Run the Actions controller
+  hold-idle             Hold the execution lease during an idle controller switch
+  queue-status          Diagnose a known queued Actions run without acting on it
   verify-workspace      Verify a local source snapshot in a provisioned VM
+  run-local-plan        Execute a validated JSON plan in a provisioned VM
 
 Use --help with a command for more details."#;
 
@@ -33,25 +35,6 @@ fn configuration_path(path: Option<&Path>, command: &str) -> Check<PathBuf> {
 
 fn installation_executable() -> Check<PathBuf> {
     Ok(std::env::current_exe()?.canonicalize()?)
-}
-
-fn bridge(executable: &Path, arguments: &[OsString]) -> Check<ExitCode> {
-    let interpreter = executable
-        .parent()
-        .ok_or("Invalid VM Runner installation directory")?
-        .join("python");
-    // Replace this process so termination signals, the execution lease and the
-    // final exit status belong to the runtime that performs the VM operation.
-    // An installed interpreter resolves its own wheel without ambient imports.
-    let error = Command::new(&interpreter)
-        .args(["-I", "-B", "-m", "vm_runner"])
-        .args(arguments)
-        .exec();
-    eprintln!(
-        "vm-runner: could not start installed Python runtime at {}: {error}",
-        interpreter.display()
-    );
-    Ok(ExitCode::FAILURE)
 }
 
 fn native_preflight(config: &Path) -> Check<()> {
@@ -68,6 +51,13 @@ fn invalid_arguments(command: &str) -> Check<ExitCode> {
 }
 
 fn run(arguments: Vec<OsString>) -> Check<ExitCode> {
+    if matches!(
+        arguments.first().and_then(|argument| argument.to_str()),
+        Some("--tart-extractor-protocol" | "--install-tart-sources-v1")
+    ) {
+        run_receipt(arguments.into_iter())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut index = 0;
     let mut config = None;
     while let Some(argument) = arguments.get(index) {
@@ -103,7 +93,7 @@ fn run(arguments: Vec<OsString>) -> Check<ExitCode> {
             } else if remaining.is_empty() {
                 io::stdout()
                     .lock()
-                    .write_all(include_bytes!("../vm_runner/config.example.toml"))?;
+                    .write_all(include_bytes!("../config.example.toml"))?;
             } else {
                 return invalid_arguments(command);
             }
@@ -135,8 +125,76 @@ fn run(arguments: Vec<OsString>) -> Check<ExitCode> {
         "snapshot-workspace" | "prepare-local-sources" => {
             run_receipt(arguments[index..].iter().cloned())?;
         }
-        "preflight" | "recover" | "probe" | "serve" | "verify-workspace" => {
-            return bridge(&installation_executable()?, &arguments);
+        "run-local-plan" => {
+            if help {
+                println!(
+                    "Usage: vm-runner --config PATH run-local-plan PROFILE --results DIRECTORY < PLAN_JSON"
+                );
+            } else {
+                let [profile, flag, results] = remaining else {
+                    return invalid_arguments(command);
+                };
+                if flag != "--results" {
+                    return invalid_arguments(command);
+                }
+                return local_plan::run(
+                    &configuration_path(config.as_deref(), command)?,
+                    profile.to_str().ok_or("Profile must be UTF-8")?,
+                    Path::new(results),
+                    io::stdin().lock(),
+                    io::stdout().lock(),
+                );
+            }
+        }
+        "verify-workspace" if help => println!("{}", local_workspace::USAGE),
+        "verify-workspace" => {
+            return local_workspace::run(
+                &configuration_path(config.as_deref(), command)?,
+                remaining,
+                io::stdout().lock(),
+            );
+        }
+        "preflight" if remaining.is_empty() => {
+            controller_runtime::preflight(&configuration_path(config.as_deref(), command)?)?;
+        }
+        "recover" if help => println!("Usage: vm-runner --config PATH recover"),
+        "recover" if remaining.is_empty() => {
+            controller_runtime::recover(&configuration_path(config.as_deref(), command)?)?;
+        }
+        "probe" if help => println!("Usage: vm-runner --config PATH probe PROFILE"),
+        "probe" if remaining.len() == 1 => {
+            controller_runtime::probe(
+                &configuration_path(config.as_deref(), command)?,
+                remaining[0].to_str().ok_or("Profile must be UTF-8")?,
+            )?;
+        }
+        "serve" if help => println!("Usage: vm-runner --config PATH serve [--once]"),
+        "serve" if remaining.is_empty() || remaining == ["--once"] => {
+            return controller_runtime::serve(
+                &configuration_path(config.as_deref(), command)?,
+                !remaining.is_empty(),
+            );
+        }
+        "hold-idle" if help => println!("Usage: vm-runner --config PATH hold-idle"),
+        "hold-idle" if remaining.is_empty() => {
+            controller_runtime::hold_idle(&configuration_path(config.as_deref(), command)?)?;
+        }
+        "queue-status" if help => {
+            println!("Usage: vm-runner --config PATH queue-status OWNER/REPO RUN_ID")
+        }
+        "queue-status" if remaining.len() == 2 => {
+            controller_runtime::queue_status(
+                &configuration_path(config.as_deref(), command)?,
+                remaining[0].to_str().ok_or("Repository must be UTF-8")?,
+                remaining[1]
+                    .to_str()
+                    .ok_or("RUN_ID must be a positive integer")?
+                    .parse()?,
+                io::stdout().lock(),
+            )?;
+        }
+        "preflight" | "recover" | "probe" | "serve" | "hold-idle" | "queue-status" => {
+            return invalid_arguments(command);
         }
         _ => return Err(format!("Unknown command {command:?}; use --help").into()),
     }

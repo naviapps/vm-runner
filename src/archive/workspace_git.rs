@@ -159,6 +159,31 @@ pub(super) fn fetch_source(
     refspec: &str,
     gh: Option<&OsStr>,
 ) -> Result<()> {
+    fetch_source_with(root, url, refspec, gh, |command, arguments| {
+        run(command, arguments, None, "Source Git fetch", 300).map(drop)
+    })
+}
+
+pub(super) fn fetch_source_cancellable(
+    root: &File,
+    url: &str,
+    refspec: &str,
+    gh: Option<&OsStr>,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    fetch_source_with(root, url, refspec, gh, |command, arguments| {
+        crate::host_command::run_cancellable(command, arguments, "Source Git fetch", 300, cancelled)
+            .map(drop)
+    })
+}
+
+fn fetch_source_with(
+    root: &File,
+    url: &str,
+    refspec: &str,
+    gh: Option<&OsStr>,
+    fetch: impl FnOnce(Command, &[&str]) -> Result<()>,
+) -> Result<()> {
     let mut command = rooted_command(root)?;
     if let Some(gh) = gh {
         for name in ["GH_TOKEN", "GH_HOST", "GH_CONFIG_DIR"] {
@@ -173,7 +198,7 @@ pub(super) fn fetch_source(
     } else {
         command.envs([("GIT_ALLOW_PROTOCOL", "file"), ("PATH", "/usr/bin:/bin")]);
     }
-    run(
+    fetch(
         command,
         &[
             "-c",
@@ -188,11 +213,7 @@ pub(super) fn fetch_source(
             url,
             refspec,
         ],
-        None,
-        "Source Git fetch",
-        300,
-    )?;
-    Ok(())
+    )
 }
 
 pub(super) fn clone_local_source(root: &File, source: &str, destination: &str) -> Result<()> {

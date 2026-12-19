@@ -56,18 +56,20 @@ jobs:
           esac
       - name: Verify native Windows guest execution
         if: runner.os == 'Windows'
-        shell: python
+        shell: powershell
         run: |
-          import json, os, platform, struct, sys, time
-          assert platform.machine().lower() in ('arm64', 'aarch64')
-          assert struct.calcsize('P') == 8 and os.environ['RUNNER_ARCH'] == 'ARM64'
-          assert sys.getwindowsversion().build >= 22000
-          assert not any(os.environ.get(k) for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNNER_INPUT_JITCONFIG'))
-          print(json.dumps({'source': os.environ['GITHUB_SHA'], 'architecture': platform.machine(), 'build': sys.getwindowsversion().build}), flush=True)
-          if os.environ['BEHAVIOR'] == 'failure':
-              sys.exit(7)
-          if os.environ['BEHAVIOR'] == 'wait':
-              time.sleep(240)
+          $ErrorActionPreference = 'Stop'
+          $architecture = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+          $build = [int](Get-CimInstance Win32_OperatingSystem).BuildNumber
+          if ($architecture -ne 'Arm64' -or [IntPtr]::Size -ne 8 -or $env:RUNNER_ARCH -ne 'ARM64' -or $build -lt 22000) {
+              throw 'Unexpected native guest architecture or OS build'
+          }
+          if ($env:GH_TOKEN -or $env:GITHUB_TOKEN -or $env:ACTIONS_RUNNER_INPUT_JITCONFIG) {
+              throw 'Unexpected management credential in guest process'
+          }
+          @{source = $env:GITHUB_SHA; architecture = $architecture; build = $build} | ConvertTo-Json -Compress
+          if ($env:BEHAVIOR -eq 'failure') { exit 7 }
+          if ($env:BEHAVIOR -eq 'wait') { Start-Sleep -Seconds 240 }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.BEHAVIOR == 'success'
         with:

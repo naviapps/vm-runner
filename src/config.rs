@@ -39,14 +39,13 @@ const WINDOWS_FIELDS: &[&str] = &[
     "dedicated",
     "baseline",
     "os_build",
-    "python",
     "work_root",
     "workspace_root",
     "git",
     "runner_cache",
     "tools_root",
 ];
-const REQUIRED_WINDOWS_PATHS: &[&str] = &["python", "work_root", "workspace_root"];
+const REQUIRED_WINDOWS_PATHS: &[&str] = &["work_root", "workspace_root"];
 const OPTIONAL_WINDOWS_PATHS: &[&str] = &["git", "runner_cache", "tools_root"];
 pub(crate) const RESERVED: &[&str] = &[
     "VM_RUNNER_ARTIFACTS_DIR",
@@ -324,19 +323,17 @@ pub(crate) fn guest_metadata(values: &Table) -> Check<Table> {
     Ok(result)
 }
 
-fn windows_tool_path(profile: &Table) -> Check<Vec<String>> {
+pub(crate) fn windows_tool_path(profile: &Table) -> Check<Vec<String>> {
     let mut paths = Vec::new();
-    for key in ["python", "git"] {
-        if let Some(tool) = profile.get(key) {
-            let path = windows_path(Some(tool))?;
-            let (parent, _) = path.rsplit_once('\\').expect("validated local-drive path");
-            let parent = if parent.ends_with(':') {
-                format!("{parent}\\")
-            } else {
-                parent.to_owned()
-            };
-            paths.push(parent);
-        }
+    if let Some(tool) = profile.get("git") {
+        let path = windows_path(Some(tool))?;
+        let (parent, _) = path.rsplit_once('\\').expect("validated local-drive path");
+        let parent = if parent.ends_with(':') {
+            format!("{parent}\\")
+        } else {
+            parent.to_owned()
+        };
+        paths.push(parent);
     }
     paths.extend(guest_paths(profile.get("path"), true)?);
     let mut seen = std::collections::HashSet::new();
@@ -344,7 +341,7 @@ fn windows_tool_path(profile: &Table) -> Check<Vec<String>> {
     Ok(paths)
 }
 
-fn windows_execution(value: &Value) -> Check<Value> {
+pub(crate) fn windows_execution(value: &Value) -> Check<Value> {
     let profile = value["profile"]
         .as_object()
         .ok_or("Expected a Windows profile")?;
@@ -522,11 +519,11 @@ pub(crate) fn windows_profile(host: &Table, profile: &Table) -> Check<Table> {
     if path_overlap(work, workspace) {
         return Err("Windows work and workspace roots must not overlap".into());
     }
-    for key in std::iter::once(&"python").chain(OPTIONAL_WINDOWS_PATHS) {
+    for key in OPTIONAL_WINDOWS_PATHS {
         let Some(path) = text(paths.get(*key)) else {
             continue;
         };
-        if matches!(*key, "python" | "git")
+        if *key == "git"
             && !path
                 .rsplit_once('\\')
                 .and_then(|(_, name)| name.rsplit_once('.'))

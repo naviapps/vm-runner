@@ -1,14 +1,13 @@
 # Local verification
 
-[Install VM Runner](../README.md#install), activate its environment and
-[configure a profile](OPERATIONS.md#configuration-and-first-probe). Both `vm-runner`
-and the Python module examples work outside a checkout. Maintainer commands under
-`tools/` use a reviewed source checkout.
+[Install VM Runner](../README.md#install) and
+[configure a profile](OPERATIONS.md#configuration-and-first-probe). The `vm-runner`
+and `vm-runner-receipt` commands work outside a checkout.
 
 ## Direct development feedback
 
 Run the workspace's command with its required guest tools. The
-[independent example](../examples/minimal/README.md) uses each platform's Python.
+[independent example](../examples/minimal/README.md) uses each platform's built-in shell.
 A profile's `path` prepends tool directories. On Windows, use absolute local-drive
 paths such as `C:\Tools\bin`. [Prepare a source ZIP](#prepare-private-source-inputs)
 for private dependencies.
@@ -44,16 +43,16 @@ For a lost Windows command response, see [local native commands](WINDOWS-TRANSPO
 ### Supply standard input
 
 For Tart, pass `--guest-stdin FILE` before `--` when a command reads from standard
-input. For example, send a Python check kept outside the source workspace:
+input. For example, send a shell script kept outside the source workspace.
 
 ```sh
-python3 -m vm_runner --config local.toml verify-workspace macos-26 \
+vm-runner --config local.toml verify-workspace macos-26 \
   --workspace /absolute/path/to/sdk --results /absolute/path/to/results \
-  --guest-stdin /absolute/path/to/guest-check.py \
-  -- /usr/bin/python3 -I -B - '{workspace}'
+  --guest-stdin /absolute/path/to/guest-check.sh \
+  -- /bin/sh -s -- '{workspace}'
 ```
 
-The Rust host companion copies a regular file's exact bytes before acquiring the
+The host runner copies a regular file's exact bytes before acquiring the
 VM lease and applies `--maximum-bytes` to this input separately. `workspace.commandInput` in
 `lease.json` and `commandInput` in `workspace.json` record only the byte count
 and SHA-256. Source checks cover the workspace. Supply the stdin file for each run.
@@ -67,7 +66,7 @@ To require previously recorded source content, pass `--expect-content-sha256 SHA
 before `--`. Use `workspace.source.contentSha256` from `lease.json`, the same digest
 provided to the guest as `VM_RUNNER_SOURCE_FINGERPRINT`. The receipt also records a
 broader `workspace.source.fingerprint` that includes Git and index metadata.
-The Rust host companion reads and rechecks the local Git selection, index, and
+The host runner reads and rechecks the local Git selection, index, and
 actual file bytes before packaging or acquiring the VM lease. It determines
 whether the index or worktree differs from the recorded commit without running
 project filters or hooks. A content match binds the captured file map, including dirty files. The receipt preserves
@@ -90,7 +89,7 @@ If you save the report, keep it outside the workspace.
 Copy `snapshotSha256` from a trusted preview and pass it before `--`:
 
 ```sh
-python3 -m vm_runner --config local.toml verify-workspace macos-26 \
+vm-runner --config local.toml verify-workspace macos-26 \
   --workspace /absolute/path/to/sdk --results /absolute/path/to/results \
   --expect-snapshot-sha256 SNAPSHOT_SHA256 \
   -- /usr/bin/make check
@@ -99,11 +98,11 @@ python3 -m vm_runner --config local.toml verify-workspace macos-26 \
 The runner compares that digest with its fresh capture before packaging or
 acquiring the lease. The preview's byte limit applies to captured source files.
 The run also checks the archive and VM profile.
-Before acquiring the lease, the Rust companion captures and validates the
+Before acquiring the lease, the host runner captures and validates the
 selection, creates its manifest and writes one checksummed archive, a TAR for
 Tart or a ZIP for Parallels. Packaging rechecks bytes, permissions, links and
-missing tracked files against the capture. The companion checks Git and index
-state again before returning the archive and its provenance to the runner.
+missing tracked files against the capture. The runner checks Git and index state again before accepting the archive and its
+provenance.
 Creating the guest artifacts directory shares the guest command's timeout.
 
 For a repeat run, use `workspace.source.snapshotSha256` from a trusted, finished
@@ -207,16 +206,9 @@ staged checksum and rechecks the pin file's identity before publishing to a new
 path outside the workspace and dependency repositories. It prints the published
 path. Keep archives containing private source in private storage.
 
-Python callers that prepare sources locally can call
-`vm_runner.prepare_local_sources.prepare(workspace, repositories, output, source_manifest=...)`.
-It accepts the repository mapping as clone URLs to checkout paths and returns
-the verified archive's `sha256`, `bytes`, and `manifest` after publication. Both
-entry points use the same Rust writer and publication checks. Python keeps the
-verified staging file open and checks the companion before authorizing publication.
-For a Parallels session, `prepare_windows` accepts the same inputs and yields the
-receipt and a verified archive in a context. Use a private output directory and
-keep the context open through `install_sources(..., verified_archive=archive)`
-to send the verified file directly. The saved ZIP remains available afterward.
+Add `--receipt` to `prepare-local-sources` to obtain the archive's byte count,
+SHA-256 and Git source manifest alongside its publication receipt. Use this
+metadata to submit an archive in a [local execution plan](#local-execution-api-and-cli).
 
 Pass the archive and the same pin file together before `--`. Direct execution uses
 local mirrors without injecting credentials or fetching private dependencies.
@@ -233,7 +225,7 @@ vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
 Like controller preparation, the ZIP contains `manifest.json` and numbered Git
 packs. Offline archives use Stored or Deflated ZIP members, and the manifest can
 be up to 16 KiB. Before VM work, the host freezes the ZIP and checks size, hashes and exact
-pins from the captured pin file, including dirty edits. The companion extracts one
+pins from the captured pin file, including dirty edits. The runner extracts one
 verified pack at a time, and Git checks its commit and tree in a temporary bare
 repository. The workspace and ZIP must each fit `--maximum-bytes`. Regenerate older
 bundle archives from their original pins and local repositories using the command above.
@@ -269,16 +261,13 @@ checks the stopped base's disk identity before cloning and its
 `tools_root/manifest.json` before project code. A missing or changed base or
 manifest fails the job. The guest is always a separate clone.
 
-For a custom vendor-derived base, install and verify the project's tools in
-the owned guest, remove setup inputs and call `session.vm.publish_clone` while
-it is still running. Publication syncs guest writes and observes a clean guest
-shutdown before cloning. Enroll the returned name and identity in a candidate
-profile with the manifest digest, then verify the native tools on a fresh clone
-before adopting that profile. Keep project outputs in their developer workspace.
-
-If a Python caller supplied `clone_source`, enroll the stopped clone with its
-published name and identity, `tools_root` and the manifest digest as above.
-Pass that prepared profile to `execute_job`.
+Prepare a vendor-derived base using a dedicated provisioning clone. Install
+and verify its tools, remove setup inputs, shut down the guest cleanly and use
+Tart to clone the stopped provisioning VM to its prepared-base name. Follow the
+[profile adoption procedure](OPERATIONS.md#macos-profile-adoption-and-storage-migration)
+for disk identity and tool manifest verification. Enroll the stopped clone in a
+candidate profile and verify the native tools on a fresh clone before adoption.
+Keep project outputs in their developer workspace.
 
 For Windows, follow the [baseline setup](OPERATIONS.md#windows-arm64) and
 [baseline publication procedure](#publish-a-windows-baseline). Source-only caches
@@ -290,154 +279,174 @@ tools and any caches prepared by the operator. Cleanup discards job changes.
 ## Local execution API and CLI
 
 Use [`vm-runner verify-workspace`](../README.md#run-an-independent-project) to
-run a command from a Git workspace. Select the host settings with `--config PATH`.
-A downstream wrapper may use `VM_RUNNER_PATH` to select a source checkout to
-import and `VM_RUNNER_CONFIG` to select a settings file. Both variables belong to
-the wrapper.
+run a command from a Git workspace. It captures the workspace automatically.
+For an archive prepared and validated by the caller, submit a version 1 JSON
+plan to `vm-runner run-local-plan`:
 
-`vm_runner.local.execute_job` runs caller-defined local work with the same
-`state.Lease` and existing Tart or designated Parallels lifecycle used by Actions.
-Supply the host's exact absolute state directory and explicit provider resources.
-When an Actions controller is present, use its same state directory. An active
-native execution prevents local execution before result creation or VM operations;
-an idle polling daemon does not occupy that lease. The local API
-never stops or restarts the controller and does not read `local.toml` or use GitHub
-authentication.
+```sh
+vm-runner --config /absolute/path/to/local.toml run-local-plan macos-26 \
+  --results /absolute/path/to/results <plan.json
+```
 
-Keep the results directory outside controller state. The executor stages result
-files privately beside the requested export. After cleanup, the [Rust host
-companion](../README.md#install) copies the completed log and receipt, checks the
-staged result tree and publishes it with an atomic rename that preserves any
-existing destination. An export failure leaves the canonical receipt and log
-available under controller state.
+For example, a Tart plan for a source TAR containing the project files at its
+root can have the following structure. Supply the actual archive path, byte
+count and lowercase SHA-256.
 
-For a caller-validated archive, pass an `operation(session)` and optional
-`collect(session)` to `execute_job`. Pass literal guest argv to `session.execute`,
-using `session.guest` for the workspace and `session.lease` for the lease. The
-transport starts no login shell and forwards no host management or release
-credentials. Clipboard, audio, USB and host directory shares are off by default.
+```json
+{
+  "schema": 1,
+  "context": { "project": "tooling-check" },
+  "source": {
+    "kind": "tar",
+    "path": "/absolute/path/to/source.tar",
+    "bytes": 10240,
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "steps": [
+    {
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "mkdir -m 700 \"$1\"; exec /usr/bin/make check",
+        "check",
+        "{artifacts}"
+      ],
+      "cwd": "{workspace}",
+      "env": { "VM_RUNNER_ARTIFACTS_DIR": "{artifacts}" },
+      "timeout": 900
+    }
+  ],
+  "collect": { "kind": "tart", "root": "artifacts", "timeout": 300, "maximumBytes": 67108864 }
+}
+```
 
-For Tart, `collect_tart_directory(session, root, exclude=())` collects one
-top-level guest directory. Use `session.collect_tar` when the caller supplies
-an uncompressed TAR command. Install the matching Rust host companion before
-calling `execute_job` with either provider.
-`VM_RUNNER_RECEIPT_BIN` selects an absolute executable path for wrappers that
-import VM Runner from a checkout. Set `profile["provider"] = "parallels"` for
-the Windows session methods described below.
-Tart's `session.upload_archive(path, timeout=120)` creates the private guest
-directory, streams the tar to the guest extractor, and writes the lease marker in
-one command. Leave the guest workspace's top-level `lease.json` available for
-VM Runner. Pass a `timeout` of 1 to 86400 seconds to bound the entire upload.
-For larger Tart payloads, use `vm_runner.local.stage_tart_source_archive(path)`
-as a context manager. Validate the returned `archive.path` and pass the archive
-as `tart_source_archive=archive` to `execute_job`, then use that path in
-`session.upload_archive`. Pass `expect_sha256=` to require the SHA-256 before
-caller validation. The Rust companion seals a private copy before publishing
-it, and the context removes the copy on exit. To use a caller-sealed archive,
-construct `TartSourceArchive(path, sha256)` with an ordinary `0400` file in its
-own caller-owned `0700` directory. The upload exposes only the sealed file through a
-read-only mount and the guest verifies size and SHA-256 before extraction.
-Use `vm_runner.local.write_tart_trees(output, trees)` to capture selected files
-and directories directly. Each tree supplies an absolute resolved `root`, an
-archive-relative `prefix` and its relative `members`. Pass an empty ordinary
-output file. The Rust companion returns the byte count, SHA-256 and each tree's
-emitted file digests and literal links. Check this inventory against the caller's
-input contract before publishing the archive.
-Use `files=` for individual regular files with a resolved `source`, archive
-`name`, expected `sha256`, and optional permission `mode`. The writer matches
-each emitted digest and includes it in the receipt's `files` map.
-Pass `include_members=True` to receive the archive's `members` map keyed by
-exact relative path. Each entry has a `kind` of `directory`, `file`, or `symlink`.
-File entries include the payload's byte `offset` and `size` and the TAR header's
-numeric `mode`.
-Symbolic link entries include their literal `target` and fully resolved
-archive-relative `destination`. This option requires all link destinations to
-resolve to an emitted file or directory and includes only explicitly emitted
-members.
-When capturing trees and running Tart in the same process, use
-`with vm_runner.local.write_tart_source_archive(trees, files=files) as (archive, receipt):`.
-The companion writes a sealed TAR directly into a private directory, and the
-context owns its cleanup. Check the receipt's `trees` and `files` against the
-caller contract. Before uploading, call `read_tart_source_members(archive)` to
-obtain the writer's inventory after verifying the sealed file's identity.
-For caller-supplied TARs, call `read_tart_source_members(archive)` after staging.
-The companion validates member headers, paths, links, padding and the end
-marker while seeking over ordinary file contents.
-It accepts uncompressed USTAR and GNU TAR with ordinary files, directories,
-symbolic links, GNU long names and local PAX path, linkpath and basic metadata.
-The file header and PAX size must agree. `archive.open_verified()` opens the
-sealed file for bounded reads of the recorded file ranges.
+The runner verifies the archive's size and digest, captures private inputs and
+acquires the same execution lease used by Actions. It records the owner,
+creates or restores the selected VM, transfers the source, executes each step in
+order, collects diagnostics and cleans up the owned VM. The same state directory
+must be used by any Actions controller sharing a worker. An idle polling daemon
+leaves the execution lease available for local jobs. Keep exported results outside
+controller state. The runner stages results privately and publishes them after
+cleanup with an atomic rename. Export failure leaves the canonical receipt and log
+in controller state.
 
-Use `vm_runner.local.export_source_git_pack(repository, destination, revision)`
-to export one pinned SHA-1 commit from a local repository. The companion returns
-the verified pack's SHA-256 and publishes it to a new file in the caller's
-private directory. Use
-`vm_runner.local.restore_source_git_pack(pack, mirror, revision, sha256, size)`
-to restore a selected Git pack locally. Supply a seekable ordinary file at
-offset zero and a new mirror path inside a private directory owned by the
-caller. The Rust companion verifies the declared byte count and SHA-256 and
-publishes a shallow bare mirror of the exact commit after Git validation.
-For a sealed TAR, pass the descriptor held by `archive.open_verified()` and an
-ordinary file record from its member inventory to
-`vm_runner.local.restore_tart_source_git_pack(stream, member, mirror, revision, sha256, policy=policy)`.
-The companion reads only that byte range, verifies the installed pack and
-checks the committed tree against the supplied policy before publishing the
-private mirror. The result maps exact paths to their directory markers.
+Each step requires explicit `argv` and a positive `timeout` in seconds. `cwd`
+selects a guest directory and `env` applies string values or removes variables
+with null values. Profile `path` prepends guest tool directories. Placeholders
+`{workspace}`, `{work}`, `{artifacts}`, `{lease}` and `{tools_root}` expand to
+job paths, lease identity and the configured tool root. Use absolute `.exe` or
+`.com` commands on Windows. The transport preserves literal argv, including empty
+and quoted arguments, and forwards no host management credentials. Host and guest
+commands run under the selected provider's isolation policy.
 
-An optional `prepare(session)` executes under the host lease before VM creation;
-returning `False` permits reuse of a caller-validated cache without booting a VM.
-Pass `guest_offline=True` to `execute_job` to apply the same Tart Ethernet isolation
-to a fresh local boot. Reusing a result does not create a new offline boot record.
-Dependency graphs, source manifests, test commands, assertions, linkage and
-release acceptance belong to the caller. Actions retains its GitHub
-registration/conclusion/cancellation policy above the same generic Tart lifecycle.
+Optional plan fields include:
+
+- `prefix` for the job's name prefix and `announceJobDirectory` to print the
+  active job state directory before VM creation.
+- `profileOverrides` with copied `path` and `environment` settings for this job.
+- `guestOffline` for Tart Ethernet isolation. `commandInput` specifies a captured
+  regular input file with `path`, `bytes` and `sha256`, delivered to a Tart step
+  with `stdin: true`. Its owner process identity is recorded by digest.
+- `receiptChecks` for top-level receipt fields with an expected `equals` value;
+  `probes` for explicit guest commands before source transfer. A probe has the
+  same argv, cwd, env and timeout fields as a step and a `stdout` expectation
+  using exactly one of `equals`, `trimmedEquals`, `containsLine` or `versionMajor`.
+  A successful receipt check or probe can set an entry in `context` using a
+  `record` array of field names. A probe can set `recordValue` explicitly.
+- `gitSources` for a prepared offline source ZIP with `path`, `bytes`, `sha256`
+  and `manifestSha256`. Each provider verifies and installs that ZIP before the
+  first step. Set the canonical `VM_RUNNER_SOURCE_MANIFEST` to
+  `{work}/sources/manifest.json`, `GIT_CONFIG_GLOBAL` to `{work}/gitconfig`,
+  `GIT_CONFIG_NOSYSTEM` to `1` and `GIT_TERMINAL_PROMPT` to `0` for steps that
+  resolve dependencies through the installed mirrors.
+- `collect` for one Tart root directory with optional `exclude` patterns,
+  `timeout` and `maximumBytes`, or the Windows `artifacts` directory with
+  `kind: "windows"` and `timeout`. Collection uses an independent deadline.
+- `retainedFiles` for caller-selected host input files with `name`, `path`,
+  `bytes` and `sha256`. They are captured into the private results directory.
+- `postprocess` with an absolute host executable in `argv` and a bounded
+  `timeout`. The executable receives a JSON request on stdin with the result
+  directory, receipt, profile and guest paths. It may return a JSON object
+  containing `context`, `artifactsCollected`, `exitCode` or `error`.
+  This is suitable for project-owned checks of collected evidence.
 
 Each local job has a UUID, private result directory, `vm.log` and durable
-`lease.json`. Caller-specific selections and source records live in `context`;
-ownership, VM identity, execution/cleanup outcomes and artifact hashes live in the
-execution record. Successful Tart collection records the host executable digest
-as `artifactExtractorSHA256`. It checks the digest at preflight and around
-extraction and publication. After the guest stream exits successfully, the
-companion confirms the staged TAR and extracted directory still match its
-receipt. If either destination already exists, it preserves that destination
-and discards the staged pair. A zero execution exit code means the caller's operation and
-collection completed; callers must assert their own result contract. Source/test
-acceptance is never inferred from cleanup success.
+`lease.json`. The caller's selections and test evidence stay in `context`;
+ownership, VM identity, execution and cleanup outcomes and artifact hashes
+are recorded separately in the execution receipt. The project's native
+acceptance determines whether its result meets the project contract.
 
-Subprocess failures in a local receipt identify the stage and exit status,
-signal, or timeout. The failure message does not repeat the generated transport
-arguments or embedded guest code. Explicit caller context is still recorded;
-use `vm.log` and collected diagnostics for command output.
-Tart's `source-transfer` timing covers the entire workspace setup. Failure
-diagnostics identify directory, transfer and extraction, or marker errors.
-A failed upload stops before the guest check and reaches the usual VM cleanup.
+For an uploaded operation, the runner attempts collection after failure or
+interruption before cleanup. Tart collection verifies the raw and expanded
+sizes and accepts ordinary files and directories beneath the selected root.
+It refuses links, traversal, duplicate members and existing destinations.
+Extracted files use private permissions and retain the owner's executable bit.
+Partial captures are discarded. VM Runner retains complete checksummed
+archives and extracted diagnostics. Collection and checkpoint failures still
+lead to ownership-checked cleanup. An uncertain VM identity or incomplete
+cleanup requires the retained recovery receipt and log.
 
-After an uploaded operation fails or receives SIGINT/SIGTERM, collection is
-attempted before cleanup. Tart collection has a separate 300-second deadline, checks raw
-and expanded sizes before extraction (16 GiB by default), and accepts only regular
-files/directories below the selected root. It refuses links, traversal, duplicate
-members and existing destinations. Extracted files use private permissions and
-retain the owner's executable bit. Guest ownership and timestamps are discarded.
-Failed/partial transfers and staging trees are
-removed; complete checksummed archives and extracted diagnostics remain private.
-Collection and checkpoint failures cannot bypass VM cleanup. Unknown clone outcomes,
-changed disk/process identities and failed cleanup remain explicit in the receipt
-for owner inspection. No automatic wildcard recovery or cache pruning is performed.
+### Prepare an explicit Tart source archive
+
+For a caller-supplied TAR, capture a private read-only copy and require its
+expected digest using:
+
+```sh
+vm-runner-receipt --stage-tart-source-v1 SOURCE_TAR /private/staging/source.tar SHA256
+```
+
+For a larger upload, set `source.readOnly` to `true` and use a single ordinary
+`0400` file in a caller-owned `0700` directory. The runner exposes that sealed file
+through a read-only Tart directory share and the guest verifies its length and
+SHA-256 before extracting it. Leave `lease.json` at the guest's workspace root
+available for VM Runner. Source transfer records its own timing and failures.
+
+To construct a source TAR from selected local files and directories, submit a
+JSON inventory to `vm-runner-receipt --write-tart-trees-v1 MAXIMUM_BYTES` or
+`vm-runner-receipt --write-tart-source-v1 OUTPUT MAXIMUM_BYTES`. The former
+writes the TAR on stdout and its receipt on stderr. The latter writes the sealed
+TAR to a fresh absolute path in a private directory and prints the receipt.
+
+The inventory has a `trees` array. Each tree contains an absolute resolved
+`root`, archive-relative `prefix` and relative `members` array. Optional `files`
+are single ordinary files with a resolved `source`, an archive `name`, an
+expected `sha256` and optional numeric `mode`. The receipt contains the archive
+byte count and hash, emitted file hashes and literal symbolic links. Set
+`include_members` to `true` to obtain the exact member inventory. File entries
+include their byte `offset`, `size` and `mode`; symbolic links report literal
+`target` and fully resolved archive-relative `destination`.
+
+Before transfer, inspect an existing sealed TAR using:
+
+```sh
+vm-runner-receipt --read-tart-source-members-v1 </private/staging/source.tar
+```
+
+The verifier checks headers, paths, links, padding and the end marker while
+skipping ordinary file contents by seeking. It accepts uncompressed USTAR and
+GNU TAR with regular files, directories, symbolic links, GNU long names and
+local PAX path, linkpath and basic metadata.
+
+To export a single Git pack at a pinned SHA-1 commit, use
+`vm-runner-receipt --export-source-git-pack-v1 local REPOSITORY DESTINATION REVISION`.
+It publishes the verified pack to a fresh file in the private destination
+and returns pack evidence. Restore it into a new private bare mirror with
+`vm-runner-receipt --restore-source-git-pack-v1 MIRROR REVISION SHA256 SIZE < PACK`.
+For a member of a sealed TAR, use
+`vm-runner-receipt --restore-tart-source-git-pack-v1 MIRROR REVISION SHA256 OFFSET SIZE POLICY_JSON < SOURCE_TAR`.
+The verifier reads the declared range, validates the pack and committed tree,
+and publishes the new mirror.
 
 ### Capture a standalone gzip file
 
-Use `vm_runner.local.capture_gzip(path, destination, before)` for a nonempty
-file at an absolute path. Keep the descriptor used for `before = os.fstat(fd)`
-open until capture returns. The companion checks the original identity, reads
-exactly the declared bytes, and checks the file and path again before
-publishing a deterministic `0600` gzip file to a new absolute destination in a
-private directory without symbolic link components. The receipt contains the
-original `bytes` and `sha256` and the compressed `gzipSha256`.
-
-The `capture-gzip INPUT OUTPUT MAXIMUM_BYTES IDENTITY_JSON` command accepts
-the identity as a JSON array of device, inode, size, modification seconds and
-nanoseconds, and change seconds and nanoseconds. It writes the receipt to
-standard output.
+Use `vm-runner-receipt capture-gzip INPUT OUTPUT MAXIMUM_BYTES IDENTITY_JSON`
+for a nonempty regular file at an absolute path. Supply the identity of the
+opened source file as a JSON array containing its device, inode, size,
+modification seconds and nanoseconds, and change seconds and nanoseconds.
+The command verifies the original identity, reads exactly the declared bytes,
+and rechecks the file and path before publishing a deterministic `0600` gzip
+file at a fresh absolute path in a private directory. It writes a receipt
+containing `bytes`, `sha256` and `gzipSha256` to stdout.
 
 Use `vm-runner-receipt restore-gzip INPUT OUTPUT SIZE SHA256` to restore the
 executable offline with the original size and digest.
@@ -518,47 +527,36 @@ The command only reads existing files.
 
 Archived runs can retain the receipt and raw TAR after retiring duplicate
 extracted results. Verify the retained archive first with
-`--verify-artifact-archive`. To inspect an old `.xcresult`, extract the needed
-members into an empty scratch directory using Python's TAR `data` filter.
+`--verify-artifact-archive`. To inspect an old `.xcresult`, use the checked TAR collector in an empty private
+scratch directory: `vm-runner-receipt --collect-tart-v3 STAGING ROOT MAXIMUM_BYTES < guest-results.tar`.
 To check selected files from either archive in scratch, put copies of the
 original `lease.json` and retained archive beside them at their original relative
 paths. Pass the copied receipt explicitly with `--verify-artifact-member`.
 
 ### Publish a Windows baseline
 
-After preparing and checking the owned guest, disconnect setup media. Include
-`--auto-share-gamepad off` in Parallels media edits and recheck all isolation settings
-after each edit. Publication checks the provider policy before and after stopping
-the guest and returns a powered-off snapshot UUID for review before adoption.
-Keep the provider guard in place and retain the prior baseline until native acceptance passes.
-
-```python
-baseline = session.vm.publish_baseline("prepared-worker", "Public tools only")
-```
-
-Keep the VM UUID, returned snapshot UUID and finished `lease.json`. Read the
-receipt without starting the VM to verify which snapshot was published.
+Use a dedicated provisioning VM and the operator-driven [Windows ARM64 setup](OPERATIONS.md#windows-arm64).
+After installing and checking tools, disconnect setup media, remove setup inputs,
+recheck the isolation settings and shut down the guest cleanly. In Parallels,
+create a powered-off snapshot and record the exact VM and snapshot UUIDs. Keep
+the previous baseline until native acceptance passes. Apply the candidate UUID
+to a candidate profile, run `vm-runner probe` and a local acceptance command,
+and retain the finished `lease.json` alongside those results.
 
 ```sh
 vm-runner-receipt /path/to/finished-job/lease.json --require-success
 ```
 
-`windowsBaseline` reports the exact VM and snapshot UUIDs. The project's
-native acceptance should verify required tools and build targets on the new
-snapshot before enrolling it. Keep any provisioning receipt with those results.
+`windowsBaseline` reports the VM and baseline UUIDs. Verify the intended tools
+and test targets on that candidate before enrolling it.
 
 ### Local Windows ARM64 acceptance
 
-Load `local.toml` and select the exact [Windows ARM64 profile](OPERATIONS.md#windows-arm64).
-Pass the loaded host and profile dictionaries to `execute_job`. Keep work, workspace
-and tools roots separate and non-nested. Validate the source manifest and dependency
-revisions before calling the API. The project's `checks.py` returns nonzero when
-its acceptance criteria fail.
-
-Install the [matching host companion](../README.md#install), configure the
-[reviewed Windows ARM64 helper](OPERATIONS.md#windows-arm64) for artifact
-collection or source ZIP upload, and prepare the job's source ZIP in a private
-directory. Open the prepared archive before acquiring a VM lease.
+Select the exact [Windows ARM64 profile](OPERATIONS.md#windows-arm64) and keep
+work, workspace and tools roots separate. For a Git checkout, use `verify-workspace`.
+For a project-selected source archive, validate its file and dependency revisions
+and supply a plan as described above. Configure the matching
+[reviewed Windows ARM64 helper](OPERATIONS.md#windows-arm64) before the local job.
 
 The companion command `vm-runner-receipt --write-source-zip-v1 MAXIMUM_BYTES`
 accepts a JSON inventory on stdin. Supply an absolute, resolved `root` and a
@@ -572,94 +570,37 @@ The ZIP goes to stdout and a compact JSON object with `bytes` and `sha256` goes
 to stderr on success. Write stdout to a private staging file and use the
 result only after the command succeeds.
 
-```sh
-python3 - /absolute/path/to/local.toml windows-11 \
-  /absolute/path/to/validated-source.zip /absolute/path/to/results <<'PY'
-import sys
-from pathlib import Path, PureWindowsPath
-from vm_runner.config import load
-from vm_runner.local import execute_job
-from vm_runner.local_windows import prepare_owned_source_archive
+Submit a plan with `source.kind` set to `zip`, the captured archive's absolute
+path, byte count and digest, and `collect.kind` set to `windows`. For example,
+use these fields for a project-native acceptance executable:
 
-config_path, profile_name, archive, output = sys.argv[1:]
-configuration = load(config_path)
-profile = configuration["profiles"][profile_name]
-if profile["provider"] != "parallels":
-    raise SystemExit("Select a Parallels profile")
-payload, results = Path(archive), Path(output)
-
-def operation(session):
-    session.upload_archive(source, timeout=300)
-    python = profile["python"]
-    session.execute(
-        [python, str(PureWindowsPath(session.guest) / "checks.py"), "--results", session.artifacts],
-        cwd=session.guest,
-        timeout=900,
-        env={"CARGO_HOME": str(PureWindowsPath(session.work) / "cargo-cache")},
-    )
-
-def collect(session):
-    session.collect_artifacts()
-    # Add source-owned artifact/summary assertions here when required.
-
-with prepare_owned_source_archive(payload) as (_, source):
-    directory, receipt = execute_job(
-        configuration["host"], profile, results, operation, collect=collect,
-        context={"description": "caller-owned local native acceptance"},
-    )
-print(directory)
-raise SystemExit(receipt["exitCode"])
-PY
+```json
+{
+  "steps": [
+    {
+      "argv": ["{tools_root}\\acceptance.exe", "--results", "{artifacts}"],
+      "cwd": "{workspace}",
+      "env": { "CARGO_HOME": "{work}\\cargo-cache" },
+      "timeout": 900
+    }
+  ],
+  "collect": { "kind": "windows", "timeout": 300 }
+}
 ```
 
-Windows session methods:
+The pinned guest helper verifies the captured ZIP under the lease, extracts it
+within the upload deadline, and executes native commands using explicit argv
+and a private working directory. Each command is attempted once. The guest
+command deadline allows 15 seconds of host transport response grace. See the
+[Windows source transfer](WINDOWS-TRANSPORT.md#source-transfer) and
+[local command](WINDOWS-TRANSPORT.md#local-native-commands) contracts for bounded
+recovery and uncertain responses.
 
-- `upload_archive(path, timeout=300)` uses the Rust host companion to capture
-  the caller's ZIP into a private file and validate it before transfer. When
-  the caller created a fresh ZIP in a private directory for the job,
-  `vm_runner.local_windows.prepare_owned_source_archive(path)` opens and
-  validates it in place. Pass `read_members=` with the exact archive-relative
-  file names needed for preflight. The context yields a dictionary of those
-  names to bytes and the prepared source. With no selections the dictionary is
-  empty. Pass the prepared source to `upload_archive` inside the context. It provides
-  `size` and `sha256` for provenance and `verify()` to check file identity before
-  reusing the retained path. The pinned Windows helper extracts the admitted
-  ZIP inside the upload deadline. See [Windows source transfer](WINDOWS-TRANSPORT.md#source-transfer)
-  for archive limits, ownership checks and bounded recovery.
-- `execute(argv, cwd=..., env=..., input=..., timeout=...)` requires an absolute
-  native `.exe`/`.com` path. JSON transports argv, including empty, quoted and Unicode
-  arguments, to the pinned Rust Windows helper without a shell. Direct sessions
-  admit the configured helper on first native execution if it is not installed.
-  The command's own stdin may contain at most 1 MiB of bytes. `environment` and
-  `path` in the profile
-  supply guest tool setup; call-specific `env` values override it, and null values
-  remove variables. Native execution is attempted once. Captured output is bytes;
-  the default streams stdout/stderr to `vm.log`. A guest deadline bounds the child,
-  with 15 seconds of host transport grace.
-- `powershell(script, timeout=...)` sends an explicit caller script through the
-  existing PowerShell transport once. The caller sets its script's working
-  directory, environment and exit policy; use `exit $LASTEXITCODE` when propagating
-  a native command's status. No login profile or host credential is forwarded.
-- `guest`, `work` and `artifacts` identify the source workspace, private transport
-  work directory and retained-output directory respectively. The source verifier
-  writes only the diagnostics/packages it wants collected below `artifacts`.
-  VM Runner uses the [configured work roots](OPERATIONS.md#windows-arm64),
-  creating the workspace root if needed. Each job gets exclusive directories
-  with lease markers. Ancestors above the configured roots must already exist.
-  Links and Windows reparse points are refused. Baseline restoration removes job
-  changes, including newly created roots.
-- `collect_artifacts(timeout=300)` starts one deadline after the VM ownership
-  check. Use `execute_job(..., collect=...)` to validate and install the Rust
-  helper before the local command. For a caller that already captured the helper
-  with `prepare_windows_source_helper(host)`, pass it as `windows_source_helper`
-  to reuse it for both source setup and artifact collection. ZIP creation,
-  transport retries and 1 MiB chunk reads share one deadline. Pass an integer
-  from 1 to 86400 seconds to override the default.
-  The host companion verifies the ZIP against a 64 MiB limit and its SHA-256.
-  The controller approves publication before the deadline, and the same
-  companion rechecks the staged file before retaining `artifacts.zip` at a
-  fresh path. The collector returns retained metadata, or null for an empty
-  output tree. Failed or late staging files are discarded.
+The job's work and workspace directories have exclusive lease ownership; links
+and reparse points at those paths are refused. The artifact collector reads
+`{work}\artifacts` under a shared deadline. The host verifies the ZIP's paths,
+size and SHA-256 before retaining `artifacts.zip`; an empty output tree needs
+no archive. The configured baseline restoration removes job changes.
 
 Collection still runs after command failure or interruption once the private
 workspace exists; collection/checkpoint failures cannot bypass baseline cleanup.

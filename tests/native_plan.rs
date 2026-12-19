@@ -1,0 +1,159 @@
+#![cfg(unix)]
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    directory: PathBuf,
+    plan: Value,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().canonicalize().unwrap();
+        let source = directory.join("source.tar");
+        let file_content = b"fixture\n";
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(file_content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, "source.txt", &file_content[..])
+            .unwrap();
+        let bytes = archive.into_inner().unwrap();
+        fs::write(&source, &bytes).unwrap();
+        let sha256: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let plan = json!({
+            "schema": 1,
+            "source": {"kind":"tar","path":source,"bytes":bytes.len(),"sha256":sha256},
+            "steps": [{"argv":["/usr/bin/true"],"timeout":1}]
+        });
+        // The absent Tart executable makes this fixture incapable of booting or
+        // creating a VM on any host. A failed setup should still close its lease.
+        fs::write(
+            directory.join("config.toml"),
+            format!(
+                r#"
+[host]
+state = "{}/state"
+tart_home = "{}/store"
+tart = "{}/missing-tart"
+[profiles.fixture]
+enabled = false
+provider = "tart"
+image = "ghcr.io/example/base@sha256:{}"
+os_major = 27
+cpu = 2
+memory = 4096
+"#,
+                directory.display(),
+                directory.display(),
+                directory.display(),
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        Self {
+            _root: root,
+            directory,
+            plan,
+        }
+    }
+
+    fn run(&self, plan: &Value) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vm-runner"))
+            .args([
+                "--config",
+                self.directory.join("config.toml").to_str().unwrap(),
+                "run-local-plan",
+                "fixture",
+                "--results",
+                self.directory.join("results").to_str().unwrap(),
+            ])
+            .env_clear()
+            .env("HOME", &self.directory)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(plan).unwrap())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn assert_no_job(&self) {
+        assert!(!self.directory.join("state").exists());
+        assert!(!self.directory.join("results").exists());
+    }
+}
+
+#[test]
+fn malformed_plan_and_mismatched_archive_are_rejected_before_host_lease() {
+    let fixture = Fixture::new();
+    let mut incorrect = fixture.plan.clone();
+    incorrect["steps"][0]["timeout"] = json!(0);
+    let output = fixture.run(&incorrect);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid local job timeout"));
+    fixture.assert_no_job();
+
+    let mut incorrect = fixture.plan.clone();
+    incorrect["source"]["sha256"] = json!("0".repeat(64));
+    let output = fixture.run(&incorrect);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("SHA-256 differs"));
+    fixture.assert_no_job();
+}
+
+#[test]
+fn failed_provider_admission_publishes_a_finished_failure_and_releases_lease() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&fixture.plan);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    assert!(path.starts_with(fixture.directory.join("results")));
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(path.join("lease.json")).unwrap()).unwrap();
+    assert_eq!(receipt["state"], "finished");
+    assert_eq!(receipt["exitCode"], 1);
+    assert!(
+        receipt["error"]
+            .as_str()
+            .unwrap()
+            .contains("host.tart must be an executable file")
+    );
+    assert_ne!(receipt["cloneAttempted"], true);
+    let state = fixture
+        .directory
+        .join("state/jobs")
+        .join(path.file_name().unwrap());
+    assert_eq!(
+        fs::read(state.join("lease.json")).unwrap(),
+        fs::read(path.join("lease.json")).unwrap()
+    );
+    assert!(!state.join("active-lease.json").exists());
+    let lock = fs::File::open(fixture.directory.join("state/controller.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+}

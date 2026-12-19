@@ -8,7 +8,7 @@ const OWNER_FIELDS: [&str; 2] = ["nonce", "sourceSHA256"];
 const PROCESS_FIELDS: [&str; 2] = ["supervisor", "runner"];
 const TERMINAL_PHASES: [&str; 3] = ["exited", "failed", "lost"];
 
-fn runner_state(value: &Value) -> Check<Value> {
+pub(crate) fn runner_state(value: &Value) -> Check<Value> {
     let state = &value["state"];
     let fields = state.as_object().ok_or("Invalid Windows runner state")?;
     if fields.keys().any(|key| {
@@ -86,7 +86,7 @@ fn runner_state(value: &Value) -> Check<Value> {
     Ok(json!({"phase": phase, "identities": identities}))
 }
 
-fn sharing_policy(details: &Value) -> Check<()> {
+pub(crate) fn sharing_policy(details: &Value) -> Check<()> {
     let hardware = details["Hardware"].as_object();
     let audio_enabled = match hardware {
         None => true,
@@ -136,7 +136,7 @@ fn disabled(value: &Value) -> bool {
     value == false || value.as_u64() == Some(0)
 }
 
-fn guest_mismatch(value: &Value) -> Option<&'static str> {
+pub(crate) fn guest_mismatch(value: &Value) -> Option<&'static str> {
     let guest = &value["guest"];
     if guest["architecture"] != "Arm64" {
         Some("architecture")
@@ -150,14 +150,12 @@ fn guest_mismatch(value: &Value) -> Option<&'static str> {
         Some("workEntries")
     } else if guest["workspaceEntries"].as_u64() != Some(0) {
         Some("workspaceEntries")
-    } else if guest["toolsPythonPresent"] != true {
-        Some("toolsPythonPresent")
     } else {
         None
     }
 }
 
-fn baseline_snapshot(value: &Value) -> Check<Value> {
+pub(crate) fn baseline_snapshot(value: &Value) -> Check<Value> {
     let invalid = "Windows baseline must be an existing powered-off snapshot";
     let baseline = value["baseline"].as_str().ok_or(invalid)?;
     let snapshot = &value["snapshots"][baseline];

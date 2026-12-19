@@ -16,13 +16,12 @@ and job data outside the release archive.
 
 ## Stage and identify the release
 
-Build the wheel and both host executables from a [reviewed full commit](../README.md#build-distributions).
-Keep their SHA-256 digests with the commit. On the execution host, set `wheel`,
-`host_runner` and `host_companion` to the absolute paths of the wheel, native
-`vm-runner` and `vm-runner-receipt`. Set their reviewed digests in `wheel_sha256`,
-`host_runner_sha256`, `host_companion_sha256`, the full commit ID in `commit`,
-and the absolute path of the private host configuration in `config`.
-Use the same Python version as the verified runtime.
+Build both host executables from a [reviewed full commit](../README.md#build-distributions).
+Keep their SHA-256 digests with the commit. On the execution host, set
+`host_runner` and `host_companion` to the absolute paths of `vm-runner` and
+`vm-runner-receipt`, their reviewed digests in `host_runner_sha256` and
+`host_companion_sha256`, the full commit ID in `commit`, and the absolute path
+of the private host configuration in `config`.
 
 ```sh
 set -eu
@@ -31,18 +30,15 @@ releases="$HOME/Library/Application Support/vm-runner/controller-releases"
 release="$releases/$commit"
 launch_dir="$HOME/Library/LaunchAgents"
 mkdir -p "$releases" "$launch_dir" "$HOME/Library/Logs/vm-runner"
-printf '%s  %s\n' "$wheel_sha256" "$wheel" | shasum -a 256 -c -
 printf '%s  %s\n' "$host_runner_sha256" "$host_runner" | shasum -a 256 -c -
 printf '%s  %s\n' "$host_companion_sha256" "$host_companion" | shasum -a 256 -c -
 mkdir "$release"
-python3 -m venv "$release"
-"$release/bin/python" -m pip install --no-index --no-deps "$wheel"
+mkdir "$release/bin"
 install -m 755 "$host_runner" "$release/bin/vm-runner"
 install -m 755 "$host_companion" "$release/bin/vm-runner-receipt"
+printf '%s  %s\n' "$host_runner_sha256" "$release/bin/vm-runner" | shasum -a 256 -c -
+printf '%s  %s\n' "$host_companion_sha256" "$release/bin/vm-runner-receipt" | shasum -a 256 -c -
 "$release/bin/vm-runner" --config "$config" preflight --config-only
-controller_fingerprint=$("$release/bin/python" -I -B -c \
-  'from vm_runner.state import controller_fingerprint; print(controller_fingerprint())')
-printf 'Installed fingerprint %s\n' "$controller_fingerprint"
 staged_plist=$(mktemp "$launch_dir/.vm-runner-stage.XXXXXX")
 "$release/bin/vm-runner" --config "$config" launch-agent >"$staged_plist"
 plutil -lint "$staged_plist"
@@ -50,10 +46,9 @@ launch_label=$(/usr/libexec/PlistBuddy -c 'Print :Label' "$staged_plist")
 live_plist="$launch_dir/$launch_label.plist"
 ```
 
-Keep each installed environment at the path used to generate its launch agent.
-Record the wheel and both executable digests and the installed fingerprint. The
-service starts the native entry point, which replaces itself with the installed
-interpreter, disables bytecode writes, and records the same fingerprint with each job.
+Keep each installed release at the path used to generate its launch agent.
+Record both executable digests. Each new Actions receipt records the SHA-256
+of the running `vm-runner` executable in `controllerSHA256`.
 
 On an existing host, compare both parsed plists. A code-only switch points
 `WorkingDirectory` and the native executable to the new installation. The absolute
@@ -65,29 +60,30 @@ Review its storage and macOS profile changes before switching. The execution
 state and Windows profile must be unchanged. Keep the previous configuration
 and its hash with the old plist; the prior service still needs both.
 Before a switch, verify the old code against its receipt fingerprint and keep a
-private, exact copy of the old plist. Keep its versioned environment to
-support rollback.
+private, exact copy of the old plist. Keep its versioned release to support
+rollback. For an earlier receipt fingerprint format, follow that release's
+verification instructions.
 
 ## Switch an idle host
 
 Keep an operator terminal holding the execution lease for the entire stop,
 replace, and bootstrap sequence. Keep the daemon lease free for launchd's new
-process. Run the guard as the launch agent's user from a verified source
-checkout matching the live controller. It fails if another process owns execution or
-if GitHub cannot establish an idle configured branch queue for enabled
+process. Run the guard as the launch agent's user with the reviewed VM Runner
+release. It fails if another process owns execution or if GitHub cannot
+establish an idle configured branch queue for enabled
 repositories. It takes only the execution lease, refuses unfinished local or
 Actions recovery, and performs read-only GitHub checks. It does not change the
 service or the configuration. Use an interactive terminal and leave it open.
-Set `live_source` to that checkout, `live_python` to the live interpreter
-and `config` to the live configuration in the guard terminal. For a
-storage migration, use the live configuration for the guard and confirm the
-candidate shares its state directory. In the second terminal, set `staged_plist`
+Set `guard_runner` to the absolute path of the approved `vm-runner` executable
+and `config` to the live configuration in the guard terminal. For a storage
+or configuration migration, confirm the candidate shares the live state
+directory and repository enrollment. If necessary, use a compatible copy of
+the live configuration with the guard. In the second terminal, set `staged_plist`
 and `live_plist` to the exact paths from staging. Use the same `launch_label`.
 
 ```sh
 set -eu
-cd "$live_source"
-"$live_python" -B -m tools.controller_release hold-idle --config "$config"
+"$guard_runner" --config "$config" hold-idle
 ```
 
 While the guard holds the lease, use a second terminal:
@@ -130,7 +126,7 @@ and rollback material in private maintenance storage.
 If startup fails, keep the execution lease while restoring the prior service.
 If a later job exposes a deployment regression, wait for an idle window and
 reacquire the same lease. Verify the previous runtime's fingerprint and the
-backup plist; if the old checkout changed, use the archived fallback instead.
+backup plist against the retained versioned release.
 Unload the candidate if it is still loaded, copy the saved plist into a new
 private temporary file in `LaunchAgents`, lint it, rename it to the canonical
 path, and bootstrap. For a storage migration the old plist must point to the

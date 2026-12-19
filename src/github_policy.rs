@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 
 const DEFAULT_RUNNER_LABEL: &str = "vm-runner";
 const DEFAULT_RUN_LABEL_PREFIX: &str = "vm-runner-run";
-const QUEUE_STATUSES: &[&str] = &["queued", "in_progress", "pending"];
+pub(crate) const QUEUE_STATUSES: &[&str] = &["queued", "in_progress", "pending"];
 const INVALID: &str = "Invalid GitHub queue snapshot";
 
 fn list(value: &Value) -> Check<&[Value]> {
@@ -45,7 +45,7 @@ fn job_attempt<'a>(run: &'a Value, job: &'a Value) -> (&'a Value, &'a Value) {
     )
 }
 
-fn queued_job_reason(
+pub(crate) fn queued_job_reason(
     run: &Value,
     job: &Value,
     expected_id: Option<&Value>,
@@ -66,7 +66,7 @@ fn queued_job_reason(
     Ok(None)
 }
 
-fn run_scope_reason(
+pub(crate) fn run_scope_reason(
     run: &Value,
     identity: &Value,
     expected_id: Option<&Value>,
@@ -144,7 +144,7 @@ pub(crate) fn select_jobs(run: &Value, jobs: &[Value]) -> Check<Vec<usize>> {
     Ok(selected)
 }
 
-fn match_profile<'a>(
+pub(crate) fn match_profile<'a>(
     config: &'a Value,
     repository: &str,
     run: &Value,
@@ -250,7 +250,7 @@ fn summarize_run(run: &Value) -> Value {
         "conclusion": run["conclusion"], "created_at": run["created_at"], "updated_at": run["updated_at"]})
 }
 
-fn diagnose(snapshot: &Value) -> Check<Value> {
+pub(crate) fn diagnose(snapshot: &Value) -> Check<Value> {
     let config = &snapshot["config"];
     let repository = string(&snapshot["repository"])?;
     let identity = &config["repositories"][repository];

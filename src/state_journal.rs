@@ -30,7 +30,7 @@ fn same_directory(initial: &Stat, path: &Path) -> Check<()> {
     Ok(())
 }
 
-fn acquire(directory: &Path, name: &OsStr) -> Check<File> {
+pub(crate) fn acquire(directory: &Path, name: &OsStr) -> Check<File> {
     let invalid = "State directory must be owned by the controller user";
     if !matches!(name.to_str(), Some("controller.lock" | "daemon.lock")) {
         return Err("Invalid host execution lease name".into());
@@ -80,7 +80,7 @@ fn acquire(directory: &Path, name: &OsStr) -> Check<File> {
 
 fn send_lease(lock: &File) -> Check<()> {
     // SCM_RIGHTS transfers this same open file description. The flock remains
-    // held until the Python caller closes its received descriptor, even after
+    // held until the caller closes its received descriptor, even after
     // this companion process exits. No background holder can fail independently.
     let descriptors = [lock.as_fd()];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
@@ -112,7 +112,7 @@ fn directory_and_name(path: &Path) -> Check<(&Path, &OsStr)> {
     Ok((parent, name))
 }
 
-fn write_document(
+pub(crate) fn write_document(
     path: &Path,
     mut input: impl Read,
     sync: impl FnOnce(&File) -> io::Result<()>,
@@ -157,7 +157,7 @@ fn write_document(
     Ok(())
 }
 
-fn finish_local(path: &Path) -> Check<()> {
+pub(crate) fn finish_local(path: &Path) -> Check<()> {
     let (parent, name) = directory_and_name(path)?;
     if name != ACTIVE {
         return Err("Expected an active local job receipt".into());
@@ -181,7 +181,7 @@ fn finish_local(path: &Path) -> Check<()> {
     Ok(())
 }
 
-fn sync_parents(path: &Path) -> Check<()> {
+pub(crate) fn sync_parents(path: &Path) -> Check<()> {
     for parent in path.ancestors().skip(1) {
         File::open(if parent.as_os_str().is_empty() {
             Path::new(".")

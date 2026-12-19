@@ -1,10 +1,10 @@
 # Independent project check
 
-This example contains an ordinary Python check and JSON inputs. It imports no
-VM Runner code, needs no package installation in the guest and has no private dependency.
-Its result records the actual guest OS, architecture, Python version and input digest.
+This example checks the same test cases with the system shell on macOS and
+PowerShell on Windows. It needs no additional packages or private dependencies.
+Its JSON result records the guest platform, process architecture and input digest.
 
-Install [VM Runner](../../README.md#install) and configure a VM with Python using the
+Install [VM Runner](../../README.md#install) and configure a VM using the
 [operations guide](../../docs/OPERATIONS.md). Obtain this example with a
 [reviewed source checkout](../../README.md#develop-vm-runner); copying the example
 does not require running the development checks. From that checkout's root,
@@ -24,23 +24,24 @@ example_project=/absolute/path/to/example-project
 )
 ```
 
-Run it on a configured macOS profile. Use the absolute path to the working
-guest Python if it differs from `/usr/bin/python3`.
+Run it on a configured macOS profile.
 
 ```sh
 vm-runner --config /absolute/path/to/local.toml verify-workspace macos-26 \
   --workspace "$example_project" \
   --results /absolute/path/to/results \
-  -- /usr/bin/python3 check.py --result '{artifacts}/sample.json'
+  -- /bin/sh check.sh '{artifacts}/sample.json'
 ```
 
-On a configured Windows profile with a prepared Python, use:
+Run it on a configured Windows profile with PowerShell.
 
 ```sh
 vm-runner --config /absolute/path/to/local.toml verify-workspace windows-11 \
   --workspace "$example_project" \
   --results /absolute/path/to/results \
-  -- 'C:\Tools\Python\python.exe' check.py --result '{artifacts}\sample.json'
+  -- 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' \
+  -NoProfile -NonInteractive -ExecutionPolicy Bypass -File check.ps1 \
+  -Result '{artifacts}\sample.json'
 ```
 
 No GitHub Actions registration or repository enrollment is needed for local execution.

@@ -5,10 +5,13 @@ mod archive_policy;
 mod archive_writer;
 mod cli_policy;
 mod config;
+mod controller_runtime;
 mod digest;
 mod github_policy;
 mod github_runtime;
 mod host_command;
+mod local_plan;
+mod local_workspace;
 mod parallels_rpc;
 mod process_identity;
 mod receipt;
@@ -36,7 +39,7 @@ use std::process::ExitCode;
 
 pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
-const HOST_ARCHIVE_PROTOCOL: &str = "56";
+const HOST_ARCHIVE_PROTOCOL: &str = "57";
 
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
@@ -248,12 +251,6 @@ fn run_receipt(arguments: impl ExactSizeIterator<Item = OsString>) -> Check<()> 
                 return Err("--load-config-v1 takes TOML in a JSON request on stdin".into());
             }
             return cli_policy::load(io::stdin().lock(), io::stdout().lock());
-        }
-        Some("--launch-agent-v1") => {
-            if arguments.len() != 1 {
-                return Err("--launch-agent-v1 takes a JSON request on stdin".into());
-            }
-            return cli_policy::launch_agent(io::stdin().lock(), io::stdout().lock());
         }
         Some("--config-policy-v1") => {
             if arguments.len() != 1 {

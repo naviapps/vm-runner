@@ -232,7 +232,7 @@ fn preflight(request: Preflight) -> Check<Preparation> {
     })
 }
 
-fn plan(request: Request) -> Check<Command> {
+fn command_data(request: &Request) -> Check<Command> {
     let replacements = [
         ("{workspace}", Some(request.workspace.as_str())),
         ("{artifacts}", Some(request.artifacts.as_str())),
@@ -244,7 +244,7 @@ fn plan(request: Request) -> Check<Command> {
         .iter()
         .map(|value| expand(value, replacements))
         .collect::<Check<_>>()?;
-    let mut environment = request.environment;
+    let mut environment = request.environment.clone();
     for value in environment.values_mut() {
         if !value.is_null() {
             *value = json!(expand(
@@ -296,6 +296,14 @@ fn plan(request: Request) -> Check<Command> {
         environment.insert("GIT_CONFIG_NOSYSTEM".into(), json!("1"));
         environment.insert("GIT_TERMINAL_PROMPT".into(), json!("0"));
     }
+    Ok(Command { argv, environment })
+}
+
+fn plan(request: Request) -> Check<Command> {
+    let Command {
+        argv,
+        mut environment,
+    } = command_data(&request)?;
     if request.windows {
         return Ok(Command { argv, environment });
     }
@@ -334,6 +342,38 @@ fn plan(request: Request) -> Check<Command> {
         argv: command,
         environment: Map::new(),
     })
+}
+
+/// The provider applies the configured tool path and environment. Keep the
+/// generated metadata, working directory and command's timeout in the step.
+pub(crate) fn native_step(request: Value, timeout: Value, stdin: bool) -> Check<Value> {
+    let request: Request = serde_json::from_value(request)?;
+    let Command {
+        mut argv,
+        mut environment,
+    } = command_data(&request)?;
+    if !request.windows {
+        if environment
+            .get("PATH")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            environment.insert("PATH".into(), json!(TART_PATH));
+        }
+        let mut wrapped = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            TART_COMMAND.into(),
+            "direct-workspace".into(),
+            request.workspace.clone(),
+            request.artifacts,
+        ];
+        wrapped.append(&mut argv);
+        argv = wrapped;
+    }
+    Ok(
+        json!({"argv":argv,"env":environment,"cwd":request.workspace,"timeout":timeout,"stdin":stdin}),
+    )
 }
 
 pub(crate) fn command(input: impl Read, mut output: impl Write) -> Check<()> {

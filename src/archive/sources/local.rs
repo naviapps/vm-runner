@@ -261,7 +261,7 @@ pub(crate) fn prepare_managed(
 
 const USAGE: &str = "Usage: vm-runner-receipt prepare-local-sources WORKSPACE \
     --source-manifest RELATIVE_PATH --repository URL=LOCAL_PATH [--repository URL=LOCAL_PATH ...] \
-    --output SOURCES_ZIP";
+    --output SOURCES_ZIP [--receipt]";
 
 pub(crate) fn command(
     mut arguments: impl Iterator<Item = OsString>,
@@ -272,6 +272,7 @@ pub(crate) fn command(
     let mut destination = None;
     let mut origins = BTreeMap::new();
     let mut positional_only = false;
+    let mut report_receipt = false;
     while let Some(argument) = arguments.next() {
         if !positional_only && argument.as_bytes().starts_with(b"-") {
             if argument == "--" {
@@ -281,6 +282,10 @@ pub(crate) fn command(
             if argument == "-h" || argument == "--help" {
                 writeln!(output, "{USAGE}")?;
                 return Ok(());
+            }
+            if argument == "--receipt" && !report_receipt {
+                report_receipt = true;
+                continue;
             }
             let mut option = argument.as_bytes().splitn(2, |byte| *byte == b'=');
             let name = option.next().expect("option name");
@@ -324,6 +329,17 @@ pub(crate) fn command(
     if origins.is_empty() {
         return Err(USAGE.into());
     }
+    if report_receipt {
+        let parent = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        if destination.file_name().and_then(OsStr::to_str).is_none() || parent.to_str().is_none() {
+            return Err("Source archive receipt requires a UTF-8 output path".into());
+        }
+    }
+    let mut receipt = Value::Null;
     let published = prepare(
         &workspace,
         manifest,
@@ -331,9 +347,98 @@ pub(crate) fn command(
         origins,
         MAXIMUM_BYTES,
         None,
-        |_, _| Ok(()),
+        |value, _| {
+            receipt = value;
+            Ok(())
+        },
     )?;
-    output.write_all(published.as_os_str().as_bytes())?;
-    output.write_all(b"\n")?;
+    if report_receipt {
+        receipt["path"] = published
+            .to_str()
+            .ok_or("Source archive receipt requires a UTF-8 output path")?
+            .into();
+        reply(&mut output, receipt)?;
+    } else {
+        output.write_all(published.as_os_str().as_bytes())?;
+        output.write_all(b"\n")?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{archive::sources::offline_query, digest::hex_digest};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn json_receipt_reports_the_published_archive_and_exact_manifest() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let repository = root.join("repository");
+        let workspace = root.join("workspace");
+        fs::create_dir(&repository).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        let git_root = open_root(&repository).unwrap();
+        let git = |arguments| offline_query(&git_root, arguments, None, "Create fixture").unwrap();
+        git(&["init", "--template=", "--object-format=sha1"]);
+        fs::write(repository.join("fixture.txt"), b"exact source").unwrap();
+        git(&["add", "fixture.txt"]);
+        git(&[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "Fixture",
+        ]);
+        let revision = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
+        let revision = revision.trim();
+        let url = "https://github.com/test/dependency.git";
+        fs::write(
+            workspace.join("pins.json"),
+            serde_json::to_vec(&json!({(url): revision})).unwrap(),
+        )
+        .unwrap();
+        let destination = root.join("sources.zip");
+        let mut result = Vec::new();
+        command(
+            [
+                workspace.into_os_string(),
+                "--source-manifest".into(),
+                "pins.json".into(),
+                "--output".into(),
+                destination.clone().into_os_string(),
+                "--repository".into(),
+                format!("{url}={}", repository.display()).into(),
+                "--receipt".into(),
+            ]
+            .into_iter(),
+            &mut result,
+        )
+        .unwrap();
+        let receipt: Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(receipt["path"], json!(destination));
+        let bytes = fs::read(&destination).unwrap();
+        assert_eq!(receipt["bytes"], bytes.len() as u64);
+        assert_eq!(receipt["sha256"], hex_digest(&Sha256::digest(&bytes)));
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        let mut manifest = Vec::new();
+        archive
+            .by_name("manifest.json")
+            .unwrap()
+            .read_to_end(&mut manifest)
+            .unwrap();
+        assert_eq!(
+            receipt["manifestSHA256"],
+            hex_digest(&Sha256::digest(&manifest))
+        );
+        assert_eq!(
+            receipt["manifest"],
+            serde_json::from_slice::<Value>(&manifest).unwrap()
+        );
+    }
 }

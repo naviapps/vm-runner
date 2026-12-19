@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 mod diagnostic;
 
@@ -115,7 +115,7 @@ struct JobReceipt<'name> {
 
 impl JobReceipt<'_> {
     fn is_finished_action(&self) -> bool {
-        // Bound the extra parse. Python still handles large receipts and legacy JSON encodings.
+        // Bound this fast path. Full inventory decoding handles historical encodings.
         if self.body.len() > 1024 * 1024 {
             return false;
         }
@@ -240,6 +240,7 @@ fn scan(
     selection: Selection,
     host: Option<&diagnostic::Fields>,
     mut diagnosis: Option<(&diagnostic::Request, &mut diagnostic::Observation)>,
+    mut native: Option<&mut Vec<(PathBuf, Value)>>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Check<()> {
@@ -272,7 +273,7 @@ fn scan(
         return Err("Recover the legacy local job with its previous VM Runner version".into());
     }
 
-    if diagnosis.is_none() {
+    if diagnosis.is_none() && native.is_none() {
         reply(&mut output, path.join("jobs").as_os_str().as_bytes())?;
     }
     match directory_at(state, OsStr::new("jobs")) {
@@ -304,6 +305,36 @@ fn scan(
                     }
                     continue;
                 }
+                if let Some(records) = native.as_mut() {
+                    if let Some(receipt) = job.receipt.as_ref() {
+                        let fields = diagnostic::document(&receipt.body)?;
+                        if matches!(selection, Selection::Local(_)) {
+                            diagnostic::validate_local(
+                                receipt.name,
+                                &fields,
+                                host.ok_or("Missing local host settings")?,
+                            )?;
+                        }
+                        let document: Value = serde_json::from_str(&diagnostic::decode(&receipt.body)?)
+                            .map_err(|_| "Invalid historical job receipt; recover using its compatible controller")?;
+                        if !document.is_object()
+                            || document
+                                .get("name")
+                                .is_some_and(|name| name != receipt.name)
+                        {
+                            return Err("Receipt directory identity differs".into());
+                        }
+                        let state = document["state"].as_str().ok_or("Invalid receipt state")?;
+                        if !matches!(selection, Selection::Actions) || state != "finished" {
+                            records.push((
+                                path.join("jobs").join(&name).join(receipt.filename),
+                                document,
+                            ));
+                        }
+                    }
+                    job.verify(&jobs, &name)?;
+                    continue;
+                }
                 let receipt_to_send = job.receipt.as_ref().filter(|receipt| {
                     !matches!(selection, Selection::Actions) || !receipt.is_finished_action()
                 });
@@ -314,7 +345,7 @@ fn scan(
                     output.flush()?;
                     // Let recovery decode the existing receipt format before checking stability.
                     // Local recovery sends only the canonical fields, keeping historic opaque
-                    // data and Python's legacy JSON decoding out of the native validator.
+                    // data and historical JSON encodings out of the canonical validator.
                     if matches!(selection, Selection::Local(_)) {
                         let mut identity = Vec::new();
                         input.read_until(b'\n', &mut identity)?;
@@ -401,9 +432,43 @@ pub(crate) fn command(
         selection,
         host_settings.as_ref(),
         None,
+        None,
         input,
         output,
     )
+}
+
+/// Read and validate all unfinished canonical Actions receipts before any VM effect.
+pub(crate) fn unfinished_actions(directory: &Path) -> Check<Vec<(PathBuf, Value)>> {
+    let mut records = Vec::new();
+    scan(
+        directory,
+        Selection::Actions,
+        None,
+        None,
+        Some(&mut records),
+        std::io::empty(),
+        std::io::sink(),
+    )?;
+    Ok(records)
+}
+
+/// Read canonical local recovery receipts with the same stable descriptor checks
+/// as the compatibility inventory stream. Old nonstandard JSON remains untouched.
+pub(crate) fn unfinished_local(host: &Value) -> Check<Vec<(PathBuf, Value)>> {
+    let directory = Path::new(host["state"].as_str().ok_or("Missing local host state")?);
+    let fields = diagnostic::document(&serde_json::to_vec(host)?)?;
+    let mut records = Vec::new();
+    scan(
+        directory,
+        Selection::Local(None),
+        Some(&fields),
+        None,
+        Some(&mut records),
+        std::io::empty(),
+        std::io::sink(),
+    )?;
+    Ok(records)
 }
 
 pub(crate) fn observe(input: impl Read, output: impl Write) -> Check<()> {
@@ -419,6 +484,7 @@ pub(crate) fn observe(input: impl Read, output: impl Write) -> Check<()> {
             selection,
             None,
             Some((&request, &mut observed)),
+            None,
             std::io::empty(),
             std::io::sink(),
         )
@@ -491,6 +557,7 @@ mod tests {
             Selection::Actions,
             None,
             None,
+            None,
             &b"\n"[..],
             &mut destination,
         )
@@ -509,6 +576,7 @@ mod tests {
         let error = scan(
             state.path(),
             Selection::Actions,
+            None,
             None,
             None,
             io::empty(),
@@ -536,6 +604,7 @@ mod tests {
         scan(
             state.path(),
             Selection::Actions,
+            None,
             None,
             None,
             io::empty(),

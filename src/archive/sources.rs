@@ -5,7 +5,9 @@ pub(crate) mod local;
 mod pins;
 pub(crate) mod tart;
 
-use super::workspace_git::{fetch_source, offline_query, offline_query_with_input};
+use super::workspace_git::{
+    fetch_source, fetch_source_cancellable, offline_query, offline_query_with_input,
+};
 use super::writer::ZipWriter;
 use super::{
     DIRECTORY_FLAGS, DigestReader, MAXIMUM_ZIP_ENTRIES, Result, SourceMember, capture_file,
@@ -31,12 +33,14 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use zip::ZipArchive;
 
-pub(super) const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
+pub(crate) const MAXIMUM_PIN_BYTES: usize = 1024 * 1024;
 const EXPANDED_LIMIT: &str = "Expanded source archive exceeds size limit";
 const MAXIMUM_GIT_PACK_EXPORTS: usize = 256;
 const SOURCE_PACK_WORKERS: usize = 4;
@@ -242,6 +246,196 @@ pub(crate) struct ActionsArchive<'a> {
     pub(crate) upload: Option<&'a OsStr>,
 }
 
+pub(crate) struct SourceArchive {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
+    pub(crate) manifest_sha256: String,
+    pub(crate) manifest: Value,
+    file: File,
+    original: Stat,
+    parent: Option<File>,
+}
+
+impl SourceArchive {
+    pub(crate) fn verify(&self) -> Result<()> {
+        let changed = WRITTEN_ARCHIVE_CHANGED;
+        if stat_identity(&fstat(&self.file)?) != stat_identity(&self.original) {
+            return Err(changed.into());
+        }
+        if let Some(parent) = &self.parent {
+            require_directory_identity(self.path.parent().ok_or(changed)?, parent)?;
+            let current = statat(
+                parent,
+                self.path.file_name().ok_or(changed)?,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )?;
+            if stat_identity(&current) != stat_identity(&self.original) {
+                return Err(changed.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open(&self) -> Result<File> {
+        self.verify()?;
+        let mut file = self.file.try_clone()?;
+        file.rewind()?;
+        Ok(file)
+    }
+}
+
+/// Prepare and publish the source ZIP only after approval of every enrolled
+/// repository and verification of each Git pack. Windows keeps an independent,
+/// detached upload descriptor; Tart reads the verified published archive.
+pub(crate) fn write_hosted(
+    destination: &Path,
+    names: &HashSet<String>,
+    pin_bytes: &[u8],
+    gh: &OsStr,
+    windows: bool,
+    approve: impl FnMut(&[&str]) -> Result<()>,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Result<SourceArchive> {
+    write_hosted_with_fetch(
+        destination,
+        names,
+        pin_bytes,
+        windows,
+        approve,
+        cancelled,
+        |stage, pin, stop| {
+            fetch_git_pack_with(
+                stage,
+                SourceOrigin::GitHub { url: &pin.url, gh },
+                &pin.revision,
+                |directory, url, refspec, gh| {
+                    fetch_source_cancellable(directory, url, refspec, gh, stop)
+                },
+            )
+        },
+    )
+}
+
+fn write_hosted_with_fetch(
+    destination: &Path,
+    names: &HashSet<String>,
+    pin_bytes: &[u8],
+    windows: bool,
+    mut approve: impl FnMut(&[&str]) -> Result<()>,
+    cancelled: impl Fn() -> bool + Sync,
+    fetch: impl Fn(&File, &Pin, &dyn Fn() -> bool) -> Result<PathBuf> + Sync,
+) -> Result<SourceArchive> {
+    if pin_bytes.len() > MAXIMUM_PIN_BYTES {
+        return Err("Source manifest response must be a bounded file".into());
+    }
+    let pins = pins::read(pin_bytes, Some(names))?;
+    if pins.len() >= MAXIMUM_ZIP_ENTRIES {
+        return Err("Source archive has too many entries".into());
+    }
+    let published = StagedSourceZip::open(destination)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".source-packs-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(published.parent)?;
+    let pending = staging.path().join("sources.zip");
+    let stage = StagedSourceZip::open(&pending)?;
+    let limit = if windows {
+        super::MAXIMUM_BYTES
+    } else {
+        u64::MAX
+    };
+    let mut archive = SourceZip::create(&stage.directory, stage.name, limit)?;
+    let check_cancelled = || -> Result<()> {
+        if cancelled() {
+            Err("Source ZIP preparation interrupted".into())
+        } else {
+            Ok(())
+        }
+    };
+    let mut pins = pins.into_iter().enumerate();
+    loop {
+        check_cancelled()?;
+        let batch: Vec<_> = pins.by_ref().take(SOURCE_PACK_WORKERS).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let repositories: Vec<_> = batch
+            .iter()
+            .map(|(_, pin)| pin.repository.as_str())
+            .collect();
+        approve(&repositories)?;
+        check_cancelled()?;
+        for pack in fetch_hosted_batch(&stage.directory, batch, &fetch, &cancelled)? {
+            check_cancelled()?;
+            pack.append(&mut archive, stage.parent, &stage.directory)?;
+        }
+    }
+    let receipt = archive.finish(windows)?;
+    let bytes = receipt["bytes"].as_u64().ok_or(WRITTEN_ARCHIVE_CHANGED)?;
+    let sha256 = receipt["sha256"]
+        .as_str()
+        .ok_or(WRITTEN_ARCHIVE_CHANGED)?
+        .to_owned();
+    let manifest_sha256 = receipt["manifestSHA256"]
+        .as_str()
+        .ok_or(WRITTEN_ARCHIVE_CHANGED)?
+        .to_owned();
+    let (detached, retained) = if windows {
+        let upload_name = OsStr::new("upload.zip");
+        let _ = new_private_file(&stage.directory, upload_name)?;
+        let reader = super::open_file_at(&stage.directory, upload_name)?;
+        let mut writer = detach_upload(&stage.directory, upload_name)?;
+        let retained = stage.capture_written(&receipt, &mut writer)?;
+        writer.sync_all()?;
+        let copied = fstat(&reader)?;
+        let written = fstat(&writer)?;
+        if copied.st_nlink != 0
+            || copied.st_size != retained.st_size
+            || stat_identity(&copied) != stat_identity(&written)
+        {
+            return Err(WRITTEN_ARCHIVE_CHANGED.into());
+        }
+        (Some((reader, copied)), retained)
+    } else {
+        (None, stage.capture_written(&receipt, io::sink())?)
+    };
+    check_cancelled()?;
+    stage.publish(&published, Some(&retained))?;
+    let current = statat(
+        &published.directory,
+        published.name,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?;
+    let mut renamed = current;
+    renamed.st_ctime = retained.st_ctime;
+    renamed.st_ctime_nsec = retained.st_ctime_nsec;
+    if stat_identity(&renamed) != stat_identity(&retained) {
+        return Err(WRITTEN_ARCHIVE_CHANGED.into());
+    }
+    let (file, original, parent) = if let Some((reader, copied)) = detached {
+        (reader, copied, None)
+    } else {
+        (
+            super::open_file_at(&published.directory, published.name)?,
+            current,
+            Some(published.directory),
+        )
+    };
+    let source = SourceArchive {
+        path: destination.to_owned(),
+        bytes,
+        sha256,
+        manifest_sha256,
+        manifest: receipt["manifest"].clone(),
+        file,
+        original,
+        parent,
+    };
+    source.verify()?;
+    Ok(source)
+}
+
 pub(crate) fn write_actions(
     pending: &Path,
     limit: u64,
@@ -430,6 +624,26 @@ fn hosted_git_failure(_: &Pin, _: Box<dyn std::error::Error>) -> String {
     "Host source Git operation failed".into()
 }
 
+fn fetch_verified_pack(
+    stage: GitPackRepository,
+    pin: Pin,
+    fetch: impl FnOnce(&File, &Pin) -> Result<PathBuf>,
+    failure: fn(&Pin, Box<dyn std::error::Error>) -> String,
+) -> std::result::Result<VerifiedGitPack, String> {
+    (|| -> Result<_> {
+        let path = fetch(&stage.directory, &pin)?;
+        let before = check_git_pack(&stage.directory, &path)?.before;
+        Ok((path, before))
+    })()
+    .map_err(|error| failure(&pin, error))
+    .map(|(path, before)| VerifiedGitPack {
+        pin,
+        stage,
+        path,
+        before,
+    })
+}
+
 fn fetch_batch(
     directory: &File,
     batch: Vec<(usize, Pin)>,
@@ -445,18 +659,7 @@ fn fetch_batch(
             let fetch = fetch.clone();
             let send = send.clone();
             thread::Builder::new().spawn(move || {
-                let pack = (|| -> Result<_> {
-                    let path = fetch(&stage.directory, &pin)?;
-                    let before = check_git_pack(&stage.directory, &path)?.before;
-                    Ok((path, before))
-                })()
-                .map_err(|error| failure(&pin, error))
-                .map(|(path, before)| VerifiedGitPack {
-                    pin,
-                    stage,
-                    path,
-                    before,
-                });
+                let pack = fetch_verified_pack(stage, pin, fetch, failure);
                 let _ = send.send((offset, pack));
             })?;
         }
@@ -487,6 +690,60 @@ fn fetch_batch(
         .into_iter()
         .map(|pack| pack.ok_or("Source Git pack batch did not finish".into()))
         .collect()
+}
+
+/// A native controller can join its workers and cancel their owned Git groups
+/// directly, without relying on termination of a separate archive process.
+fn fetch_hosted_batch(
+    directory: &File,
+    batch: Vec<(usize, Pin)>,
+    fetch: &(impl Fn(&File, &Pin, &dyn Fn() -> bool) -> Result<PathBuf> + Sync),
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> Result<Vec<VerifiedGitPack>> {
+    let failed = AtomicBool::new(false);
+    let stop = || failed.load(Ordering::Relaxed) || cancelled();
+    thread::scope(|scope| -> Result<_> {
+        let mut workers = Vec::new();
+        for (index, pin) in batch {
+            let stage = GitPackRepository::create(directory, format!(".git-pack-{index}"))?;
+            let worker = thread::Builder::new().spawn_scoped(scope, || {
+                let pack = fetch_verified_pack(
+                    stage,
+                    pin,
+                    |directory, pin| fetch(directory, pin, &stop),
+                    hosted_git_failure,
+                );
+                if pack.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                pack
+            });
+            match worker {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(error.into());
+                }
+            }
+        }
+        let mut packs = Vec::with_capacity(workers.len());
+        let mut error = None;
+        for worker in workers {
+            match worker
+                .join()
+                .map_err(|_| "Source Git pack worker panicked")?
+            {
+                Ok(pack) => packs.push(pack),
+                Err(message) => {
+                    error.get_or_insert(message);
+                }
+            }
+        }
+        if let Some(error) = error {
+            return Err(error.into());
+        }
+        Ok(packs)
+    })
 }
 
 fn read_manifest(
@@ -644,6 +901,15 @@ fn fetch_git_pack(
     origin: SourceOrigin<'_>,
     revision: &str,
 ) -> Result<std::path::PathBuf> {
+    fetch_git_pack_with(stage, origin, revision, fetch_source)
+}
+
+fn fetch_git_pack_with(
+    stage: &File,
+    origin: SourceOrigin<'_>,
+    revision: &str,
+    fetch: impl FnOnce(&File, &str, &str, Option<&OsStr>) -> Result<()>,
+) -> Result<std::path::PathBuf> {
     if !lower_hex(revision, &[40]) {
         return Err("Source pack requires a full SHA-1 commit".into());
     }
@@ -664,7 +930,7 @@ fn fetch_git_pack(
         }
     };
     source_git_pack::init(pack_query(stage))?;
-    fetch_source(stage, url, &format!("{revision}:{BRANCH_REF}"), gh)?;
+    fetch(stage, url, &format!("{revision}:{BRANCH_REF}"), gh)?;
     if offline_query(
         stage,
         &["rev-list", "--max-count=2", "HEAD"],
@@ -1101,6 +1367,98 @@ mod tests {
             reply(&mut commands, *approved).unwrap();
         }
         (commands, pin_bytes.len())
+    }
+
+    #[test]
+    fn native_hosted_zip_approves_each_batch_and_detaches_only_windows_uploads() {
+        let (repository, revision) = fixture();
+        let names = [
+            "test/four",
+            "test/three",
+            "test/two",
+            "test/one",
+            "test/five",
+        ];
+        let enrolled = names.iter().map(|name| (*name).to_owned()).collect();
+        let pins: serde_json::Map<_, _> = names
+            .iter()
+            .map(|name| (format!("https://github.com/{name}.git"), json!(revision)))
+            .collect();
+        let bytes = serde_json::to_vec(&pins).unwrap();
+        for windows in [false, true] {
+            let directory = private_tempdir();
+            let destination = directory.path().join("sources.zip");
+            let mut approved = Vec::new();
+            let source = write_hosted_with_fetch(
+                &destination,
+                &enrolled,
+                &bytes,
+                windows,
+                |names| {
+                    approved.push(
+                        names
+                            .iter()
+                            .map(|name| (*name).to_owned())
+                            .collect::<Vec<_>>(),
+                    );
+                    Ok(())
+                },
+                || false,
+                |stage, pin, _| {
+                    fetch_git_pack(stage, SourceOrigin::Local(repository.path()), &pin.revision)
+                },
+            )
+            .unwrap();
+            assert_eq!(approved, [names[..4].to_vec(), names[4..].to_vec()]);
+            assert_eq!(source.manifest.as_array().unwrap().len(), names.len());
+            assert_eq!(
+                source
+                    .manifest
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["repository"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                names,
+            );
+            let retained = fs::read(&destination).unwrap();
+            let mut uploaded = Vec::new();
+            source.open().unwrap().read_to_end(&mut uploaded).unwrap();
+            assert_eq!(retained, uploaded);
+            assert_eq!(source.bytes, retained.len() as u64);
+            assert_eq!(source.sha256, hex_digest(&Sha256::digest(retained)));
+            assert_eq!(
+                fstat(&source.file).unwrap().st_nlink,
+                if windows { 0 } else { 1 }
+            );
+            let old_path = directory.path().join("old.zip");
+            fs::rename(&destination, old_path).unwrap();
+            fs::write(&destination, b"changed").unwrap();
+            assert_eq!(source.verify().is_ok(), windows);
+        }
+    }
+
+    #[test]
+    fn native_hosted_zip_never_fetches_an_unapproved_or_cancelled_batch() {
+        let directory = private_tempdir();
+        let destination = directory.path().join("sources.zip");
+        let names = HashSet::from(["test/repo".to_owned()]);
+        let pins = serde_json::to_vec(&json!({"https://github.com/test/repo.git":"a".repeat(40)}))
+            .unwrap();
+        for cancelled in [false, true] {
+            let result = write_hosted_with_fetch(
+                &destination,
+                &names,
+                &pins,
+                true,
+                |_| Err("Repository identity changed".into()),
+                || cancelled,
+                |_, _, _| panic!("unapproved source must never be fetched"),
+            );
+            assert!(result.is_err());
+            assert!(!destination.exists());
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+        }
     }
 
     #[test]

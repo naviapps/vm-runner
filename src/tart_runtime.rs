@@ -15,7 +15,7 @@ use std::time::Duration;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Context {
+pub(crate) struct Context {
     tart: PathBuf,
     home: PathBuf,
     volume_uuid: Option<String>,
@@ -41,9 +41,9 @@ struct OwnedProcess {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct InventoryEntry {
-    name: String,
-    running: bool,
+pub(crate) struct InventoryEntry {
+    pub(crate) name: String,
+    pub(crate) running: bool,
 }
 
 fn vm_name(name: &str) -> Check<&str> {
@@ -69,18 +69,18 @@ fn exists(path: &Path) -> Check<bool> {
 }
 
 impl Context {
-    fn directory(&self, name: &str) -> Check<PathBuf> {
+    pub(crate) fn directory(&self, name: &str) -> Check<PathBuf> {
         Ok(self.home.join("vms").join(vm_name(name)?))
     }
 
-    fn volume(&self) -> Check<Option<u64>> {
+    pub(crate) fn volume(&self) -> Check<Option<u64>> {
         self.volume_uuid
             .as_deref()
             .map(|uuid| tart_host::storage(&self.home, Some(uuid), true))
             .transpose()
     }
 
-    fn tart(&self) -> Check<Command> {
+    pub(crate) fn tart(&self) -> Check<Command> {
         tart_host::require_native_tart(&self.tart)?;
         let mut command = Command::new(&self.tart);
         command.env_clear();
@@ -95,7 +95,7 @@ impl Context {
         Ok(command)
     }
 
-    fn verify(&self) -> Check<()> {
+    pub(crate) fn verify(&self) -> Check<()> {
         if self.vm_identity.as_ref() != Some(&tart_host::fingerprint(&self.directory(&self.name)?)?)
         {
             return Err("VM identity changed; refusing to operate on it".into());
@@ -124,14 +124,21 @@ impl Context {
         Ok(())
     }
 
-    fn inventory(&self) -> Check<Vec<InventoryEntry>> {
+    pub(crate) fn inventory(&self) -> Check<Vec<InventoryEntry>> {
+        self.inventory_with(|command, arguments, operation| {
+            host_command::run(command, arguments, None, operation, 120)
+        })
+    }
+
+    fn inventory_with(
+        &self,
+        capture: impl FnOnce(Command, &[&str], &str) -> Check<Vec<u8>>,
+    ) -> Check<Vec<InventoryEntry>> {
         self.volume()?;
-        let bytes = host_command::run(
+        let bytes = capture(
             self.tart()?,
             &["list", "--source", "local", "--format", "json"],
-            None,
             "Tart inventory",
-            120,
         )?;
         Ok(serde_json::from_slice(&bytes)?)
     }
@@ -161,21 +168,34 @@ impl Context {
         }
     }
 
-    fn prepare_clone(&self) -> Check<Value> {
+    pub(crate) fn prepare_clone(&self) -> Check<Value> {
+        self.prepare_clone_with(|command, arguments, operation| {
+            host_command::run(command, arguments, None, operation, 120)
+        })
+    }
+
+    pub(crate) fn prepare_clone_with(
+        &self,
+        mut capture: impl FnMut(Command, &[&str], &str) -> Check<Vec<u8>>,
+    ) -> Check<Value> {
         let tart = self.tart()?;
         let device = self.volume()?;
         if exists(&self.directory(&self.name)?)? {
             return Err("Clone destination already exists".into());
         }
         let source = self.clone_source(device)?;
-        if self.inventory()?.iter().any(|entry| entry.running) {
+        if self
+            .inventory_with(&mut capture)?
+            .iter()
+            .any(|entry| entry.running)
+        {
             return Err("An existing VM is running in this storage; leave it to its owner".into());
         }
-        let version = host_command::run(tart, &["--version"], None, "Tart version", 120)?;
+        let version = capture(tart, &["--version"], "Tart version")?;
         Ok(json!({"image": source, "version": String::from_utf8(version)?.trim()}))
     }
 
-    fn prepare_start(&self) -> Check<Value> {
+    pub(crate) fn prepare_start(&self) -> Check<Value> {
         self.tart()?;
         self.verify()?;
         let mut arguments = vec![
@@ -250,7 +270,7 @@ impl Context {
         Ok(())
     }
 
-    fn guard(&self, arguments: &[OsString]) -> Check<()> {
+    pub(crate) fn guard(&self, arguments: &[OsString]) -> Check<()> {
         let name = OsStr::new(vm_name(&self.name)?);
         match arguments {
             [verb] if verb == "--version" => (),

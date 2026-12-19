@@ -1,4 +1,4 @@
-name: VM Runner source checks
+name: VM Runner native checks
 on:
   push:
     branches: [main]

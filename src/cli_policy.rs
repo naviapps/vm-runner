@@ -313,16 +313,6 @@ pub(crate) fn load_file(path: &Path, command: &str) -> Check<Value> {
     )
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AgentRequest {
-    label: String,
-    python: String,
-    config_path: String,
-    working_directory: String,
-    path_environment: Table,
-}
-
 fn write_agent(
     label: &str,
     arguments: Vec<&str>,
@@ -331,7 +321,7 @@ fn write_agent(
     output: impl Write,
 ) -> Check<()> {
     environment.insert("PATH".into(), json!(SERVICE_PATH));
-    // launchd opens stdout before the interpreter receives volume access.
+    // launchd opens stdout before the controller receives volume access.
     let home = current_home()?;
     let log = path_string(&format!(
         "{}/Library/Logs/vm-runner/controller.log",
@@ -353,25 +343,6 @@ fn write_agent(
     });
     plist::to_writer_xml(output, &service)?;
     Ok(())
-}
-
-pub(crate) fn launch_agent(input: impl Read, output: impl Write) -> Check<()> {
-    let request: AgentRequest = serde_json::from_reader(input)?;
-    write_agent(
-        &request.label,
-        vec![
-            &request.python,
-            "-B",
-            "-m",
-            "vm_runner",
-            "--config",
-            &request.config_path,
-            "serve",
-        ],
-        &request.working_directory,
-        request.path_environment,
-        output,
-    )
 }
 
 pub(crate) fn launch_native_agent(

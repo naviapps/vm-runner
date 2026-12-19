@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

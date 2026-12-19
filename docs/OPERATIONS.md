@@ -1,9 +1,9 @@
 # Host and controller operation
 
-Use the installed `vm-runner` for local jobs and Actions. Maintainer commands under
-`tools/` use a reviewed checkout. See [local verification](LOCAL-VERIFICATION.md)
-for source capture and results, and [controller releases](CONTROLLER-RELEASE.md)
-for launchd installation, switches and rollback.
+Use the installed `vm-runner` for local jobs, Actions, and controller maintenance.
+See [local verification](LOCAL-VERIFICATION.md) for source capture and results,
+and [controller releases](CONTROLLER-RELEASE.md) for launchd installation,
+switches and rollback.
 
 ## Host setup
 
@@ -15,8 +15,9 @@ Install only the host tools for the jobs you will run:
 
 | Use                                          | Host tools                                   |
 | -------------------------------------------- | -------------------------------------------- |
-| Checkout and checks                          | Git and `mise` for Python and check tools.   |
+| Checkout and checks                          | Git and `mise` for Rust and check tools.     |
 | Actions management and private source export | Authenticated `gh`.                          |
+| Actions runner archive download              | System `/usr/bin/curl`.                      |
 | macOS workers                                | Native Tart on Apple Silicon.                |
 | Receipt discovery and transfers              | [`vm-runner-receipt`](../README.md#install). |
 | Windows workers                              | Parallels Desktop and `prlctl`.              |
@@ -27,7 +28,7 @@ The Homebrew example points to the app executable rather than the shell launcher
 With another Homebrew prefix, append `/libexec/tart.app/Contents/MacOS/tart` to
 `brew --prefix tart`.
 An `exec` transition after process capture changes command identity and prevents
-cleanup from assuming ownership. Xcode, Python and project tools used by jobs
+cleanup from assuming ownership. Xcode and other project tools used by jobs
 run in the guest. The controller does not accept OS or Xcode agreements, change
 permissions or install host services.
 
@@ -42,7 +43,7 @@ configuration before changing the path.
 
 ### Configuration and first probe
 
-Generate a private copy of the installed package's example without overwriting
+Generate a private copy of the bundled example without overwriting
 an existing host configuration:
 
 ```sh
@@ -53,9 +54,9 @@ an existing host configuration:
 )
 ```
 
-[`vm_runner/config.example.toml`](../vm_runner/config.example.toml) is the canonical bundled template; `config-example`
-prints it unchanged. It contains disabled examples and placeholder identities,
-not a ready-to-run host configuration. A checkout ignores its root `local.toml`
+[`config.example.toml`](../config.example.toml) is the bundled template.
+`config-example` prints it unchanged, with disabled examples and placeholder
+identities that require host-specific configuration. A checkout ignores its root `local.toml`
 and `mise.local.toml`. Keep host configurations in private storage.
 
 The example puts state, leases and receipts under
@@ -65,8 +66,7 @@ Tart inventory is `~/.tart`. Windows storage is set by the Parallels profile's
 `home`.
 
 On an existing host, retain its configured state path when upgrading or renaming
-the controller. A new package name or example default does not create a separate
-execution domain for the same VMs.
+the controller. Keep the same execution domain for all jobs using those VMs.
 
 Keep only the profiles and host resources you intend to use. A Parallels-only
 configuration needs `host.state` and `host.prlctl`, without Tart paths or tools.
@@ -142,7 +142,7 @@ TART_HOME="$tart_home" "$tart" exec "$base" \
   /usr/bin/shasum -a 256 /Users/runner/tools/manifest.json
 ```
 
-From the [installed VM Runner environment](../README.md#install), read the
+Use the [installed VM Runner](../README.md#install) to read the
 stopped base's identity from the same Tart inventory used by the controller.
 
 ```sh
@@ -207,18 +207,16 @@ their recovery receipts under the private `state/jobs` directory. A local job
 writes `active-lease.json` before creating a VM and renames it to `lease.json`
 after cleanup. A new local job or controller recovery uses that journal to
 clean up a dead owner. Changed identities or incomplete cleanup block execution.
-Recovered jobs are failures. A live owner retains its lease, and a pending
-Actions receipt requires the CI service. If a prior version left a
+Recovery of a lost local job records a failure. Actions recovery can
+retain a terminal GitHub conclusion after verifying the exact job and
+runner. A live owner retains its lease, and a pending Actions receipt
+requires controller recovery. If a prior version left a
 `local-job.json` entry, finish its recovery with that version before upgrading.
 Recovery checks disk identity and PID/start-time/command identity before stopping
-anything. The matching host `vm-runner-receipt` reads the private jobs directory for
-recovery and queue diagnostics and rejects linked, replaced or conflicting records.
-The same companion validates canonical local recovery identities and projects
-queue reports from stable receipt snapshots. It observes up to 16 distinct
-owner processes with a two-second deadline per observation and exports only the
-classification of each owner. For Actions recovery, the companion omits receipts
-it recognizes as finished from the inventory stream. The controller checks the
-remaining receipts before cleanup.
+anything. VM Runner reads the private jobs directory for recovery and queue
+diagnostics and rejects linked, replaced or conflicting records. Queue reports
+use stable receipt snapshots and bounded owner process observations. Actions
+recovery checks unfinished receipts before cleanup.
 An unverified partial clone or changed identity needs inspection. Keep one state
 directory per host.
 If GitHub identity verification fails, recovery still cleans up its verified
@@ -232,7 +230,7 @@ Normal deadline/shutdown first gives the live worker time to acknowledge
 cancellation. Lost workers can require GitHub's five-minute server cancellation
 window; incomplete provider cleanup remains explicit and blocks new execution.
 
-The Rust host companion invokes the configured GitHub CLI with host credentials,
+VM Runner invokes the configured GitHub CLI with host credentials,
 collects and validates queue inventories, and performs registration and removal.
 Mutation payloads travel on stdin. API errors retain only the HTTP status and
 command exit status alongside the requested endpoint.
@@ -253,12 +251,11 @@ automatically.
 
 ### Diagnose a queued run
 
-For a run that appears stuck in the queue, use the read-only diagnostic from the
-reviewed VM Runner checkout root, with that checkout's Python environment and
-[matching host companion](../README.md#install).
+For a run that appears stuck in the queue, use the installed VM Runner
+read-only diagnostic.
 
 ```sh
-python3 -B -m tools.queue_status --config local.toml OWNER/REPO RUN_ID
+vm-runner --config local.toml queue-status OWNER/REPO RUN_ID
 ```
 
 The diagnostic writes JSON to stdout. Exit status 0 means the diagnostic
@@ -302,20 +299,21 @@ For a new installation, set `host.launch_agent_label` to use your own launchd
 identity. Omitting it uses `com.naviapps.vm-runner`. Keep the same label when
 switching an existing controller. Follow the [idle switch procedure](CONTROLLER-RELEASE.md#switch-an-idle-host)
 for service inspection and shutdown.
-launchd opens `~/Library/Logs/vm-runner/controller.log` before Python can receive
-volume access, so the log stays in the user Library even when VMs are on an external disk.
+launchd opens `~/Library/Logs/vm-runner/controller.log` before the controller starts,
+so the log stays in the user Library even when VMs are on an external disk.
 Stop the agent before manual `probe`, `recover` or `serve --once` operations.
 The daemon lease permits only one poller. A separate execution lease serializes
 Actions and local VM jobs; idle polling releases it, so `verify-workspace` needs no
 service restart. A busy execution fails locally before creating a VM or result.
-Recreate the agent when changing its immutable release path, config path or
-interpreter. It contains no credentials
-and does not install a VM runner service or change host power/security settings.
+Recreate the agent when changing its immutable release or config path. The
+generated plist contains no credentials and leaves host power and security
+settings to the operator.
 
 ### Receipts and artifacts
 
 Receipts and VM/runner output live in the configured state directory; each receipt identifies
-the exact repository ID, source SHA, run, attempt, job, VM and runner. Successful
+the exact repository ID, source SHA, run, attempt, job, VM and runner.
+`controllerSHA256` records the running executable's SHA-256. Successful
 runner exit alone is not job success: GitHub's terminal conclusion is authoritative.
 Both providers allow up to 90 seconds for GitHub's terminal result to propagate
 after runner exit, within the overall job deadline.
@@ -331,26 +329,24 @@ restoring the guest. The host enforces a 64 MiB transfer limit and publishes onl
 complete archive at a fresh path. Symlinks also reserve the destination. Project
 acceptance verifies the retained output separately.
 
-The Rust host companion writes and syncs each archive in a private staging
+VM Runner writes and syncs each archive in a private staging
 directory. Publication checks the staged file's identity and retains it with
 mode `0600`.
 
-Tart streams TAR to the matching Rust host companion. It applies the same path
+Tart streams TAR to the controller. The controller applies the same path
 and file validation as local Tart collection, caps both the transport and expanded
 bytes, and writes the hosted ZIP without extracting artifact files on the host.
 Hosted TAR input and retained ZIP output may each use up to 64 MiB. After a
-successful Tart exit, the companion rechecks the staged ZIP and publishes it
+successful Tart exit, the controller rechecks the staged ZIP and publishes it
 without replacing an existing path.
 
 Windows collection uses the reviewed ARM64 Rust helper. It supports long paths
 and hidden files, rejects reparse points and transfers bounded chunks. It clamps
 timestamps in the ZIP while preserving the originals and checks the 64 MiB
-uncompressed limit before packing. The matching Rust host companion writes and
-verifies the ZIP's exact length and SHA-256 in the same pass. The controller
-checks the collection deadline and helper identity before approving publication.
-The same companion checks that the staged file still matches and publishes it
-at a fresh path. Keep build caches
-outside the artifact directory. The guest helper runs under the job's lease.
+uncompressed limit before packing. The controller writes and verifies the ZIP's
+exact length and SHA-256 in the same pass, checks the collection deadline and
+helper identity, and publishes the verified staged file at a fresh path.
+Keep build caches outside the artifact directory. The guest helper runs under the job's lease.
 The ZIP comment binds the artifact and archive paths, and the archive hash
 covers all bytes including the final directory. A retry after a lost response
 accepts an existing ZIP only when it matches the archive regenerated within that job.
@@ -427,20 +423,16 @@ host-authenticated fetches to the URLs approved by the enrollment.
 }
 ```
 
-The host reads the bounded file at the job's exact commit. The Rust companion
-validates its pins against the enrolled repository set. The controller verifies
-each batch's repository identities through GitHub before approving those
-fetches. The companion uses host `gh` authentication to fetch and verify up to
-four Git packs concurrently. Each pack contains the pinned commit and its tree.
-The companion writes the packs in document order and records the ZIP's
-checksum. On Tart, the companion publishes the completed ZIP and checks its
-bytes and identity at the retained path. The controller opens that same file for
-transfer and checks its identity again before sending it. On Windows, the
-companion verifies the ZIP while copying it to a separate detached, read-only
-file. The controller checks that descriptor before approving publication of
-the retained ZIP. The companion rechecks both file identities before publishing.
-A failed export stops the pending Git processes and removes their staging
-directory.
+The host reads the bounded file at the job's exact commit and validates its pins
+against the enrolled repository set. The controller verifies each batch's
+repository identities through GitHub before approving those fetches. It uses
+host `gh` authentication to fetch and verify up to four Git packs concurrently.
+Each pack contains the pinned commit and its tree. The controller writes the
+packs in document order and records the ZIP's checksum. Before transferring a
+Tart archive, it checks the retained file's bytes and identity. For Windows,
+it verifies the ZIP while copying it to a separate detached, read-only file
+and checks both file identities before publishing the retained ZIP. A failed
+export stops the pending Git processes and removes their staging directory.
 
 The guest checks archive and source hashes and restores each pinned commit to a
 job-private bare repository. It rewrites each enrolled GitHub URL to that
@@ -541,10 +533,10 @@ non-root account, `/usr/bin/uname -m` returns `arm64`, and
 `/usr/bin/sw_vers -productVersion` reports the intended OS.
 
 Profiles that install Git source archives need `/usr/bin/git` from the
-guest's selected Xcode or Command Line Tools. Build the reviewed controller
-companion for ARM64 and a macOS deployment target that the oldest selected
-guest supports. Before boot, the controller captures the companion and archive
-bytes. The host companion checks the captured executable's architecture and
+guest's selected Xcode or Command Line Tools. Build the reviewed native
+controller for ARM64 and a macOS deployment target that the oldest selected
+guest supports. Before boot, the controller captures
+the executable and archive bytes, validating the executable's architecture and
 deployment target. The guest checks both transferred files before publishing
 Git URL rewrites.
 
@@ -587,12 +579,12 @@ Boot readiness waits for a logged-in, unlocked input desktop as well as guest
 control. An early PowerShell response alone does not make the desktop ready.
 The controller checks the native session; it does not unlock
 Windows or change passwords, lock or sleep policies. It keeps the system awake
-only for the lifetime of a job. Install [Python for Windows ARM64](https://www.python.org/downloads/windows/)
-and set `python` to its absolute executable path in the profile. For offline Git
-source delivery, install [Git for Windows](https://gitforwindows.org/) and set
-`git` to the executable's absolute path. For hosted runner supervision, native
-local commands, source ZIP upload, or artifact collection, build the Rust helper from the same reviewed
-VM Runner revision in an MSVC environment with the ARM64 Rust target.
+only for the lifetime of a job. For offline Git source delivery, install
+[Git for Windows](https://gitforwindows.org/) and set `git` to the executable's
+absolute path. Build the native ARM64 guest helper from the same reviewed
+VM Runner revision in an MSVC environment with the ARM64 Rust target. The
+controller uses PowerShell for guest transport and the helper for native runner
+supervision, local commands, source ZIP transfer, and artifact collection.
 
 ```powershell
 cargo build --locked --release --target aarch64-pc-windows-msvc --features windows-source-pack --bin vm-runner-source-pack
@@ -614,37 +606,33 @@ shasum -a 256 /absolute/path/to/new-helper-directory/vm-runner-source-pack.exe
 
 Copy the reviewed executable to the controller. Set
 `host.windows_source_helper` to its absolute path and
-`host.windows_source_helper_sha256` to its lowercase SHA-256. The matching host
-`vm-runner-receipt` validates the native ARM64 executable and digest while
-capturing the exact bytes for transfer. This happens before hosted Windows jobs
-or local jobs with artifacts acquire the worker, and before other local jobs
-start their first source upload or native command. The guest requires protocol 12
-before using the helper.
-With the example profile, create empty work and workspace directories and verify
-native Python.
+`host.windows_source_helper_sha256` to its lowercase SHA-256. VM Runner
+validates the native ARM64 executable and digest while capturing the exact
+bytes for transfer before acquiring the Windows worker. The guest requires
+protocol 12 before using the helper. With the example profile, create empty
+work and workspace directories.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path 'C:\vm-runner\work', 'C:\w'
-& 'C:\Tools\Python\python.exe' -I -c "import platform; assert platform.machine().lower() in ('arm64', 'aarch64')"
 ```
 
 When upgrading an existing profile, complete any pending artifact recovery with
-its previous controller first. Set `python` to the existing `python.exe`, and set
-`git` and `runner_cache` to their existing paths if you use them. Keep
-`tools_root` only if your local commands use the `{tools_root}` placeholder.
+its previous controller first. Keep the approved `git` and `runner_cache` paths
+if you use them. Keep `tools_root` if your commands use the `{tools_root}`
+placeholder or `VM_RUNNER_TOOLS_ROOT`. Remove the legacy `python` profile setting
+and add its directory to `path` if a project still uses that interpreter.
 
-Windows workspace checks and Actions jobs prepend the configured Python and, when
-present, Git directories. Install any additional tools the project requires and use the
-profile's `path` and `environment` for local and Actions jobs. For example,
-this profile adds an operator-installed bin directory and enables Python UTF-8
-mode for project commands.
+Install the tools each project requires and set the profile's `path` and
+`environment` for local and Actions jobs. Windows jobs also prepend the
+configured Git directory when present. For example, this profile adds an
+operator-installed bin directory and enables backtraces for Rust programs.
 
 ```toml
 [profiles.windows-11]
 path = ['C:\vm-runner\tools\bin']
 
 [profiles.windows-11.environment]
-PYTHONUTF8 = "1"
+RUST_BACKTRACE = "1"
 ```
 
 Run the project's own toolchain checks and native acceptance on the selected
@@ -662,7 +650,8 @@ home/name/UUID and OS build in the [local profile](#configuration-and-first-prob
 The provider refuses a running machine or a changed identity and restores that
 same baseline after each job.
 Do not clone an active human VM or create a chain of job snapshots. Run
-`vm-runner --config local.toml probe windows-11` to check the transport Python
-at the configured `python` path. Run the [independent project example](../examples/minimal/README.md)
-or a representative local command before adopting a profile. For Actions use,
+`vm-runner --config local.toml probe windows-11` to check the native guest
+identity and desktop readiness. Run the
+[independent project example](../examples/minimal/README.md) or a representative
+local command before adopting a profile. For Actions use,
 also verify an actual self-hosted job.

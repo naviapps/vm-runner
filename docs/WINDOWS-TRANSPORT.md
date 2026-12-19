@@ -29,9 +29,8 @@ enforces an exclusive claim. A partial claim is inspected within the separate
 incomplete. The receipt's `guestRunnerLaunchRequests` records transport submissions.
 
 Subsequent status requests use the same Session 0 channel. The controller
-uses the Rust host companion to revalidate VM identity before each RPC, verify
-the recorded VM process for local transport, and transmit the script and its
-input through one bounded Parallels command. The guest checks the exact job lease,
+revalidates VM identity and the recorded VM process before each RPC and transmits
+the script and its input through one bounded Parallels command. The guest checks the exact job lease,
 nonce, supervisor executable digest and recorded process creation times.
 The controller bounds each response
 and checks that state and process identities agree with its earlier observations.
@@ -41,32 +40,26 @@ to avoid opening a separate console. Windows log collection starts after
 observed runner exit and is limited to 64 MiB and 60 seconds. VM cleanup owns
 termination.
 
-Previously claimed Python-supervised jobs can be inspected with their original
-source bytes and pinned protocol 10 or 11 helper for artifact recovery. Complete
-pending recovery before changing the helper pin.
+Complete artifact recovery for protocol 10 or 11 jobs with their original
+controller before switching releases. The native controller can stop and restore
+an older owned VM using its durable host receipt.
 
 ## Local native commands
 
 The pinned Rust guest helper launches the caller's exact argv without a shell.
-It applies environment overrides and the configured tool PATH, forwards bounded
-binary stdin, and waits for the command until its deadline. It propagates the
-native exit code. A direct local session admits the helper on its first native
-command if the caller has not already installed it for source transfer or collection.
+It applies environment overrides and the configured tool PATH, and waits for the
+command until its deadline. It propagates the native exit code. Local plans
+admit the helper before sending source data or running commands. PowerShell
+provides the initial desktop probe, baseline inspection and protected transfer
+bootstrap. The baseline needs an unlocked interactive ARM64 Windows desktop,
+the configured OS build, an activated installation and empty job roots.
 
 Exit 255 or a transport timeout can leave a native command's outcome unknown.
-The [local Windows API](LOCAL-VERIFICATION.md#local-windows-arm64-acceptance)
-describes single execution, receipt diagnostics and collection before baseline restoration.
-
-When a long-running command needs to survive a lost launch response, the caller
-can supervise it inside one `execute_job` operation. Give the guest launcher an
-exclusive claim under the job's workspace, bound to the lease and captured
-inputs. Have it atomically publish a completion record with the command's
-actual exit status under the job's artifact directory. After a lost response,
-inspect the original claim and result read-only within the same lease and
-deadline. Require the matching completion record and the project's own
-acceptance evidence. An incomplete record at the deadline leaves the outcome
-unknown. Fail the operation so the runner can collect diagnostics and restore
-the baseline.
+The [local Windows plan](LOCAL-VERIFICATION.md#local-windows-arm64-acceptance)
+executes each native command once, records transport diagnostics in the lease
+receipt and collects available artifacts before restoring the owned baseline.
+A successful command response and matching project evidence are required for
+acceptance. A lost response stops execution of the plan.
 
 ## Source transfer
 
@@ -77,14 +70,12 @@ unlinked upload file. The host binds both files to the writer's receipt.
 The archive and declared expanded contents each have a 64 MiB limit. The transport accepts
 Stored or Deflated regular files and directories, rejecting path escapes, links, duplicates,
 reserved ownership names and Windows aliases,
-including conflicting implicit directory names. One matching host companion
-process reads up to 8 MiB at a time from the captured ZIP descriptor, checks the
-same file identity throughout, and streams bounded JSON frames with chunk
-digests. The controller reads the first frame before initializing the guest and
-retains each frame for retries within the upload deadline. The protected
-Parallels transport passes it directly to the pinned Rust guest helper. The
-controller requires the complete host frame stream and a successful companion
-exit before requesting extraction.
+including conflicting implicit directory names. The native host reads up to 8 MiB at a time from the captured ZIP descriptor,
+checks the same file identity throughout, and streams bounded JSON frames with
+chunk digests. It retains each frame for retries within the upload deadline.
+The protected Parallels transport passes it directly to the pinned Rust guest
+helper. The controller requires the complete verified frame stream before
+requesting extraction.
 The guest helper decodes the base64 chunk bytes, exclusively claims each range,
 writes it to the guest ZIP and
 publishes its marker after syncing the bytes. A retry sends the identical frame
@@ -93,28 +84,20 @@ claims extraction once and requires every range to be complete. It checks the
 SHA-256, byte count and ZIP members on the same protected file before writing
 to the workspace, then publishes completion for read-only recovery.
 
-For a ZIP supplied by path, the host companion copies and validates the same
-private file in one call. The caller's upload deadline includes this preflight.
-Installing Git dependencies requires a verified source archive from the host
-companion. The native guest helper checks the exact manifest bytes against the
+For a ZIP supplied by path, the host copies and validates its exact bytes
+in a private snapshot before acquiring the VM lease. It verifies the declared
+size and SHA-256 and retains the snapshot through upload. Installing Git
+dependencies requires a verified source archive. The native guest helper checks the exact manifest bytes against the
 recorded checksum before restoring the pinned packs. Before the VM boots, the
 hosted Windows ZIP writer enforces the same 16 KiB manifest limit as offline
 verification.
 
-For a caller-owned local ZIP, `prepare_owned_source_archive` passes the open
-file to the Rust companion. The companion checks that the private directory still
-names that same single-link file, validates the ZIP, and hashes its exact bytes.
-The caller holds the validated file open through upload. `read_members` accepts
-up to 64 exact archive-relative paths and 16 KiB of UTF-8 path names. The
-companion checks the lengths and checksums of the selected regular Stored or
-Deflated files and returns up to 4 MiB of combined member bytes.
-
 Workspace initialization permits at most three creation submissions. After
 exit 255, read-only inspection can acknowledge a complete empty workspace or
 prove both exact directories absent, which permits another creation attempt.
-A partial or foreign workspace fails closed. The same bundled guest helper
-initializes the workspace and verifies both lease markers before every scoped
-ACL replacement. That verification rejects links or reparse points. A lost
+A partial or foreign workspace fails closed. The PowerShell bootstrap initializes
+the workspace and verifies both lease markers before every scoped ACL replacement.
+That verification rejects links or reparse points. A lost
 response to that ownership check allows one retry. The identical ACL
 replacement permits up to three attempts on exit 255 within the deadline.
 
@@ -125,7 +108,7 @@ receipt records the transferred hash and completion state.
 
 ## Private source transfer
 
-Actions private Git sources use a distinct nested `sourceTransfer` name and lease.
+Local and Actions private Git sources use a distinct nested `sourceTransfer` name and lease.
 ZIP extraction uses the helper admitted under the outer job lease and the
 workspace authorized under the transfer lease. One native helper call claims
 setup, moves the leased upload to the runner's `sources` directory, and checks
@@ -148,18 +131,16 @@ retry if the entire helper directory is absent. A caller deadline applies to
 both attempts and the inspection.
 A partial or foreign installation requires baseline restoration.
 
-Local jobs with artifact collection install the helper before the caller's
-operation. Other local jobs admit the helper on first source upload or native
-command and install it after workspace initialization. Source upload uses its
+Local jobs install the helper after workspace initialization, before source
+upload or the first native command. Source upload uses its
 existing deadline. Each Parallels helper request checks the exact job lease and pins the
 executable against writes and deletion while checking its SHA-256 and running
 the command. One helper invocation reads up to four consecutive artifact ranges
 from an aligned offset and holds the archive and its parent directories open
 for the whole batch. The helper checks the archive's size and reads at most
-1 MiB per range. The host forwards the complete LF-delimited Base64 response
-to its matching Rust companion with a byte length prefix. The companion checks
-the line framing and each chunk's exact length before acknowledging the batch,
-and verifies the complete ZIP's size and digest as it stages the decoded bytes.
+1 MiB per range. The host validates each complete LF-delimited Base64 response, including the
+line framing and each chunk's exact length, before acknowledging the batch.
+It verifies the complete ZIP's size and digest as it stages the decoded bytes.
 The host waits for acknowledgment before requesting more ranges.
 A transport retry repeats the same batch.
 The host publishes the synced archive only within the collection deadline.
@@ -168,18 +149,13 @@ the host pin. Complete pending recoveries with
 their original controller before upgrading. The current controller restores the
 baseline when an earlier or incomplete receipt cannot authorize collection.
 
-## Acceptance fixture
+## Acceptance checks
 
-The opt-in fixture in `acceptance/windows_runner.py` checks a real
-launch dropped before its body, a discarded acknowledged reply, both exit codes,
-retained output and console handle/visibility evidence. The dropped launch uses
-two submissions with the same nonce. The discarded reply is confirmed through
-the existing claim and uses one submission, as does ordinary success. All three
-cases require one startup.
-Console handle and visibility are recorded diagnostics, not pass/fail conditions
-or evidence that a window-management failure is fixed. This fixture exercises a
-fake runner and does not validate the complete Actions Worker pipeline.
-Call `exercise(vm, new_results_directory)` only inside an owned host lease and
-running CI VM lifecycle; the caller must stop/restore the VM in `finally`. This
-fixture makes no GitHub requests or runner registrations. Actual listener and
-native desktop acceptance remain separate checks.
+Native host fixture tests exercise ownership refusal, baseline restoration,
+source retransmission, lost native command responses and checksummed artifact
+publication with a disposable Parallels CLI stub. Native Windows helper tests
+cover exact command execution, source extraction, runner supervision and
+artifact range reads. These fixtures require no configured VM or GitHub runner.
+Use the [native lifecycle check](OPERATIONS.md#native-lifecycle-check) and a real
+local verification plan to validate transport and baseline restoration on a
+dedicated Windows ARM64 worker.
