@@ -8,34 +8,41 @@ use std::os::unix::process::ExitStatusExt;
 
 const INSTALL_RUNNER: &str = r#"
 set -eu
+umask 077
 directory=$1
 expected=$2
 cache=$3
+source=$4
+bytes=$5
 archive=$directory/runner.tar.gz
-if [ "$4" = create ]; then
-    printf 'Runner installation: create directory\n' >&2
-    (umask 077; /bin/mkdir "$directory")
-fi
+result=shared
+printf 'Runner installation: create directory\n' >&2
+/bin/mkdir "$directory"
 if [ -n "$cache" ]; then
     printf 'Runner installation: inspect cache\n' >&2
     if [ -L "$cache" ]; then
         printf 'Runner cache entry is a symbolic link\n' >&2
         exit 2
     elif [ -f "$cache" ]; then
-        printf 'Runner installation: copy cache\n' >&2
-        /bin/cp "$cache" "$archive"
+        source=$cache
+        result=cached
     elif [ -e "$cache" ]; then
         printf 'Runner cache entry is not a regular file\n' >&2
         exit 2
-    else
-        printf 'missing\n'
-        exit 0
     fi
-else
-    printf 'Runner installation: receive archive\n' >&2
-    (umask 077; /bin/cat > "$archive")
 fi
+printf 'Runner installation: copy %s archive\n' "$result" >&2
+if [ ! -f "$source" ] || [ -L "$source" ]; then
+    printf 'Runner archive is not a regular file\n' >&2
+    exit 2
+fi
+/bin/cp "$source" "$archive"
 printf 'Runner installation: verify archive\n' >&2
+actual_bytes=$(/usr/bin/wc -c < "$archive")
+if [ "$actual_bytes" -ne "$bytes" ]; then
+    printf 'size-mismatch\n'
+    exit 0
+fi
 actual=$(/usr/bin/shasum -a 256 < "$archive")
 if [ "${actual%% *}" != "$expected" ]; then
     printf 'checksum-mismatch\n'
@@ -43,7 +50,7 @@ if [ "${actual%% *}" != "$expected" ]; then
 fi
 printf 'Runner installation: extract archive\n' >&2
 /usr/bin/tar -xzf "$archive" -C "$directory" >&2
-printf 'installed\n'
+printf '%s\n' "$result"
 "#;
 
 const STREAM_ARTIFACTS: &str = r#"
@@ -165,81 +172,21 @@ fn rewound(source: &File) -> Check<File> {
     Ok(stream)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InstallOutcome {
-    Installed,
-    Missing,
-    TransportLost,
-}
-
-const INSTALL_ATTEMPTS: u32 = 3;
 const INSTALL_DIAGNOSTIC_LIMIT: u64 = 64 * 1024;
-
-fn transport_lost(status: ExitStatus, diagnostic: &[u8]) -> bool {
-    status.code() == Some(1)
-        && String::from_utf8_lossy(diagnostic)
-            .lines()
-            .any(|line| line == "Error: unavailable (14): Transport became inactive")
-}
-
-fn install_attempt(
-    directory: &str,
-    cache: &str,
-    invoke: &mut impl FnMut(&str, &str, bool) -> Check<InstallOutcome>,
-) -> Check<Option<bool>> {
-    if !cache.is_empty() {
-        match invoke(directory, cache, true)? {
-            InstallOutcome::Installed => return Ok(Some(true)),
-            InstallOutcome::Missing => {}
-            InstallOutcome::TransportLost => return Ok(None),
-        }
-    }
-    match invoke(directory, "", cache.is_empty())? {
-        InstallOutcome::Installed => Ok(Some(false)),
-        InstallOutcome::TransportLost => Ok(None),
-        InstallOutcome::Missing => Err("Unknown runner upload state".into()),
-    }
-}
-
-fn install_retries(
-    directory: &str,
-    cache: &str,
-    mut invoke: impl FnMut(&str, &str, bool) -> Check<InstallOutcome>,
-    mut pause: impl FnMut() -> Check<()>,
-) -> Check<(String, bool)> {
-    for attempt in 1..=INSTALL_ATTEMPTS {
-        // A lost response does not establish whether the guest command ran.
-        // Each retry uses a fresh private directory. No runner was registered,
-        // and the disposable clone will remove every partial installation.
-        let path = if attempt == 1 {
-            directory.to_owned()
-        } else {
-            format!("{directory}-retry-{attempt}")
-        };
-        if let Some(cached) = install_attempt(&path, cache, &mut invoke)? {
-            return Ok((path, cached));
-        }
-        if attempt < INSTALL_ATTEMPTS {
-            pause()?;
-        }
-    }
-    Err("Tart runner installation lost its transport on every attempt; see vm.log".into())
-}
 
 impl HostedTart {
     fn install_command(
         &mut self,
         job: &mut Job,
         argv: &[String],
-        input: Option<File>,
         timeout: Duration,
-    ) -> Check<InstallOutcome> {
-        let command = self.vm.guest_command(job, argv, input.is_some())?;
-        // This operation happens before registration. Its only input is the
-        // trusted runner archive. Retain bounded diagnostics for this operation
-        // without recording the command's environment or any JIT input.
+    ) -> Check<bool> {
+        let command = self.vm.guest_command(job, argv, false)?;
+        // This operation precedes registration. Keep bounded diagnostics from
+        // the verified runner installation without logging guest environment
+        // or any worker JIT input.
         let mut diagnostic = tempfile::tempfile()?;
-        let result = run_command_status(command, &diagnostic, input, Output::Capture, timeout);
+        let result = run_command_status(command, &diagnostic, None, Output::Capture, timeout);
         diagnostic.rewind()?;
         let mut stderr = Vec::new();
         diagnostic
@@ -258,18 +205,12 @@ impl HostedTart {
                     .write_all(&stdout[..stdout.len().min(INSTALL_DIAGNOSTIC_LIMIT as usize)])?;
                 writeln!(job.log)?;
             }
-            if transport_lost(status, &stderr) {
-                writeln!(
-                    job.log,
-                    "Runner installation transport lost; using a fresh directory if retried"
-                )?;
-                return Ok(InstallOutcome::TransportLost);
-            }
             success(status, "runner installation")?;
         }
         match std::str::from_utf8(&stdout)?.trim() {
-            "installed" => Ok(InstallOutcome::Installed),
-            "missing" => Ok(InstallOutcome::Missing),
+            "cached" => Ok(true),
+            "shared" => Ok(false),
+            "size-mismatch" => Err("Guest runner archive size mismatch".into()),
             "checksum-mismatch" => Err("Guest runner archive checksum mismatch".into()),
             _ => {
                 writeln!(job.log, "Unexpected runner installation response")?;
@@ -294,6 +235,10 @@ impl HostedProvider for HostedTart {
         job.save()?;
         self.vm.helper = Some(helper);
         Ok(())
+    }
+
+    fn prepare_runner(&mut self, job: &mut Job) -> Check<()> {
+        self.vm.prepare_share(&job.directory)
     }
 
     fn create(&mut self, job: &mut Job) -> Check<()> {
@@ -333,55 +278,33 @@ impl HostedProvider for HostedTart {
     }
 
     fn install_runner(&mut self, job: &mut Job, source: &File, digest: &str) -> Check<()> {
-        if !receipt::lower_hex(digest, &[64]) {
-            return Err("Invalid runner archive SHA-256".into());
-        }
         let directory = self.vm.paths.workspace.clone();
         let cache = job.profile["tools_root"]
             .as_str()
             .map(|tools| format!("{tools}/runner-cache/{digest}.tar.gz"))
             .unwrap_or_default();
         let timeout = COMMAND_TIMEOUT * if cache.is_empty() { 4 } else { 5 };
-        let until = deadline(timeout)?;
-        let install = |directory: &str, cache_path: &str, create: bool| -> Check<InstallOutcome> {
-            writeln!(
-                job.log,
-                "Runner installation: {} {}",
-                if cache_path.is_empty() {
-                    "upload"
-                } else {
-                    "cache"
-                },
-                directory
-            )?;
+        let share = self
+            .vm
+            .share
+            .as_ref()
+            .ok_or("Missing Tart read-only runner share")?
+            .path()
+            .to_path_buf();
+        let cached = with_shared_file(&share, source, digest, |guest_path, bytes| {
             let argv = strings(&[
                 "/bin/sh",
                 "-c",
                 INSTALL_RUNNER,
                 "ci",
-                directory,
+                &directory,
                 digest,
-                cache_path,
-                if create { "create" } else { "upload" },
+                &cache,
+                guest_path,
+                &bytes.to_string(),
             ]);
-            self.install_command(
-                job,
-                &argv,
-                if cache_path.is_empty() {
-                    Some(rewound(source)?)
-                } else {
-                    None
-                },
-                remaining(until)?,
-            )
-        };
-        let (directory, cached) = install_retries(&directory, &cache, install, || {
-            thread::sleep(remaining(until)?.min(Duration::from_secs(1)));
-            Ok(())
+            self.install_command(job, &argv, timeout)
         })?;
-        self.vm.paths.work = directory.clone();
-        self.vm.paths.workspace = directory.clone();
-        self.vm.paths.artifacts = format!("{directory}/artifacts");
         job.receipt["runnerArchiveCacheHit"] = json!(cached);
         job.save()?;
         Ok(())
@@ -559,7 +482,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
-    fn runner_cache_is_checked_before_extraction() -> Check<()> {
+    fn runner_cache_and_shared_archive_are_checked_before_extraction() -> Check<()> {
         use flate2::{Compression, write::GzEncoder};
         let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
         let mut header = tar::Header::new_gnu();
@@ -571,24 +494,28 @@ mod tests {
         let sha256 = crate::digest::hex_digest(&Sha256::digest(&bytes));
         let fixture = tempfile::tempdir()?;
         let cache = fixture.path().join("cache.tar.gz");
+        let shared = fixture.path().join("shared archive.tar.gz");
         fs::write(&cache, &bytes)?;
-        let install = |name: &str, cache: &Path| {
+        fs::write(&shared, &bytes)?;
+        let install = |name: &str, cache: &Path, shared: &Path| {
             Command::new("/bin/sh")
                 .args(["-c", INSTALL_RUNNER, "ci"])
                 .arg(fixture.path().join(name))
                 .arg(&sha256)
                 .arg(cache)
-                .arg("create")
+                .arg(shared)
+                .arg(bytes.len().to_string())
+                .stdin(Stdio::null())
                 .output()
         };
 
-        let installed = install("installed", &cache)?;
+        let installed = install("installed", &cache, &shared)?;
         assert!(installed.status.success());
-        assert_eq!(installed.stdout, b"installed\n");
+        assert_eq!(installed.stdout, b"cached\n");
         assert_eq!(fs::read(fixture.path().join("installed/run.sh"))?, payload);
 
-        fs::write(&cache, b"corrupt")?;
-        let mismatch = install("failed", &cache)?;
+        fs::write(&cache, vec![0; bytes.len()])?;
+        let mismatch = install("failed", &cache, &shared)?;
         assert!(mismatch.status.success());
         assert_eq!(mismatch.stdout, b"checksum-mismatch\n");
         assert!(String::from_utf8_lossy(&mismatch.stderr).contains("verify archive"));
@@ -596,103 +523,78 @@ mod tests {
 
         let alias = fixture.path().join("alias.tar.gz");
         std::os::unix::fs::symlink(&cache, &alias)?;
-        assert!(!install("linked", &alias)?.status.success());
+        assert!(!install("linked", &alias, &shared)?.status.success());
 
-        let missing = install("empty", &fixture.path().join("missing"))?;
-        assert!(missing.status.success());
-        assert_eq!(missing.stdout, b"missing\n");
+        let missing = fixture.path().join("missing");
+        let fallback = install("fallback", &missing, &shared)?;
+        assert!(fallback.status.success());
+        assert_eq!(fallback.stdout, b"shared\n");
+        assert_eq!(fs::read(fixture.path().join("fallback/run.sh"))?, payload);
+
+        let no_cache = install("no-cache", Path::new(""), &shared)?;
+        assert!(no_cache.status.success());
+        assert_eq!(no_cache.stdout, b"shared\n");
+        fs::write(&shared, b"truncated")?;
+        let truncated = install("truncated", &missing, &shared)?;
+        assert!(truncated.status.success());
+        assert_eq!(truncated.stdout, b"size-mismatch\n");
+        assert!(!fixture.path().join("truncated/run.sh").exists());
+        assert!(!install("linked-share", &missing, &alias)?.status.success());
         Ok(())
     }
 
     #[test]
-    fn runner_install_retries_only_transport_loss_in_fresh_directories() -> Check<()> {
-        use InstallOutcome::{Installed, Missing, TransportLost};
-        let mut replies = [Missing, TransportLost, TransportLost, Missing, Installed].into_iter();
-        let mut calls = Vec::new();
-        let mut pauses = 0;
-        let result = install_retries(
-            "/tmp/runner",
-            "/tools/cache",
-            |directory, cache, create| {
-                calls.push((directory.to_owned(), cache.to_owned(), create));
-                replies
-                    .next()
-                    .ok_or_else(|| "Unexpected install attempt".into())
-            },
-            || {
-                pauses += 1;
-                Ok(())
-            },
-        )?;
-        assert_eq!(result, ("/tmp/runner-retry-3".into(), false));
-        assert_eq!(pauses, 2);
-        assert_eq!(
-            calls,
-            [
-                ("/tmp/runner".into(), "/tools/cache".into(), true),
-                ("/tmp/runner".into(), "".into(), false),
-                ("/tmp/runner-retry-2".into(), "/tools/cache".into(), true),
-                ("/tmp/runner-retry-3".into(), "/tools/cache".into(), true),
-                ("/tmp/runner-retry-3".into(), "".into(), false),
-            ]
-        );
-        assert!(replies.next().is_none());
-
-        let mut failures = 0;
+    fn runner_share_publishes_only_a_sealed_copy_of_the_open_archive() -> Check<()> {
+        let fixture = tempfile::tempdir()?;
+        let cache = fixture.path().join("download.tar.gz");
+        let content = b"exact runner archive";
+        let digest = crate::digest::hex_digest(&Sha256::digest(content));
+        fs::write(&cache, content)?;
+        let source = File::open(&cache)?;
+        // The open, already verified descriptor remains authoritative when
+        // the cache entry is replaced.
+        fs::rename(&cache, fixture.path().join("previous.tar.gz"))?;
+        fs::write(&cache, b"unverified replacement")?;
+        let private_directory = || {
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(fixture.path())
+        };
+        let staging = private_directory()?;
+        let share = private_directory()?;
+        let archive = staging.path().join("runner.tar.gz");
+        let bytes = snapshot_shared_file(&source, &digest, &archive)?;
+        assert_eq!(bytes, content.len() as u64);
+        assert_eq!(fs::read(&archive)?, content);
+        assert_eq!(archive.metadata()?.permissions().mode() & 0o777, 0o400);
+        tart_host::empty_share(share.path())?;
+        with_shared_archive(share.path(), &archive, &digest, |guest_path| {
+            assert_eq!(
+                guest_path,
+                "/Volumes/My Shared Files/vm-runner-input/runner.tar.gz"
+            );
+            assert_eq!(fs::read(share.path().join("runner.tar.gz"))?, content);
+            assert_eq!(fs::read_dir(share.path())?.count(), 1);
+            Ok(())
+        })?;
+        tart_host::empty_share(share.path())?;
         assert!(
-            install_retries(
-                "/tmp/runner",
-                "",
-                |_, _, _| {
-                    failures += 1;
-                    Err("Guest checksum mismatch".into())
-                },
-                || Err("A guest failure must not be retried".into()),
+            with_shared_archive(share.path(), &archive, &digest, |_| {
+                Err::<(), _>("fixture transfer failure".into())
+            })
+            .is_err()
+        );
+        tart_host::empty_share(share.path())?;
+        assert_eq!(fs::read(&cache)?, b"unverified replacement");
+        let bad_staging = private_directory()?;
+        assert!(
+            snapshot_shared_file(
+                &source,
+                &"0".repeat(64),
+                &bad_staging.path().join("runner.tar.gz")
             )
             .is_err()
         );
-        assert_eq!(failures, 1);
-
-        let mut failures = 0;
-        assert!(
-            install_retries(
-                "/tmp/runner",
-                "",
-                |_, _, create| {
-                    assert!(create);
-                    failures += 1;
-                    Ok(TransportLost)
-                },
-                || Ok(()),
-            )
-            .is_err()
-        );
-        assert_eq!(failures, INSTALL_ATTEMPTS);
-        Ok(())
-    }
-
-    #[test]
-    fn runner_install_distinguishes_transport_loss_from_guest_failure() -> Check<()> {
-        let log = tempfile::tempfile()?;
-        let mut command = Command::new("/bin/sh");
-        command.args([
-            "-c",
-            "printf 'Runner installation: receive archive\\n' >&2; \
-             printf 'Error: unavailable (14): Transport became inactive\\n' >&2; exit 1",
-        ]);
-        let (status, stdout) =
-            run_command_status(command, &log, None, Output::Capture, COMMAND_TIMEOUT)?;
-        let mut diagnostic = log;
-        diagnostic.rewind()?;
-        let mut bytes = Vec::new();
-        diagnostic.read_to_end(&mut bytes)?;
-        assert!(stdout.is_empty());
-        assert!(transport_lost(status, &bytes));
-        assert!(!transport_lost(
-            status,
-            b"Runner installation: mkdir failed\n"
-        ));
-        assert!(!transport_lost(ExitStatus::from_raw(2 << 8), &bytes));
         Ok(())
     }
 

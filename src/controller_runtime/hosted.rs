@@ -30,6 +30,9 @@ pub(crate) trait HostedProvider {
     fn prepare_sources(&mut self, _job: &mut Job) -> Check<()> {
         Ok(())
     }
+    fn prepare_runner(&mut self, _job: &mut Job) -> Check<()> {
+        Ok(())
+    }
     fn install_runner(&mut self, job: &mut Job, source: &File, digest: &str) -> Check<()>;
     fn install_guest_helper(&mut self, _job: &mut Job) -> Check<()> {
         Ok(())
@@ -467,6 +470,7 @@ impl Runtime {
                 &self.cancel,
             )
         })?;
+        vm.prepare_runner(job)?;
         require_worker_resources(&job.host, &job.profile)?;
         phase(job, "create", |job| vm.create(job))?;
         job.state("booting")?;

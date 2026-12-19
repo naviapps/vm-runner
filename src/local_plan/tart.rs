@@ -4,6 +4,7 @@ pub(crate) mod hosted;
 
 use super::{Collection, GuestCommand, GuestPaths, Job, Provider, VerifiedInput, cancelled};
 use crate::archive::{self, TartCollection};
+use crate::digest::DigestReader;
 use crate::process_identity::{self, Observation};
 use crate::tart_runtime::Context;
 use crate::{Check, config, receipt, tart_host};
@@ -13,7 +14,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -56,7 +57,12 @@ umask 077
 stage=$1/.source-helper
 /bin/mkdir "$stage"
 trap '/bin/rm -f "$stage/receipt"; /bin/rmdir "$stage"' EXIT
-/bin/cat > "$stage/receipt"
+if [ "$#" -eq 2 ]; then
+    [ -f "$2" ] && [ ! -L "$2" ] || exit 2
+    /bin/cat "$2" > "$stage/receipt"
+else
+    /bin/cat > "$stage/receipt"
+fi
 trap - EXIT
 "#;
 const INSTALL_SOURCES: &str = r#"
@@ -74,6 +80,10 @@ if [ "${actual%% *}" != "$2" ]; then
     exit 2
 fi
 /bin/chmod 500 "$helper"
+if [ "$#" -eq 5 ]; then
+    [ -f "$5" ] && [ ! -L "$5" ] || exit 2
+    exec < "$5"
+fi
 /usr/bin/env -i PATH=/usr/bin:/bin "$helper" --install-tart-sources-v1 "$1" "$3" "$4"
 "#;
 
@@ -285,6 +295,75 @@ fn strings(arguments: &[&str]) -> Vec<String> {
     arguments.iter().map(|value| (*value).to_owned()).collect()
 }
 
+fn with_shared_archive<T>(
+    share: &Path,
+    source: &Path,
+    sha256: &str,
+    action: impl FnOnce(&str) -> Check<T>,
+) -> Check<T> {
+    let identity = tart_host::source_identity(source, sha256)?;
+    tart_host::empty_share(share)?;
+    let filename = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid Tart source filename")?;
+    let link = share.join(filename);
+    fs::hard_link(source, &link)?;
+    let result: Check<T> = (|| {
+        tart_host::verify_link(&link, &identity)?;
+        let output = action(&format!(
+            "/Volumes/My Shared Files/{SOURCE_SHARE}/{filename}"
+        ))?;
+        tart_host::verify_link(&link, &identity)?;
+        Ok(output)
+    })();
+    let removed = fs::remove_file(&link);
+    let output = result?;
+    removed?;
+    tart_host::verify_source(source, sha256, &identity)?;
+    Ok(output)
+}
+
+// Freeze an already-open, verified input before making it visible in the
+// guest. Never reopen the mutable original path.
+fn snapshot_shared_file(source: &File, digest: &str, path: &Path) -> Check<u64> {
+    let metadata = source.metadata()?;
+    let bytes = metadata.len();
+    if !metadata.is_file() || bytes == 0 || !receipt::lower_hex(digest, &[64]) {
+        return Err("Invalid shared Tart file size or SHA-256".into());
+    }
+    let mut file = source.try_clone()?;
+    file.rewind()?;
+    let mut input = DigestReader::new(file, bytes);
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    io::copy(&mut input, &mut output)?;
+    if input.finish_consumed()? != digest {
+        return Err("Shared Tart file SHA-256 mismatch".into());
+    }
+    output.set_permissions(fs::Permissions::from_mode(0o400))?;
+    output.sync_all()?;
+    Ok(bytes)
+}
+
+fn with_shared_file<T>(
+    share: &Path,
+    source: &File,
+    digest: &str,
+    action: impl FnOnce(&str, u64) -> Check<T>,
+) -> Check<T> {
+    let staging = tempfile::Builder::new()
+        .prefix(".vm-runner-shared-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(share.parent().ok_or("Missing Tart share parent")?)?;
+    let path = staging.path().join("input");
+    let bytes = snapshot_shared_file(source, digest, &path)?;
+    with_shared_archive(share, &path, digest, |guest_path| action(guest_path, bytes))
+}
+
 struct EthernetSink {
     stopping: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
@@ -407,6 +486,19 @@ pub(super) fn provider(
 }
 
 impl TartJob {
+    fn prepare_share(&mut self, parent: &Path) -> Check<()> {
+        if self.share.is_some() {
+            return Err("Tart read-only share already prepared".into());
+        }
+        let share = tempfile::Builder::new()
+            .prefix(".vm-runner-input-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)?;
+        tart_host::empty_share(share.path())?;
+        self.share = Some(share);
+        Ok(())
+    }
+
     fn new(job: &Job, helper: Option<TartHelper>, guest_offline: bool) -> Check<Self> {
         let name = text(&job.receipt, "name")?;
         if !receipt::valid_vm_name(name) {
@@ -485,6 +577,38 @@ impl TartJob {
     ) -> Check<Vec<u8>> {
         let command = self.guest_command(job, argv, input.is_some())?;
         run_command(command, &job.log, input, mode, timeout, action)
+    }
+
+    fn transfer_verified_file(
+        &mut self,
+        job: &Job,
+        mut argv: Vec<String>,
+        source: File,
+        digest: &str,
+        until: Instant,
+        action: &str,
+    ) -> Check<()> {
+        if let Some(share) = self
+            .share
+            .as_ref()
+            .map(|directory| directory.path().to_owned())
+        {
+            with_shared_file(&share, &source, digest, |guest_path, _| {
+                argv.push(guest_path.into());
+                self.guest(job, &argv, None, Output::Log, remaining(until)?, action)?;
+                Ok(())
+            })
+        } else {
+            self.guest(
+                job,
+                &argv,
+                Some(source),
+                Output::Log,
+                remaining(until)?,
+                action,
+            )?;
+            Ok(())
+        }
     }
 
     fn listed_running(&self, context: &Context, name: &str) -> Check<bool> {
@@ -609,12 +733,12 @@ impl TartJob {
         let install_deadline = deadline(budget)?;
         let work = self.paths.work.clone();
         let transfer = strings(&["/bin/sh", "-c", TRANSFER_SOURCE_HELPER, "local", &work]);
-        self.guest(
+        self.transfer_verified_file(
             job,
-            &transfer,
-            Some(helper.file),
-            Output::Log,
-            remaining(install_deadline)?,
+            transfer,
+            helper.file,
+            &digest,
+            install_deadline,
             "source helper transfer",
         )?;
         let argv = strings(&[
@@ -627,12 +751,12 @@ impl TartJob {
             &bytes.to_string(),
             sha256,
         ]);
-        self.guest(
+        self.transfer_verified_file(
             job,
-            &argv,
-            Some(source),
-            Output::Log,
-            remaining(install_deadline)?,
+            argv,
+            source,
+            sha256,
+            install_deadline,
             "source installation",
         )?;
         job.receipt["sourceHelperSHA256"] = json!(digest);
@@ -683,13 +807,7 @@ impl TartJob {
                 .parent()
                 .and_then(Path::parent)
                 .ok_or("Invalid sealed Tart source directory")?;
-            self.share = Some(
-                tempfile::Builder::new()
-                    .prefix(".vm-runner-input-")
-                    .permissions(fs::Permissions::from_mode(0o700))
-                    .tempdir_in(parent)?,
-            );
-            tart_host::empty_share(self.share.as_ref().unwrap().path())?;
+            self.prepare_share(parent)?;
         }
         let context = context(job, self.share.as_ref().map(TempDir::path))?;
         let start = context.prepare_start()?;
@@ -949,21 +1067,10 @@ impl Provider for TartJob {
                 .ok_or("Missing Tart read-only source share")?
                 .path()
                 .to_path_buf();
-            let identity = tart_host::source_identity(&source.path, &source.sha256)?;
-            tart_host::empty_share(&share)?;
-            let filename = source
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("Invalid Tart source filename")?;
-            let link = share.join(filename);
-            fs::hard_link(&source.path, &link)?;
-            let shared = || tart_host::verify_link(&link, &identity);
-            let result: Check<()> = (|| {
-                shared()?;
+            with_shared_archive(&share, &source.path, &source.sha256, |guest_path| {
                 args.extend(strings(&[
                     "shared-tar",
-                    &format!("/Volumes/My Shared Files/{SOURCE_SHARE}/{filename}"),
+                    guest_path,
                     &source.bytes.to_string(),
                     &source.sha256,
                 ]));
@@ -976,13 +1083,8 @@ impl Provider for TartJob {
                     "source transfer",
                 )?;
                 job.uploaded = true;
-                shared()?;
                 Ok(())
-            })();
-            let removed = fs::remove_file(&link);
-            result?;
-            removed?;
-            tart_host::verify_source(&source.path, &source.sha256, &identity)?;
+            })?;
             job.receipt["tartSourceArchive"] = json!({"bytes": source.bytes, "sha256": source.sha256, "transport":"read-only-directory"});
         } else {
             args.push("tar".into());
@@ -1163,6 +1265,70 @@ mod tests {
             "fixture input",
         )?;
         assert_eq!(output, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn source_helper_accepts_exact_shared_files_and_preserves_stdin_transport() -> Check<()> {
+        use sha2::{Digest, Sha256};
+        let fixture = tempfile::tempdir()?;
+        let helper = fixture.path().join("helper");
+        let archive = fixture.path().join("source.zip");
+        let helper_bytes = br#"#!/bin/sh
+set -eu
+[ "$1" = --install-tart-sources-v1 ]
+/bin/cat > "$2/received"
+[ "$(/usr/bin/wc -c < "$2/received")" -eq "$3" ]
+actual=$(/usr/bin/shasum -a 256 < "$2/received")
+[ "${actual%% *}" = "$4" ]
+"#;
+        let archive_bytes = b"fixture source archive\0\xff";
+        fs::write(&helper, helper_bytes)?;
+        fs::write(&archive, archive_bytes)?;
+        let helper_sha = crate::digest::hex_digest(&Sha256::digest(helper_bytes));
+        let archive_sha = crate::digest::hex_digest(&Sha256::digest(archive_bytes));
+        let share = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(fixture.path())?;
+
+        for use_share in [true, false] {
+            let work = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(fixture.path())?;
+            let run = |mut command: Command, input: &Path, digest: &str| -> Check<()> {
+                let source = File::open(input)?;
+                let status = if use_share {
+                    // The fixture substitutes the host hard link for its
+                    // guest-mounted path. The shell receives no stdin stream.
+                    with_shared_file(share.path(), &source, digest, |_, _| {
+                        Ok(command
+                            .arg(share.path().join("input"))
+                            .stdin(Stdio::null())
+                            .status()?)
+                    })?
+                } else {
+                    command.stdin(source).status()?
+                };
+                assert!(status.success());
+                tart_host::empty_share(share.path())?;
+                Ok(())
+            };
+            let mut transfer = Command::new("/bin/sh");
+            transfer
+                .args(["-c", TRANSFER_SOURCE_HELPER, "fixture"])
+                .arg(work.path());
+            run(transfer, &helper, &helper_sha)?;
+            let mut install = Command::new("/bin/sh");
+            install
+                .args(["-c", INSTALL_SOURCES, "fixture"])
+                .arg(work.path())
+                .arg(&helper_sha)
+                .arg(archive_bytes.len().to_string())
+                .arg(&archive_sha);
+            run(install, &archive, &archive_sha)?;
+            assert_eq!(fs::read(work.path().join("received"))?, archive_bytes);
+            assert!(!work.path().join(".source-helper").exists());
+        }
         Ok(())
     }
 
