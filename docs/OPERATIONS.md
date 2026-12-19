@@ -220,6 +220,41 @@ The seed overrides the profile's clone source for this plan. Provisioning
 uses the same steps and does not require an existing tool manifest in the seed.
 The published candidate has no vendor image provenance.
 
+### Use an externally built Tart base
+
+Packer or another image builder can prepare a local base directly in the
+configured Tart inventory. Keep the build recipe and inputs, including the exact
+SHA-256 of the final guest `tools_root/manifest.json`. The manifest must be an
+ordinary, nonempty JSON file of at most 1 MiB. Shut down the candidate cleanly
+and complete the build before capturing its fingerprint. Wait for native
+acceptance before enabling an Actions profile.
+
+Use a valid configuration template with the same `host.state` as the controller,
+the candidate's `host.tart_home`, and a Tart profile with the candidate's
+`os_major`, absolute guest `tools_root` and tool settings. Capture the
+fingerprint in a private directory:
+
+```sh
+(
+  umask 077
+  set -C
+  vm-runner-receipt --tart-host-v1 fingerprint "$tart_home/vms/$base_name" >base-identity.json
+)
+vm-runner --config template.toml candidate-config macos-27 \
+  --local-base "$base_name" base-identity.json "$manifest_sha256" --output candidate.toml
+vm-runner --config candidate.toml preflight --config-only
+vm-runner --config candidate.toml probe macos-27
+```
+
+The command checks the exact fingerprint and stopped Tart inventory entry
+without starting the guest. It writes a new mode-0600 configuration with
+`prepared_base` in the chosen profile and removes that profile's previous
+vendor `image` pin, if present. The template and VM are read-only inputs.
+The probe takes the shared execution lease and boots a disposable clone. It
+checks the manifest against the configured SHA-256 before running guest
+inspection and records the observed digest in `preparedManifestSHA256`.
+Retain the fingerprint and probe receipt alongside the build evidence.
+
 ### Verify and adopt the candidate
 
 The result directory printed by `run-local-plan` contains `lease.json` and

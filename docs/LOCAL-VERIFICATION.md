@@ -533,13 +533,16 @@ paths. Pass the copied receipt explicitly with `--verify-artifact-member`.
 
 ### Publish a Windows baseline
 
-Use a dedicated provisioning VM and the operator-driven [Windows ARM64 setup](OPERATIONS.md#windows-arm64).
-After installing and checking tools, disconnect setup media, remove setup inputs,
-recheck the isolation settings and shut down the guest cleanly. In Parallels,
-create a powered-off snapshot and record the exact VM and snapshot UUIDs. Keep
-the previous baseline until native acceptance passes. Apply the candidate UUID
-to a candidate profile, run `vm-runner probe` and a local acceptance command,
-and retain the finished `lease.json` alongside those results.
+Provision a dedicated VM with Packer or the operator-driven
+[Windows ARM64 setup](OPERATIONS.md#windows-arm64). After installing and
+checking tools, disconnect setup media, remove setup inputs, recheck the
+isolation settings and shut down the guest cleanly. Register the candidate in
+Parallels for the controller user and create a powered-off snapshot. Keep the
+previous baseline until native acceptance passes. Set `vm_id`, `vm_name`,
+`home`, `baseline` and `os_build` in a private candidate profile to the
+registered VM UUID, exact name and path, snapshot UUID and observed Windows
+build. Run `vm-runner probe` and a local acceptance command, and retain the
+finished `lease.json` alongside those results.
 
 ```sh
 vm-runner-receipt /path/to/finished-job/lease.json --require-success

@@ -140,6 +140,38 @@ impl Context {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    pub(crate) fn verify_stopped_local(host: &Value, name: &str, identity: Value) -> Check<()> {
+        let context: Self = serde_json::from_value(json!({
+            "tart": host["tart"],
+            "home": host["tart_home"],
+            "volumeUuid": host["tart_volume_uuid"],
+            "name": name,
+            "vmIdentity": identity,
+        }))?;
+        context.verify_stopped_local_with(|command, arguments, operation| {
+            host_command::run(command, arguments, None, operation, 120)
+        })
+    }
+
+    fn verify_stopped_local_with(
+        &self,
+        capture: impl FnOnce(Command, &[&str], &str) -> Check<Vec<u8>>,
+    ) -> Check<()> {
+        self.verify()?;
+        let inventory = self.inventory_with(capture)?;
+        let mut matches = inventory
+            .iter()
+            .filter(|entry| entry.name.eq_ignore_ascii_case(&self.name));
+        if matches
+            .next()
+            .is_none_or(|entry| entry.name != self.name || entry.running)
+            || matches.next().is_some()
+        {
+            return Err("Expected one stopped Tart VM with the exact base name".into());
+        }
+        self.verify()
+    }
+
     fn clone_source(&self, device: Option<u64>) -> Check<&str> {
         if let Some(base) = &self.prepared_base {
             let actual = tart_host::fingerprint(&self.directory(&base.name)?)?;
@@ -442,6 +474,41 @@ mod tests {
         assert!(plan(&context, true).is_err());
         context.prepared_base.as_mut().unwrap().identity["ecid"] = json!("replacement");
         assert!(plan(&context, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_base_requires_one_stopped_inventory_entry_and_the_exact_fingerprint() -> Check<()> {
+        let (_temp, mut context) = fixture()?;
+        own_disk(&mut context)?;
+        let stopped = json!({"Name": context.name, "Running":false});
+        let running = json!({"Name": context.name, "Running":true});
+        let check = |entries: Value| {
+            context.verify_stopped_local_with(|_, arguments, _| {
+                assert_eq!(arguments, ["list", "--source", "local", "--format", "json"]);
+                Ok(serde_json::to_vec(&entries)?)
+            })
+        };
+        check(json!([stopped]))?;
+        for invalid in [json!([]), json!([running]), json!([stopped, stopped])] {
+            assert!(check(invalid).is_err());
+        }
+
+        let config = context.directory(&context.name)?.join("config.json");
+        let changed = br#"{"ecid":2,"macAddress":"00:00"}"#;
+        let error = context
+            .verify_stopped_local_with(|_, _, _| {
+                fs::write(&config, changed)?;
+                Ok(serde_json::to_vec(&json!([stopped]))?)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("identity changed"));
+        assert_eq!(fs::read(&config)?, changed);
+        assert!(
+            context
+                .verify_stopped_local_with(|_, _, _| panic!("Stale fingerprint reached Tart"))
+                .is_err()
+        );
         Ok(())
     }
 

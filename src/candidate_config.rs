@@ -1,9 +1,9 @@
-//! Generate a separate configuration for verifying a published Tart base.
+//! Generate a separate configuration for verifying a prepared Tart base.
 
-use crate::{Check, cli_policy, config, receipt};
-use serde_json::Value;
+use crate::{Check, archive, cli_policy, config, receipt, tart_runtime};
+use serde_json::{Value, json};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ pub(crate) fn write(
         return Err("Base publication receipt belongs to a different provider or profile".into());
     }
 
-    let mut table = cli_policy::read_configuration(config_path)?;
+    let table = cli_policy::read_configuration(config_path)?;
     let (loaded, _) = cli_policy::normalize_configuration(table.clone())?;
     let configured = loaded["profiles"]
         .get(profile_name)
@@ -77,21 +77,30 @@ pub(crate) fn write(
         return Err("Candidate profile differs from the published base".into());
     }
 
+    let candidate = render(table, profile_name, prepared, from_seed)?;
+    output.write_all(candidate.as_bytes())?;
+    Ok(())
+}
+
+fn render(
+    mut table: toml::Table,
+    profile_name: &str,
+    prepared: &Value,
+    local_base: bool,
+) -> Check<String> {
     let profile = table["profiles"][profile_name]
         .as_table_mut()
         .expect("validated profile");
-    if from_seed {
+    if local_base {
         profile.remove("image");
     }
     profile.insert(
         "prepared_base".into(),
         serde_json::from_value::<toml::Value>(prepared.clone())
-            .map_err(|_| "Published base cannot be represented in TOML")?,
+            .map_err(|_| "Prepared base cannot be represented in TOML")?,
     );
     cli_policy::normalize_configuration(table.clone())?;
-    let candidate = toml::to_string_pretty(&table)?;
-    output.write_all(candidate.as_bytes())?;
-    Ok(())
+    Ok(toml::to_string_pretty(&table)?)
 }
 
 /// Resolve the requested output before taking an execution lease. A dangling
@@ -124,6 +133,52 @@ pub(crate) fn write_new(
 ) -> Check<()> {
     let mut contents = Vec::new();
     write(config_path, profile_name, receipt_path, &mut contents)?;
+    persist_new(&contents, destination)
+}
+
+pub(crate) fn write_local(
+    config_path: &Path,
+    profile_name: &str,
+    name: &str,
+    fingerprint_path: &Path,
+    manifest_sha256: &str,
+    destination: &Path,
+) -> Check<()> {
+    let destination = new_destination(destination)?;
+    let table = cli_policy::read_configuration(config_path)?;
+    let (loaded, _) = cli_policy::normalize_configuration(table.clone())?;
+    if loaded["profiles"][profile_name]["provider"] != "tart" {
+        return Err("Select a configured Tart profile".into());
+    }
+    let identity = read_fingerprint(fingerprint_path)?;
+    let prepared = json!({"name": name, "identity": identity, "manifest_sha256": manifest_sha256});
+    let contents = render(table, profile_name, &prepared, true)?;
+    tart_runtime::Context::verify_stopped_local(&loaded["host"], name, identity)?;
+    persist_new(contents.as_bytes(), &destination)
+}
+
+fn read_fingerprint(path: &Path) -> Check<Value> {
+    const MAXIMUM_FINGERPRINT_BYTES: u64 = 64 * 1024;
+    let name = path.file_name().ok_or("Invalid Tart fingerprint path")?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let file = archive::open_file_at(&archive::open_directory(&parent)?, name)?;
+    if !file.metadata()?.is_file() {
+        return Err("Tart fingerprint must be a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAXIMUM_FINGERPRINT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAXIMUM_FINGERPRINT_BYTES {
+        return Err("Tart fingerprint exceeds its size limit".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn persist_new(contents: &[u8], destination: &Path) -> Check<()> {
     // Stage complete contents before creating the requested name exclusively.
     // A concurrent creator or a failed write cannot replace existing data.
     let parent = destination
@@ -133,7 +188,7 @@ pub(crate) fn write_new(
         .prefix(".vm-runner-candidate-")
         .permissions(fs::Permissions::from_mode(0o600))
         .tempfile_in(parent)?;
-    pending.write_all(&contents)?;
+    pending.write_all(contents)?;
     pending
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -213,6 +268,44 @@ tools_root = "/opt/tools"
         assert_eq!(fs::read_to_string(&destination)?, "concurrent output");
         assert_eq!(fs::read(&receipt)?, record_bytes);
         assert_eq!(fs::read_to_string(&config)?, original);
+
+        let mut local = prepared;
+        local.as_object_mut().unwrap().remove("image");
+        let fingerprint = root.join("fingerprint.json");
+        fs::write(&fingerprint, serde_json::to_vec(&local["identity"])?)?;
+        let local_destination = root.join("local-candidate.toml");
+        let local_contents = render(original.parse()?, "fixture", &local, true)?;
+        persist_new(local_contents.as_bytes(), &local_destination)?;
+        let (candidate, _) = cli_policy::normalize_configuration(cli_policy::read_configuration(
+            &local_destination,
+        )?)?;
+        assert_eq!(candidate["host"], loaded["host"]);
+        assert_eq!(candidate["profiles"]["fixture"]["prepared_base"], local);
+        let mut expected = profile.clone();
+        expected.as_object_mut().unwrap().remove("image");
+        expected["prepared_base"] = local.clone();
+        assert_eq!(candidate["profiles"]["fixture"], expected);
+
+        let call = |destination: &Path| {
+            write_local(
+                &config,
+                "fixture",
+                "candidate",
+                &fingerprint,
+                local["manifest_sha256"].as_str().unwrap(),
+                destination,
+            )
+        };
+        assert!(call(&local_destination).is_err());
+        assert_eq!(fs::read_to_string(&local_destination)?, local_contents);
+        let missing = root.join("missing.toml");
+        assert!(call(&missing).is_err());
+        assert!(!missing.exists());
+
+        let fingerprint_link = root.join("linked-fingerprint.json");
+        std::os::unix::fs::symlink(&fingerprint, &fingerprint_link)?;
+        assert!(read_fingerprint(&fingerprint_link).is_err());
+        assert_eq!(read_fingerprint(&fingerprint)?, local["identity"]);
         Ok(())
     }
 }

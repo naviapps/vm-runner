@@ -15,7 +15,7 @@ Usage: vm-runner [--config PATH] COMMAND [OPTIONS]
 
 Commands:
   config-example        Print the bundled example configuration
-  candidate-config      Print configuration using a successfully published Tart base
+  candidate-config      Generate configuration for a prepared Tart base
   preflight             Verify the configured host and repository identities
     --config-only       Validate configuration without host tools or GitHub access
   launch-agent          Print the host's launchd service configuration
@@ -104,17 +104,37 @@ fn run(arguments: Vec<OsString>) -> Check<ExitCode> {
         }
         "candidate-config" => {
             if help {
-                println!("Usage: vm-runner --config PATH candidate-config PROFILE RECEIPT_JSON");
+                println!(
+                    "Usage: vm-runner --config PATH candidate-config PROFILE RECEIPT_JSON\n       vm-runner --config PATH candidate-config PROFILE --local-base NAME FINGERPRINT_JSON MANIFEST_SHA256 --output PATH"
+                );
             } else {
-                let [profile, receipt] = remaining else {
-                    return invalid_arguments(command);
-                };
-                candidate_config::write(
-                    &configuration_path(config.as_deref(), command)?,
-                    profile.to_str().ok_or("Profile must be UTF-8")?,
-                    Path::new(receipt),
-                    io::stdout().lock(),
-                )?;
+                match remaining {
+                    [profile, receipt] => candidate_config::write(
+                        &configuration_path(config.as_deref(), command)?,
+                        profile.to_str().ok_or("Profile must be UTF-8")?,
+                        Path::new(receipt),
+                        io::stdout().lock(),
+                    )?,
+                    [
+                        profile,
+                        local,
+                        name,
+                        fingerprint,
+                        digest,
+                        output,
+                        destination,
+                    ] if local == "--local-base" && output == "--output" => {
+                        candidate_config::write_local(
+                            &configuration_path(config.as_deref(), command)?,
+                            profile.to_str().ok_or("Profile must be UTF-8")?,
+                            name.to_str().ok_or("VM name must be UTF-8")?,
+                            Path::new(fingerprint),
+                            digest.to_str().ok_or("Manifest SHA-256 must be UTF-8")?,
+                            Path::new(destination),
+                        )?;
+                    }
+                    _ => return invalid_arguments(command),
+                }
             }
         }
         "preflight" if help => println!("Usage: vm-runner --config PATH preflight [--config-only]"),

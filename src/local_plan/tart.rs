@@ -300,8 +300,13 @@ fn tool_manifest_digest(bytes: &[u8], expected: Option<&str>) -> Check<String> {
         return Err("Prepared tool manifest must be nonempty JSON within the size limit".into());
     }
     let digest = hex_digest(&Sha256::digest(bytes));
-    if expected.is_some_and(|expected| expected != digest.as_str()) {
-        return Err("Prepared tool manifest SHA-256 differs from publication request".into());
+    if let Some(expected) = expected
+        && expected != digest
+    {
+        return Err(format!(
+            "Prepared tool manifest changed: expected {expected}, observed {digest}"
+        )
+        .into());
     }
     Ok(digest)
 }
@@ -820,6 +825,26 @@ impl TartJob {
         Ok(())
     }
 
+    fn read_tool_manifest(&mut self, job: &Job, limit: Duration) -> Check<Vec<u8>> {
+        let manifest = format!("{}/manifest.json", text(&job.profile, "tools_root")?);
+        let read_limit = (MAXIMUM_TOOL_MANIFEST_BYTES + 1).to_string();
+        self.guest(
+            job,
+            &strings(&[
+                "/bin/sh",
+                "-c",
+                READ_TOOL_MANIFEST,
+                "vm-runner",
+                &manifest,
+                &read_limit,
+            ]),
+            None,
+            Output::Capture,
+            limit,
+            "read prepared tool manifest",
+        )
+    }
+
     fn boot_inner(
         &mut self,
         job: &mut Job,
@@ -923,32 +948,10 @@ impl TartJob {
                 .as_str()
                 .map(str::to_owned)
         {
-            let manifest = format!("{}/manifest.json", text(&job.profile, "tools_root")?);
-            let argv = strings(&["/usr/bin/shasum", "-a", "256", &manifest]);
-            let result = self.guest(
-                job,
-                &argv,
-                None,
-                Output::Capture,
-                remaining(boot_deadline)?.min(COMMAND_TIMEOUT),
-                "prepared tool manifest check",
-            )?;
+            let bytes =
+                self.read_tool_manifest(job, remaining(boot_deadline)?.min(COMMAND_TIMEOUT))?;
             remaining(boot_deadline)?;
-            let observed = std::str::from_utf8(&result)?
-                .split_whitespace()
-                .next()
-                .unwrap_or("invalid response");
-            if observed != expected {
-                let observed = if receipt::lower_hex(observed, &[64]) {
-                    observed
-                } else {
-                    "invalid response"
-                };
-                return Err(format!(
-                    "Prepared tool manifest changed: expected {expected}, observed {observed}"
-                )
-                .into());
-            }
+            let observed = tool_manifest_digest(&bytes, Some(&expected))?;
             job.receipt["preparedManifestSHA256"] = json!(observed);
         }
         if let Some(ethernet) = &self.ethernet {
@@ -1273,23 +1276,7 @@ impl Provider for TartJob {
             COMMAND_TIMEOUT,
             "remove provisioning work",
         )?;
-        let manifest = format!("{}/manifest.json", text(&job.profile, "tools_root")?);
-        let read_limit = (MAXIMUM_TOOL_MANIFEST_BYTES + 1).to_string();
-        let bytes = self.guest(
-            job,
-            &strings(&[
-                "/bin/sh",
-                "-c",
-                READ_TOOL_MANIFEST,
-                "vm-runner",
-                &manifest,
-                &read_limit,
-            ]),
-            None,
-            Output::Capture,
-            COMMAND_TIMEOUT,
-            "read prepared tool manifest",
-        )?;
+        let bytes = self.read_tool_manifest(job, COMMAND_TIMEOUT)?;
         let manifest_sha256 = tool_manifest_digest(&bytes, publication.manifest_sha256.as_deref())?;
         self.guest(
             job,
