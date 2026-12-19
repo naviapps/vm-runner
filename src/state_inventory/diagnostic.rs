@@ -2,7 +2,7 @@
 
 use super::ACTIVE;
 use crate::{Check, digest::hex_digest};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -53,12 +53,11 @@ struct Summary {
     outcome: Option<String>,
 }
 
-#[derive(Deserialize)]
 pub(super) struct Request {
     pub host: Fields,
-    repository: String,
-    run_id: i64,
-    attempt: i64,
+    pub repository: String,
+    pub run_id: i64,
+    pub attempt: i64,
     pub maximum_jobs: usize,
     pub maximum_bytes: u64,
 }
@@ -250,6 +249,14 @@ pub(super) fn document(data: &[u8]) -> Check<Fields> {
     // Keep raw values for fields later checked by the existing local recovery
     // validator. Parsing every value as f64 would round historic large numbers.
     Ok(serde_json::from_str(&decode(data)?)?)
+}
+
+pub(super) fn host_fields(host: &serde_json::Value) -> Check<Fields> {
+    ["state", "prlctl", "tart_home", "tart", "tart_volume_uuid"]
+        .into_iter()
+        .filter_map(|key| host.get(key).map(|value| (key, value)))
+        .map(|(key, value)| Ok((key.to_owned(), serde_json::value::to_raw_value(value)?)))
+        .collect()
 }
 
 impl Observation {

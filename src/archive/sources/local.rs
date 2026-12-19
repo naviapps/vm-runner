@@ -59,18 +59,12 @@ impl LocalSourcePlan {
             if batch.is_empty() {
                 break;
             }
-            let packs = fetch_batch(
-                &stage.directory,
-                batch,
-                &fetch,
-                |pin, error| {
-                    format!(
-                        "Cannot export the pinned local commit for {}: {error}",
-                        pin.url
-                    )
-                },
-                true,
-            )?;
+            let packs = fetch_batch(&stage.directory, batch, &fetch, |pin, error| {
+                format!(
+                    "Cannot export the pinned local commit for {}: {error}",
+                    pin.url
+                )
+            })?;
             for pack in packs {
                 pack.append(&mut archive, stage.parent, &stage.directory)?;
             }

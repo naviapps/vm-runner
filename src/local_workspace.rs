@@ -1,7 +1,7 @@
 //! Direct local verification for an independent Git workspace.
 
 use crate::{Check, archive, cli_policy, local_plan, workspace_command};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -169,29 +169,20 @@ fn preflight(
     windows: bool,
     timeout: &Value,
     limit: &Value,
-) -> Check<Value> {
-    let mut fields = Map::new();
-    for key in ["provider", "path", "environment", "tools_root", "git"] {
-        if let Some(value) = profile.get(key) {
-            fields.insert(key.into(), value.clone());
-        }
-    }
-    let request = json!({
-        "windows": windows,
-        "argv": options.argv,
-        "profile": fields,
-        "timeout": timeout,
-        "maximumBytes": limit,
-        "sources": options.sources.is_some(),
-        "sourceManifest": options.source_manifest.is_some(),
-        "expectContentSha256": options.expect_content,
-        "expectSnapshotSha256": options.expect_snapshot,
-        "guestOffline":options.offline,
-        "guestStdin":options.guest_stdin.is_some(),
-    });
-    let mut response = Vec::new();
-    workspace_command::validate(serde_json::to_vec(&request)?.as_slice(), &mut response)?;
-    Ok(serde_json::from_slice(&response)?)
+) -> Check<workspace_command::Preparation> {
+    workspace_command::preflight(workspace_command::Preflight {
+        windows,
+        argv: &options.argv,
+        profile,
+        timeout,
+        maximum_bytes: limit,
+        sources: options.sources.is_some(),
+        source_manifest: options.source_manifest.is_some(),
+        expect_content_sha256: options.expect_content.as_deref(),
+        expect_snapshot_sha256: options.expect_snapshot.as_deref(),
+        guest_offline: options.offline,
+        guest_stdin: options.guest_stdin.is_some(),
+    })
 }
 
 fn capture_stdin(path: &Path, staged: &Path, limit: u64) -> Check<Value> {
@@ -215,62 +206,35 @@ fn capture(
     windows: bool,
 ) -> Check<Value> {
     let info = root.metadata()?;
-    let mut request = json!({
-        "root": [info.dev(), info.ino()],
-        "expectContentSha256": options.expect_content,
-        "expectSnapshotSha256": options.expect_snapshot,
-    });
-    if let Some(manifest) = &options.source_manifest {
-        request["sourceManifest"] = json!(manifest);
-    }
+    let request = archive::workspace::Request {
+        root: (info.dev(), info.ino()),
+        expect_content_sha256: options.expect_content.clone(),
+        expect_snapshot_sha256: options.expect_snapshot.clone(),
+        source_manifest: options.source_manifest.clone(),
+    };
     let source_zip = options.sources.as_ref().map(fs::canonicalize).transpose()?;
     let format = if windows { "zip" } else { "tar" };
     let archive_path = staging.join("workspace.archive");
     let archive = private_file(&archive_path)?;
-    let mut output = Vec::new();
-    archive::direct_workspace::prepare(
+    let evidence = archive::direct_workspace::prepare(
         root,
         staging,
         limit,
         format,
         source_zip.as_deref(),
-        serde_json::to_vec(&request)?.as_slice(),
-        &mut output,
+        request,
     )?;
-    let count = u32::from_be_bytes(
-        output
-            .get(..4)
-            .ok_or("Invalid workspace capture receipt")?
-            .try_into()?,
-    );
-    let mut evidence: Value = serde_json::from_slice(&output[4..])?;
     if evidence["source"]["archive"]["bytes"].as_u64() != Some(archive.metadata()?.len()) {
         return Err("Workspace source archive size differs from its receipt".into());
     }
     archive.set_permissions(fs::Permissions::from_mode(0o400))?;
     archive.sync_all()?;
-    if source_zip.is_some() {
-        let source = evidence["sourceReceipt"]
-            .as_object_mut()
-            .ok_or("Invalid offline source receipt")?;
-        if source
-            .get("manifest")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            != Some(count as usize)
-        {
-            return Err("Offline source receipt differs from captured manifest".into());
-        }
-        source.remove("stagedIdentity");
-    } else if count != 0 {
-        return Err("Unexpected offline source receipt".into());
-    }
     Ok(evidence)
 }
 
 fn plan(
     options: &Arguments,
-    prepared: Value,
+    prepared: workspace_command::Preparation,
     capture: Value,
     input: Option<Value>,
     staging: &Path,
@@ -300,22 +264,27 @@ fn plan(
         workspace["commandInput"] = input.clone();
         job["commandInput"] = json!({"path":staging.join("command.stdin"),"bytes":input["bytes"],"sha256":input["sha256"]});
     }
-    let request = json!({
-        "windows":windows,
-        "argv":options.argv,
-        "paths":prepared["paths"],
-        "environment":prepared["environment"],
-        "toolsRoot":prepared["toolsRoot"],
-        "workspace":"{workspace}",
-        "artifacts":"{artifacts}",
-        "directory":"{work}",
-        "lease":"{lease}",
-        "sourceCommit":source["commit"],
-        "sourceFingerprint":source["contentSha256"],
-        "selectionFile":selection["file"],
-        "selectionSha256":selection["sha256"],
-        "sources":!sources.is_null(),
-    });
+    let text = |value: &Value, name: &str| -> Check<String> {
+        Ok(value[name]
+            .as_str()
+            .ok_or_else(|| format!("Missing workspace capture {name}"))?
+            .to_owned())
+    };
+    let request = workspace_command::Request {
+        windows,
+        argv: options.argv.clone(),
+        environment: prepared.environment,
+        tools_root: prepared.tools_root,
+        workspace: "{workspace}".into(),
+        artifacts: "{artifacts}".into(),
+        directory: "{work}".into(),
+        lease: "{lease}".into(),
+        source_commit: text(source, "commit")?,
+        source_fingerprint: text(source, "contentSha256")?,
+        selection_file: text(selection, "file")?,
+        selection_sha256: text(selection, "sha256")?,
+        sources: !sources.is_null(),
+    };
     job["workspace"] = workspace;
     job["steps"] = json!([workspace_command::native_step(
         request,

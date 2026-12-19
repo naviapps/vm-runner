@@ -1,8 +1,8 @@
 //! Observe process identities using the same host ps format for recovery and diagnosis.
 
 use crate::Check;
-use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use serde::Serialize;
+use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -120,30 +120,6 @@ pub(crate) fn observe(
             require_observation,
         )
     })
-}
-
-#[derive(Deserialize)]
-struct Request {
-    pid: String,
-    require_observation: bool,
-    timeout: Option<f64>,
-}
-
-pub(crate) fn command(input: impl Read, output: impl Write) -> Check<()> {
-    let request: Request = serde_json::from_reader(input)?;
-    let timeout = request
-        .timeout
-        .map(Duration::try_from_secs_f64)
-        .transpose()?;
-    let observation = observe(&request.pid, request.require_observation, timeout)?;
-    serde_json::to_writer(
-        output,
-        &serde_json::json!({
-            "protocol": crate::HOST_ARCHIVE_PROTOCOL,
-            "observation": observation,
-        }),
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

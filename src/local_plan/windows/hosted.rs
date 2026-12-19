@@ -6,9 +6,7 @@ use super::{
 };
 use crate::controller_runtime::hosted::HostedProvider;
 use crate::local_plan::{Job, Provider, VerifiedInput, new_lease};
-use crate::{
-    Check, archive, config, digest::DigestReader, parallels_rpc, receipt, windows_host_policy,
-};
+use crate::{Check, archive, config, digest::DigestReader, receipt, windows_host_policy};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 use std::fs::File;
@@ -154,7 +152,7 @@ impl HostedWindows {
     fn owned_command(&self, job: &mut Job, until: Instant, user: bool) -> Check<Command> {
         let details = self.vm.verify(job, until)?;
         self.vm.require_running(job, &details, until)?;
-        Ok(parallels_rpc::guest_command(
+        Ok(transport::guest_command(
             self.vm.command(),
             &self.vm.vm_id,
             user,

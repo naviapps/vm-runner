@@ -206,30 +206,8 @@ fn utc_now() -> Check<String> {
 }
 
 fn observe_host(config: &Value, repository: &str, run_id: i64, attempt: i64) -> Value {
-    let host: Map<_, _> = ["state", "prlctl", "tart_home", "tart", "tart_volume_uuid"]
-        .into_iter()
-        .filter_map(|key| {
-            config["host"]
-                .get(key)
-                .cloned()
-                .map(|value| (key.into(), value))
-        })
-        .collect();
-    let request = json!({
-        "host": host, "repository": repository, "run_id": run_id, "attempt": attempt,
-        "maximum_jobs": 4096, "maximum_bytes": 1024 * 1024,
-    });
-    let observe = || -> Check<Value> {
-        let mut output = Vec::new();
-        let input = serde_json::to_vec(&request)?;
-        state_inventory::observe(input.as_slice(), &mut output)?;
-        let body: Value = serde_json::from_slice(&output)?;
-        if body["protocol"] != crate::HOST_ARCHIVE_PROTOCOL {
-            return Err("Incompatible host observation protocol".into());
-        }
-        Ok(body["report"].clone())
-    };
-    observe().unwrap_or_else(|_| json!({"status":"unknown","target_receipts":[],"active":[]}))
+    state_inventory::observe(&config["host"], repository, run_id, attempt)
+        .unwrap_or_else(|_| json!({"status":"unknown","target_receipts":[],"active":[]}))
 }
 
 fn diagnose(

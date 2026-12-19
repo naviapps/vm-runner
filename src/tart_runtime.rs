@@ -1,14 +1,11 @@
 //! Admit Tart clones and execute owned Tart commands without an intermediate supervisor.
 
 use crate::{Check, host_command, process_identity, receipt, tart_host};
-use rustix::io::{FdFlags, fcntl_setfd};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::os::fd::FromRawFd;
-use std::os::unix::process::CommandExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -166,12 +163,6 @@ impl Context {
                 .as_deref()
                 .ok_or_else(|| "Missing Tart clone source".into())
         }
-    }
-
-    pub(crate) fn prepare_clone(&self) -> Check<Value> {
-        self.prepare_clone_with(|command, arguments, operation| {
-            host_command::run(command, arguments, None, operation, 120)
-        })
     }
 
     pub(crate) fn prepare_clone_with(
@@ -364,66 +355,6 @@ impl Context {
             _ => return Err("Invalid owned Tart operation".into()),
         }
         Ok(())
-    }
-}
-
-fn launch(context: Context, arguments: Vec<OsString>) -> Check<()> {
-    let mut command = context.tart()?;
-    context.guard(&arguments)?;
-    // Preserve the caller's actual child PID, signals, status, and binary stdio.
-    // The command replaces this admission process rather than leaving a supervisor behind.
-    Err(command.args(arguments).exec().into())
-}
-
-pub(crate) fn command(mut arguments: impl Iterator<Item = OsString>) -> Check<()> {
-    let action = arguments.next().ok_or("Expected Tart runtime operation")?;
-    match action.to_str() {
-        Some("prepare-clone" | "prepare-start") => {
-            if arguments.next().is_some() {
-                return Err("Tart preparation takes JSON on stdin".into());
-            }
-            let context: Context = serde_json::from_reader(io::stdin().lock())?;
-            let result = if action == "prepare-clone" {
-                context.prepare_clone()?
-            } else {
-                context.prepare_start()?
-            };
-            serde_json::to_writer(io::stdout().lock(), &result)?;
-            Ok(())
-        }
-        Some("launch") => {
-            let descriptor = arguments
-                .next()
-                .ok_or("Missing Tart admission error descriptor")?;
-            let descriptor = descriptor
-                .to_str()
-                .ok_or("Invalid Tart admission error descriptor")?
-                .parse::<i32>()?;
-            if descriptor < 3 || unsafe { libc::fcntl(descriptor, libc::F_GETFD) } < 0 {
-                return Err("Invalid Tart admission error descriptor".into());
-            }
-            // The caller supplies a unique inherited pipe writer. Set CLOEXEC so successful
-            // direct Tart execution closes the pipe and cannot pass it to the guest.
-            let mut errors = unsafe { File::from_raw_fd(descriptor) };
-            fcntl_setfd(&errors, FdFlags::CLOEXEC)?;
-            let result = (|| -> Check<()> {
-                let metadata = arguments.next().ok_or("Missing Tart operation context")?;
-                let context = serde_json::from_str(
-                    metadata.to_str().ok_or("Invalid Tart operation context")?,
-                )?;
-                launch(context, arguments.collect())
-            })();
-            if let Err(error) = &result {
-                let message = error.to_string();
-                let end = (0..=message.len().min(2048))
-                    .rev()
-                    .find(|&index| message.is_char_boundary(index))
-                    .unwrap();
-                errors.write_all(&message.as_bytes()[..end])?;
-            }
-            result
-        }
-        _ => Err("Invalid Tart runtime operation".into()),
     }
 }
 

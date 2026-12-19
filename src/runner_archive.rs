@@ -5,9 +5,8 @@ use crate::digest::DigestReader;
 use crate::{Check, receipt};
 use rustix::fs::{AtFlags, FileType, Stat, fstat, renameat, statat};
 use rustix::process::geteuid;
-use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Seek, Write};
+use std::io::{self, Seek};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -282,41 +281,13 @@ fn download(file: &File, url: &str, cancelled: &impl Fn() -> bool) -> Check<()> 
     }
 }
 
-pub(crate) fn command(arguments: impl Iterator<Item = OsString>) -> Check<()> {
-    let arguments: Vec<_> = arguments.collect();
-    let mut file = File::from(rustix::io::dup(io::stdin())?);
-    fn sha(value: &OsStr) -> Check<&str> {
-        value
-            .to_str()
-            .filter(|digest| receipt::lower_hex(digest, &[64]))
-            .ok_or_else(|| "Expected a lowercase runner archive SHA-256".into())
-    }
-    let result = match arguments.as_slice() {
-        [operation] if operation == "version" => serde_json::to_value(version(&file)?)?,
-        [operation, digest] if operation == "verify" => {
-            serde_json::to_value(verify(&mut file, sha(digest)?)?)?
-        }
-        [operation, digest, staged, destination] if operation == "publish" => {
-            serde_json::to_value(publish(
-                &mut file,
-                sha(digest)?,
-                Path::new(staged),
-                Path::new(destination),
-            )?)?
-        }
-        _ => return Err("Expected a runner archive version, verification, or publication".into()),
-    };
-    writeln!(io::stdout().lock(), "{result}")?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::digest::hex_digest;
     use sha2::{Digest, Sha256};
     use std::fs;
-    use std::io::Read;
+    use std::io::{Read, Write};
 
     const URL: &str = "https://github.com/actions/runner/releases/download/v1/fixture.tar.gz";
 

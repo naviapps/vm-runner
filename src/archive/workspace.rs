@@ -42,13 +42,11 @@ pub(super) enum GitFormat {
     Sha256,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Request {
-    root: (u64, u64),
-    expect_content_sha256: Option<String>,
-    expect_snapshot_sha256: Option<String>,
-    source_manifest: Option<String>,
+pub(crate) struct Request {
+    pub root: (u64, u64),
+    pub expect_content_sha256: Option<String>,
+    pub expect_snapshot_sha256: Option<String>,
+    pub source_manifest: Option<String>,
 }
 
 struct Observation {
@@ -186,16 +184,6 @@ fn write_file(
         return Err("Source archive file contents changed".into());
     }
     Ok(())
-}
-
-fn read_request(input: impl Read) -> Result<Request> {
-    const REQUEST_LIMIT: u64 = 64 * 1024;
-    let mut bytes = Vec::new();
-    input.take(REQUEST_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > REQUEST_LIMIT {
-        return Err("Workspace capture request exceeds size limit".into());
-    }
-    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn git_blob<D: Digest>(mut input: impl Read, size: u64) -> io::Result<String> {
@@ -661,12 +649,6 @@ pub(crate) fn snapshot(source: &Path, limit: u64) -> Result<Value> {
     snapshot_at(&source, &root, (metadata.dev(), metadata.ino()), limit)
 }
 
-pub(crate) fn snapshot_requested(source: &Path, input: impl Read, limit: u64) -> Result<Value> {
-    let request = read_request(input)?;
-    let root = checked_root(source, request.root)?;
-    snapshot_at(source, &root, request.root, limit)
-}
-
 fn snapshot_at(source: &Path, root: &File, identity: (u64, u64), limit: u64) -> Result<Value> {
     let observation = capture(source, root, identity, limit)?;
     let confirmation = observe(source, root, identity, &observation.boundary, limit, None)?;
@@ -680,7 +662,7 @@ fn snapshot_at(source: &Path, root: &File, identity: (u64, u64), limit: u64) -> 
 
 pub(crate) fn prepare(
     source: &Path,
-    input: impl Read,
+    request: Request,
     output: impl Write,
     limit: u64,
     format: &str,
@@ -690,7 +672,6 @@ pub(crate) fn prepare(
         "zip" => Kind::Zip,
         _ => return Err("Invalid workspace archive format".into()),
     };
-    let request = read_request(input)?;
     if let Some(manifest) = request.source_manifest.as_deref() {
         reject_private_name(manifest)?;
     }

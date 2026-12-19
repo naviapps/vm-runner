@@ -4,7 +4,6 @@ use crate::Check;
 use crate::config::repository_policy;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
 
 const DEFAULT_RUNNER_LABEL: &str = "vm-runner";
 const DEFAULT_RUN_LABEL_PREFIX: &str = "vm-runner-run";
@@ -200,17 +199,6 @@ pub(crate) fn match_profile<'a>(
     Ok(None)
 }
 
-fn match_profiles(config: &Value, candidates: &[Value]) -> Check<Value> {
-    let mut profiles = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let [repository, run, job] = list(candidate)? else {
-            return Err(INVALID.into());
-        };
-        profiles.push(match_profile(config, string(repository)?, run, job)?);
-    }
-    Ok(json!(profiles))
-}
-
 fn ordered_jobs(jobs: &Value) -> Check<Vec<&Value>> {
     let mut ordered = list(jobs)?
         .iter()
@@ -380,35 +368,6 @@ pub(crate) fn diagnose(snapshot: &Value) -> Check<Value> {
         "jobs_changed": jobs_changed, "jobs": reports, "job_scan": {"first": job_scan, "last": final_job_scan},
         "indexes": indexes, "finding": finding}),
     )
-}
-
-pub(crate) fn command(operation: &str, input: impl Read, mut output: impl Write) -> Check<()> {
-    let request: Value = serde_json::from_reader(input)?;
-    let expected_id = request.get("expected_id").filter(|value| !value.is_null());
-    let result = match operation {
-        "run-scope" => json!(run_scope_reason(
-            &request["run"],
-            &request["identity"],
-            expected_id
-        )?),
-        "job-reason" => json!(queued_job_reason(
-            &request["run"],
-            &request["job"],
-            expected_id
-        )?),
-        "verify-repository" => json!(repository_matches(
-            string(&request["repository"])?,
-            &request["expected"],
-            &request["actual"]
-        )?),
-        "select-runs" => json!(select_runs(&request["identity"], list(&request["runs"])?)?),
-        "select-jobs" => json!(select_jobs(&request["run"], list(&request["jobs"])?)?),
-        "match-profiles" => match_profiles(&request["config"], list(&request["candidates"])?)?,
-        "diagnose" => diagnose(&request)?,
-        _ => return Err("Unknown GitHub queue policy operation".into()),
-    };
-    writeln!(output, "{result}")?;
-    Ok(())
 }
 
 #[cfg(test)]

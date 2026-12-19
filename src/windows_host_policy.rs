@@ -1,8 +1,7 @@
 //! Validate Windows guest observations without issuing VM or guest commands.
 
 use crate::Check;
-use serde_json::{Map, Value, json};
-use std::io::{Read, Write};
+use serde_json::{Value, json};
 
 const OWNER_FIELDS: [&str; 2] = ["nonce", "sourceSHA256"];
 const PROCESS_FIELDS: [&str; 2] = ["supervisor", "runner"];
@@ -163,87 +162,4 @@ pub(crate) fn baseline_snapshot(value: &Value) -> Check<Value> {
         return Err(invalid.into());
     }
     Ok(snapshot.clone())
-}
-
-fn publication_name(value: &Value) -> Check<()> {
-    let invalid = "Explicit bounded baseline name and description are required";
-    if !value["name"]
-        .as_str()
-        .is_some_and(|name| (1..=128).contains(&name.chars().count()) && !name.contains('\0'))
-        || !value["description"].as_str().is_some_and(|description| {
-            description.chars().count() <= 1024 && !description.contains('\0')
-        })
-    {
-        return Err(invalid.into());
-    }
-    Ok(())
-}
-
-fn snapshot_name_exists(value: &Value) -> Check<bool> {
-    let snapshots = value["snapshots"]
-        .as_object()
-        .ok_or("Invalid Windows snapshot inventory")?;
-    let name = value["name"]
-        .as_str()
-        .ok_or("Invalid Windows baseline publication name")?;
-    let mut exists = false;
-    for snapshot in snapshots.values() {
-        let item_name = snapshot["name"]
-            .as_str()
-            .ok_or("Invalid Windows snapshot inventory")?;
-        exists |= item_name == name;
-    }
-    Ok(exists)
-}
-
-fn published_snapshot(value: &Value) -> Check<Value> {
-    let inventory = |field: &str| -> Check<&Map<String, Value>> {
-        value[field]
-            .as_object()
-            .ok_or("Invalid Windows snapshot inventory".into())
-    };
-    let before = inventory("before")?;
-    let after = inventory("after")?;
-    let mut added = after.iter().filter(|(key, _)| !before.contains_key(*key));
-    let unknown = "Unknown snapshot outcome; inspect the recorded publication attempt";
-    let (baseline, snapshot) = added.next().ok_or(unknown)?;
-    if added.next().is_some() {
-        return Err(unknown.into());
-    }
-    let valid_baseline = baseline
-        .strip_prefix('{')
-        .and_then(|id| id.strip_suffix('}'))
-        .is_some_and(|id| {
-            id.len() == 36
-                && id
-                    .bytes()
-                    .all(|byte| matches!(byte, b'a'..=b'f' | b'0'..=b'9' | b'-'))
-        });
-    if !valid_baseline || snapshot["name"] != value["name"] || snapshot["state"] != "poweroff" {
-        return Err("Published baseline identity or stopped state differs".into());
-    }
-    Ok(json!(baseline))
-}
-
-pub(crate) fn command(input: impl Read, output: impl Write) -> Check<()> {
-    let (operation, value): (String, Value) =
-        serde_json::from_reader(input).map_err(|_| "Invalid Windows host policy request")?;
-    let result = match operation.as_str() {
-        "runner-state" => runner_state(&value)?,
-        "sharing-policy" => {
-            sharing_policy(&value)?;
-            Value::Null
-        }
-        "guest-mismatch" => json!(guest_mismatch(&value)),
-        "baseline-snapshot" => baseline_snapshot(&value)?,
-        "publication-name" => {
-            publication_name(&value)?;
-            Value::Null
-        }
-        "snapshot-name-exists" => json!(snapshot_name_exists(&value)?),
-        "published-snapshot" => published_snapshot(&value)?,
-        _ => return Err("Unknown Windows host policy command".into()),
-    };
-    serde_json::to_writer(output, &result)?;
-    Ok(())
 }

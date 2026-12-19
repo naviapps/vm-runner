@@ -1,18 +1,15 @@
 //! Acquire durable host leases and checkpoint the controller's private receipts.
 
-use crate::{Check, HOST_ARCHIVE_PROTOCOL, archive::open_directory};
-use rustix::fd::AsFd;
+use crate::{Check, archive::open_directory};
 use rustix::fs::{
     AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat, fchmod, flock, fstat,
     openat, renameat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use rustix::process::getuid;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{DirBuilder, File};
-use std::io::{self, IoSlice, Read};
-use std::mem::MaybeUninit;
+use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
@@ -76,29 +73,6 @@ pub(crate) fn acquire(directory: &Path, name: &OsStr) -> Check<File> {
         return Err("Host execution lease file changed while acquiring it".into());
     }
     Ok(lock)
-}
-
-fn send_lease(lock: &File) -> Check<()> {
-    // SCM_RIGHTS transfers this same open file description. The flock remains
-    // held until the caller closes its received descriptor, even after
-    // this companion process exits. No background holder can fail independently.
-    let descriptors = [lock.as_fd()];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut buffer = SendAncillaryBuffer::new(&mut space);
-    if !buffer.push(SendAncillaryMessage::ScmRights(&descriptors)) {
-        return Err("Could not transfer acquired execution lease".into());
-    }
-    let protocol = HOST_ARCHIVE_PROTOCOL.as_bytes();
-    let sent = sendmsg(
-        io::stdin(),
-        &[IoSlice::new(protocol)],
-        &mut buffer,
-        SendFlags::empty(),
-    )?;
-    if sent != protocol.len() {
-        return Err("Could not transfer acquired execution lease".into());
-    }
-    Ok(())
 }
 
 fn directory_and_name(path: &Path) -> Check<(&Path, &OsStr)> {
@@ -191,24 +165,6 @@ pub(crate) fn sync_parents(path: &Path) -> Check<()> {
         .sync_all()?;
     }
     Ok(())
-}
-
-pub(crate) fn command(arguments: impl Iterator<Item = OsString>) -> Check<()> {
-    let arguments: Vec<_> = arguments.collect();
-    let [protocol, operation, path, trailing @ ..] = arguments.as_slice() else {
-        return Err("Expected host state operation and path".into());
-    };
-    if protocol != HOST_ARCHIVE_PROTOCOL {
-        return Err("Incompatible host state protocol".into());
-    }
-    let path = Path::new(path);
-    match (operation.to_str(), trailing) {
-        (Some("lease"), [name]) => send_lease(&acquire(path, name)?),
-        (Some("write"), []) => write_document(path, io::stdin().lock(), File::sync_all),
-        (Some("finish-local"), []) => finish_local(path),
-        (Some("sync-parents"), []) => sync_parents(path),
-        _ => Err("Unexpected host state operation".into()),
-    }
 }
 
 #[cfg(test)]

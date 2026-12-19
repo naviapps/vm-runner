@@ -14,6 +14,36 @@ const MAXIMUM_STDOUT: u64 = 16 * 1024 * 1024;
 const MAXIMUM_STDERR: u64 = 16 * 1024;
 const INTERVAL: Duration = Duration::from_millis(20);
 
+const BOOTSTRAP: &str = concat!(
+    "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);",
+    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);",
+    "$ProgressPreference='SilentlyContinue';$ErrorActionPreference='Stop';",
+    "$s=[Console]::In.ReadLine();",
+    "& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s))))"
+);
+
+pub(super) fn guest_command(mut command: Command, vm_id: &str, user: bool) -> Command {
+    let encoded = STANDARD.encode(
+        BOOTSTRAP
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    command.args(["exec", vm_id]);
+    if user {
+        command.arg("--current-user");
+    }
+    command.args([
+        "powershell.exe",
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        &encoded,
+    ]);
+    command
+}
+
 #[derive(Debug)]
 pub(super) enum Failure {
     Exit { code: i32, stderr: Vec<u8> },

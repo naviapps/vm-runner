@@ -421,47 +421,6 @@ fn append_timing(
     Ok(())
 }
 
-/// Register only a rechecked queued job. Persist registration intent before the
-/// irreversible JIT mutation, and its returned runner ID before releasing the
-/// encoded configuration to the launch owner. The secret never enters a receipt.
-pub(crate) fn register(
-    client: &Client<'_>,
-    config: &Value,
-    run: &Value,
-    job: &Value,
-    name: &str,
-    work_folder: &str,
-    cancel: &AtomicBool,
-) -> Result<Value> {
-    if !valid_job_name(name) || work_folder.is_empty() || work_folder.contains('\0') {
-        return Err(Failure::runtime(INVALID));
-    }
-    let state = Path::new(text(&config["host"]["state"], INVALID)?);
-    let (path, mut receipt) = convert(state_inventory::unfinished_actions(state))?
-        .into_iter()
-        .find(|(path, receipt)| {
-            receipt["name"] == name
-                && path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(|name| name.to_str())
-                    == Some(name)
-        })
-        .ok_or_else(|| Failure::runtime("No exact active controller receipt"))?;
-    let secret = register_existing(
-        client,
-        config,
-        run,
-        job,
-        name,
-        work_folder,
-        &path,
-        &mut receipt,
-        cancel,
-    )?;
-    Ok(json!({"receipt":receipt,"encodedJitConfig":secret}))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn register_existing(
     client: &Client<'_>,
@@ -556,48 +515,6 @@ fn register_existing(
             Failure::runtime("GitHub registration did not return a JIT configuration")
         })?;
     Ok(secret)
-}
-
-pub(crate) fn operation(
-    operation: &str,
-    client: &Client<'_>,
-    request: &Value,
-    cancel: &AtomicBool,
-) -> Result<Value> {
-    match operation {
-        "controller-cancel" => {
-            cancel_owned_job(
-                client,
-                &request["receipt"],
-                request["guest_stopped"] == true,
-                cancel,
-            )?;
-            Ok(Value::Null)
-        }
-        "controller-candidates" => Ok(json!(candidates(client, &request["config"])?)),
-        "controller-terminal-recovery" => Ok(json!(recovery_evidence(
-            client,
-            &request["config"],
-            &request["expected"],
-            &request["receipt"],
-            Path::new(text(&request["directory"], INVALID)?),
-            cancel
-        )?)),
-        "controller-recovery-inventory" => Ok(json!(recovery_inventory(Path::new(text(
-            &request["directory"],
-            INVALID
-        )?))?)),
-        "controller-register" => register(
-            client,
-            &request["config"],
-            &request["run"],
-            &request["job"],
-            text(&request["name"], INVALID)?,
-            text(&request["work_folder"], INVALID)?,
-            cancel,
-        ),
-        _ => Err(Failure::runtime("Unknown hosted controller operation")),
-    }
 }
 
 #[cfg(test)]

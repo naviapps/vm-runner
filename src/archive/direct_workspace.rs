@@ -1,12 +1,12 @@
 //! Freeze a direct workspace and its offline dependency archive together.
 
-use super::{Result, open_directory, staged_identity, stat_identity};
+use super::{Result, open_directory, stat_identity};
 use super::{sources, workspace};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 use rustix::process::geteuid;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::BufWriter;
 use std::path::Path;
 
 const CHANGED: &str = "Captured workspace archive changed during preparation";
@@ -27,9 +27,8 @@ pub(crate) fn prepare(
     limit: u64,
     format: &str,
     source_zip: Option<&Path>,
-    request: impl Read,
-    mut output: impl Write,
-) -> Result<()> {
+    request: workspace::Request,
+) -> Result<Value> {
     let directory = open_directory(staging)?;
     let original_directory = private_directory(&directory)?;
     let archive = File::from(openat(
@@ -67,28 +66,22 @@ pub(crate) fn prepare(
     };
     check()?;
     let source_receipt = match source_zip {
-        Some(zip) => Some(sources::verify_offline(
-            zip,
-            &staging.join(SOURCES),
-            limit,
-            sources::OfflinePins::Input(pins.as_slice()),
-            &mut output,
-        )?),
-        None if pins.is_empty() => {
-            output.write_all(&0u32.to_be_bytes())?;
-            None
+        Some(zip) => {
+            let mut receipt = sources::verify_offline(
+                zip,
+                &staging.join(SOURCES),
+                limit,
+                sources::OfflinePins::Input(pins.as_slice()),
+            )?;
+            receipt
+                .as_object_mut()
+                .ok_or("Invalid offline source receipt")?
+                .remove("stagedIdentity");
+            Some(receipt)
         }
+        None if pins.is_empty() => None,
         None => return Err("Workspace source manifest requires an offline source archive".into()),
     };
     check()?;
-    serde_json::to_writer(
-        &mut output,
-        &json!({
-            "source": source,
-            "archiveIdentity": staged_identity(&captured)?,
-            "sourceReceipt": source_receipt,
-        }),
-    )?;
-    output.flush()?;
-    Ok(())
+    Ok(json!({"source":source,"sourceReceipt":source_receipt}))
 }

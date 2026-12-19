@@ -13,7 +13,6 @@ mod github_runtime;
 mod host_command;
 mod local_plan;
 mod local_workspace;
-mod parallels_rpc;
 mod process_identity;
 mod receipt;
 mod runner_archive;
@@ -253,61 +252,7 @@ fn run_receipt(arguments: impl ExactSizeIterator<Item = OsString>) -> Check<()> 
             }
             return cli_policy::load(io::stdin().lock(), io::stdout().lock());
         }
-        Some("--config-policy-v1") => {
-            if arguments.len() != 1 {
-                return Err("--config-policy-v1 takes no arguments".into());
-            }
-            let request = serde_json::from_reader(io::stdin().lock())?;
-            let response = config::command(request)?;
-            serde_json::to_writer(io::stdout().lock(), &response)?;
-            return Ok(());
-        }
         Some("--tart-host-v1") => return tart_host::command(arguments.skip(1)),
-        Some("--tart-runtime-v1") => return tart_runtime::command(arguments.skip(1)),
-        Some("--state-journal-v1") => return state_journal::command(arguments.skip(1)),
-        Some("--parallels-rpc-v1") => {
-            arguments.next();
-            let fd = arguments
-                .next()
-                .and_then(|argument| argument.into_string().ok())
-                .filter(|argument| {
-                    !argument.is_empty() && argument.bytes().all(|byte| byte.is_ascii_digit())
-                })
-                .and_then(|argument| argument.parse::<i32>().ok())
-                .filter(|fd| *fd > 2)
-                .ok_or("Expected Parallels RPC status descriptor")?;
-            if arguments.next().is_some() {
-                return Err("Unexpected Parallels RPC argument".into());
-            }
-            return parallels_rpc::command(fd);
-        }
-        Some("--runner-archive-v1") => return runner_archive::command(arguments.skip(1)),
-        Some("--windows-host-policy-v1") => {
-            if arguments.len() != 1 {
-                return Err("--windows-host-policy-v1 takes a JSON request on stdin".into());
-            }
-            return windows_host_policy::command(io::stdin().lock(), io::stdout().lock());
-        }
-        Some("--github-runtime-v1") => {
-            if arguments.len() != 1 {
-                return Err("--github-runtime-v1 takes JSON on stdin".into());
-            }
-            return github_runtime::command(io::stdin().lock(), io::stdout().lock());
-        }
-        Some("--github-policy-v1") => {
-            arguments.next();
-            let operation = arguments.next().ok_or("Expected GitHub policy operation")?;
-            if arguments.next().is_some() {
-                return Err("Unexpected GitHub policy argument".into());
-            }
-            return github_policy::command(
-                operation
-                    .to_str()
-                    .ok_or("Expected GitHub policy operation")?,
-                io::stdin().lock(),
-                io::stdout().lock(),
-            );
-        }
         Some("prepare-local-sources") => {
             return archive::sources::local::command(arguments.skip(1), io::stdout().lock());
         }
@@ -327,18 +272,6 @@ fn run_receipt(arguments: impl ExactSizeIterator<Item = OsString>) -> Check<()> 
                 manifest.to_str().ok_or("Source manifest must be UTF-8")?,
             );
         }
-        Some("--workspace-execution-plan-v1") => {
-            if arguments.len() != 1 {
-                return Err("--workspace-execution-plan-v1 takes a JSON request on stdin".into());
-            }
-            return workspace_command::command(io::stdin().lock(), io::stdout().lock());
-        }
-        Some("--workspace-preflight-v1") => {
-            if arguments.len() != 1 {
-                return Err("--workspace-preflight-v1 takes a JSON request on stdin".into());
-            }
-            return workspace_command::validate(io::stdin().lock(), io::stdout().lock());
-        }
         Some("snapshot-workspace") => {
             if let Some((source, limit)) = snapshot_arguments(arguments.skip(1))? {
                 let snapshot = archive::workspace::snapshot(&source, limit)?;
@@ -350,30 +283,6 @@ fn run_receipt(arguments: impl ExactSizeIterator<Item = OsString>) -> Check<()> 
                 println!("{SNAPSHOT_USAGE}");
             }
             return Ok(());
-        }
-        Some("--process-identity-v1") => {
-            if arguments.len() != 1 {
-                return Err("--process-identity-v1 takes a JSON request on stdin".into());
-            }
-            return process_identity::command(io::stdin().lock(), io::stdout().lock());
-        }
-        Some("--observe-host-v1") => {
-            if arguments.len() != 1 {
-                return Err("--observe-host-v1 takes a JSON request on stdin".into());
-            }
-            return state_inventory::observe(io::stdin().lock(), io::stdout().lock());
-        }
-        Some("--read-job-inventory-v1") => {
-            arguments.next();
-            let mut output = BufWriter::new(io::stdout().lock());
-            if arguments
-                .next_if(|argument| argument == "--protocol")
-                .is_some()
-            {
-                writeln!(output, "{HOST_ARCHIVE_PROTOCOL}")?;
-                output.flush()?;
-            }
-            return state_inventory::command(arguments, io::stdin().lock(), output);
         }
         Some("capture-gzip") => {
             let args: Vec<_> = arguments.skip(1).collect();
@@ -549,57 +458,6 @@ fn run_receipt(arguments: impl ExactSizeIterator<Item = OsString>) -> Check<()> 
                 workspace_limit(limit)?,
             )?;
             writeln!(io::stdout().lock(), "{}", serde_json::json!(artifact))?;
-            return Ok(());
-        }
-        Some("--snapshot-workspace-v3") => {
-            let args: Vec<_> = arguments.skip(1).collect();
-            let [source, limit] = args.as_slice() else {
-                return Err("--snapshot-workspace-v3 requires SOURCE MAXIMUM_BYTES".into());
-            };
-            let captured = archive::workspace::snapshot_requested(
-                Path::new(source),
-                io::stdin().lock(),
-                workspace_limit(limit)?,
-            )?;
-            let mut output = BufWriter::new(io::stdout().lock());
-            serde_json::to_writer(&mut output, &captured)?;
-            output.flush()?;
-            return Ok(());
-        }
-        Some("--prepare-direct-workspace-v1") => {
-            let args: Vec<_> = arguments.skip(1).collect();
-            let [root, staging, limit, format, source_zip @ ..] = args.as_slice() else {
-                return Err("--prepare-direct-workspace-v1 requires ROOT STAGING MAXIMUM_BYTES FORMAT [SOURCE_ZIP]".into());
-            };
-            if source_zip.len() > 1 {
-                return Err("Unexpected direct workspace argument".into());
-            }
-            return archive::direct_workspace::prepare(
-                Path::new(root),
-                Path::new(staging),
-                workspace_limit(limit)?,
-                format.to_str().ok_or("Invalid workspace archive format")?,
-                source_zip.first().map(Path::new),
-                io::stdin().lock(),
-                BufWriter::new(io::stdout().lock()),
-            );
-        }
-        Some("--prepare-workspace-v4") => {
-            let args: Vec<_> = arguments.skip(1).collect();
-            let [source, limit, format] = args.as_slice() else {
-                return Err("--prepare-workspace-v4 requires SOURCE MAXIMUM_BYTES tar|zip".into());
-            };
-            let (receipt, pins) = archive::workspace::prepare(
-                Path::new(source),
-                io::stdin().lock(),
-                BufWriter::new(io::stdout().lock()),
-                workspace_limit(limit)?,
-                format.to_str().ok_or("Invalid workspace archive format")?,
-            )?;
-            let mut metadata = io::stderr().lock();
-            // The receipt is one JSON line. The optional pins retain their original encoding.
-            writeln!(metadata, "{receipt}")?;
-            metadata.write_all(&pins)?;
             return Ok(());
         }
         Some("--capture-file-v1") => {
@@ -813,8 +671,12 @@ fn run_receipt(arguments: impl ExactSizeIterator<Item = OsString>) -> Check<()> 
                 Path::new(staged),
                 limit,
                 pins,
-                &mut output,
             )?;
+            let count = receipt["manifest"]
+                .as_array()
+                .ok_or("Invalid offline source receipt")?
+                .len();
+            output.write_all(&u32::try_from(count)?.to_be_bytes())?;
             serde_json::to_writer(&mut output, &receipt)?;
             output.flush()?;
             return Ok(());
@@ -969,39 +831,6 @@ fn run_receipt(arguments: impl ExactSizeIterator<Item = OsString>) -> Check<()> 
             return archive::sources::guest::batch::prepare(
                 Path::new(workspace),
                 io::stdin().lock(),
-            );
-        }
-        Some("--write-hosted-source-zip-v2") => {
-            use archive::sources::ActionsArchive;
-
-            let args: Vec<_> = arguments.skip(1).collect();
-            let [path, limit, pin_size, target, gh, upload @ ..] = args.as_slice() else {
-                return Err("Expected ARCHIVE MAXIMUM_BYTES PIN_BYTES DESTINATION GH_EXECUTABLE [UPLOAD_NAME] for the hosted source ZIP writer".into());
-            };
-            let upload = match upload {
-                [] => None,
-                [name] => Some(name.as_os_str()),
-                _ => return Err("Expected a single Windows source upload filename".into()),
-            };
-            let limit = limit
-                .to_str()
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or("Invalid source ZIP size limit")?;
-            let pin_size = pin_size
-                .to_str()
-                .and_then(|value| value.parse::<usize>().ok())
-                .ok_or("Source manifest response must be a bounded file")?;
-            return archive::sources::write_actions(
-                Path::new(path),
-                limit,
-                pin_size,
-                ActionsArchive {
-                    destination: Path::new(target),
-                    upload,
-                },
-                gh,
-                io::stdin().lock(),
-                BufWriter::new(io::stdout().lock()),
             );
         }
         _ => {}

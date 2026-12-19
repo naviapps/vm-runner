@@ -8,7 +8,7 @@ mod transfer;
 mod transport;
 
 use super::{Collection, GuestCommand, GuestPaths, Job, Provider, VerifiedInput};
-use crate::{Check, archive, config, parallels_rpc, process_identity, windows_host_policy};
+use crate::{Check, archive, config, process_identity, windows_host_policy};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -343,7 +343,7 @@ impl Windows {
         if running {
             self.require_running(job, &details, until)?;
         }
-        let command = parallels_rpc::guest_command(self.command(), &self.vm_id, true);
+        let command = transport::guest_command(self.command(), &self.vm_id, true);
         let frame = transport::frame(script, payload);
         Ok(transport::run(
             command,

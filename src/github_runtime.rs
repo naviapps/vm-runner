@@ -1,8 +1,8 @@
 //! Host-only GitHub CLI transport and complete queue observations.
 
-use crate::{Check, HOST_ARCHIVE_PROTOCOL, config::repository_policy, github_policy};
+use crate::{Check, config::repository_policy, github_policy};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -16,7 +16,6 @@ const PAGE_SIZE: usize = 100;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const INVALID: &str = "Invalid GitHub API snapshot";
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) type Result<T> = std::result::Result<T, Failure>;
 
@@ -90,10 +89,6 @@ impl Failure {
     }
 }
 
-fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value[key].as_str().ok_or_else(|| Failure::runtime(INVALID))
-}
-
 fn integer(value: &Value) -> Result<i64> {
     value.as_i64().ok_or_else(|| Failure::runtime(INVALID))
 }
@@ -105,28 +100,7 @@ pub(crate) fn convert<T>(value: Check<T>) -> Result<T> {
 }
 
 fn cancelled(cancel: &AtomicBool) -> bool {
-    cancel.load(Ordering::Relaxed)
-        || INTERRUPTED.load(Ordering::Relaxed)
-        || crate::local_plan::cancelled()
-}
-
-extern "C" fn interrupted(_: libc::c_int) {
-    INTERRUPTED.store(true, Ordering::Relaxed);
-}
-
-fn install_signal_handlers() -> Check<()> {
-    INTERRUPTED.store(false, Ordering::Relaxed);
-    // The helper owns its child process groups and reaps them before exiting.
-    // The handler only sets a lock-free flag; workers observe it at each wait.
-    unsafe {
-        for signal in [libc::SIGTERM, libc::SIGINT] {
-            if libc::signal(signal, interrupted as *const () as libc::sighandler_t) == libc::SIG_ERR
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
-        }
-    }
-    Ok(())
+    cancel.load(Ordering::Relaxed) || crate::local_plan::cancelled()
 }
 
 pub(crate) fn wait_delay(duration: Duration, cancel: &AtomicBool) -> Result<()> {
@@ -523,7 +497,7 @@ impl<'a> Client<'a> {
                     Err(error) => retain_failure(&mut failure, error),
                 }
             }
-            if INTERRUPTED.load(Ordering::Relaxed) {
+            if crate::local_plan::cancelled() {
                 return Err(Failure::Cancelled);
             }
             if let Some(error) = failure {
@@ -643,47 +617,6 @@ pub(crate) fn query_value(value: &str) -> String {
         }
     }
     encoded
-}
-
-fn operation(request: &Value, batches: &mut Vec<Value>) -> Result<Value> {
-    let client = Client::new(field(request, "executable")?);
-    let cancel = &AtomicBool::new(false);
-    let result = match field(request, "operation")? {
-        "request" => client.request(field(request, "endpoint")?, field(request, "method")?, request.get("body").filter(|body| !body.is_null()), request["missing_ok"] == true, cancel)?,
-        "pages" => {
-            let limit = request["limit"].as_u64().and_then(|limit| usize::try_from(limit).ok()).ok_or_else(|| Failure::runtime(INVALID))?;
-            client.page_batches(field(request, "endpoint")?, field(request, "key")?, request["queue_discovery"] == true, limit, cancel, batches)?;
-            Value::Null
-        }
-        "verify_repository" => { client.verify_repository(field(request, "repository")?, &request["expected"], cancel)?; Value::Null }
-        "queued" => json!(client.queued(&request["config"])?),
-        "jit" => client.request(&format!("repos/{}/actions/runners/generate-jitconfig", field(request, "repository")?), "POST", Some(&json!({"name": request["name"], "runner_group_id": 1, "labels": request["labels"], "work_folder": request["work_folder"]})), false, cancel)?,
-        "remove" => {
-            let runner_id = request.get("runner_id").filter(|id| !id.is_null()).map(integer).transpose()?;
-            client.remove(field(request, "repository")?, field(request, "name")?, runner_id, cancel)?;
-            Value::Null
-        }
-        operation if operation.starts_with("controller-") => crate::controller_runtime::operation(operation, &client, request, cancel)?,
-        _ => return Err(Failure::runtime("Unknown GitHub runtime operation")),
-    };
-    Ok(result)
-}
-
-pub(crate) fn command(input: impl Read, mut output: impl Write) -> Check<()> {
-    install_signal_handlers()?;
-    let request: Value =
-        serde_json::from_reader(input).map_err(|_| "Invalid GitHub runtime request")?;
-    if request["protocol"] != HOST_ARCHIVE_PROTOCOL {
-        return Err("Incompatible host GitHub runtime protocol".into());
-    }
-    let mut batches = Vec::new();
-    let response = match operation(&request, &mut batches) {
-        Ok(value) => json!({"ok": true, "value": value, "batches": batches}),
-        Err(error) => json!({"ok": false, "error": error, "batches": batches}),
-    };
-    serde_json::to_writer(&mut output, &response)?;
-    writeln!(output)?;
-    Ok(())
 }
 
 #[cfg(test)]
