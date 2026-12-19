@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
 import time
@@ -2052,19 +2053,20 @@ class ParallelsTests(unittest.TestCase):
         with patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(old_helper)):
             cache = set()
             _archive_tool(protocol_cache=cache)
-            old_helper.write_text("#!/bin/sh\nprintf '47\\n'\n")
+            old_helper.write_text("#!/bin/sh\nprintf '51\\n'\n")
             with self.assertRaisesRegex(ValueError, "incompatible archive protocol"):
                 self.vm.collect_artifacts(directory, destination, protocol_cache=cache)
         self.vm.powershell.assert_called_once()
         self.assertFalse(destination.exists())
         self.assertFalse(list(root.glob(".artifact-*")))
 
-    def test_artifact_transfer_reassembles_bounded_chunks_and_rejects_truncation(self):
+    def test_artifact_transfer_relays_whole_batches_and_stops_at_first_rejection(self):
         directory, _ = self.native_artifact_transfer()
         chunks = [bytes([index]) * TRANSFER_BYTES for index in range(4)]
         tail = b"tail"
         data = b"".join([*chunks, tail])
         batch = b"".join(base64.b64encode(chunk) + b"\n" for chunk in chunks)
+        last_batch = base64.b64encode(tail) + b"\n"
         metadata = json.dumps(
             {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         ).encode()
@@ -2072,20 +2074,36 @@ class ParallelsTests(unittest.TestCase):
             side_effect=[
                 Mock(stdout=metadata),
                 Mock(stdout=batch),
-                Mock(stdout=base64.b64encode(tail) + b"\n"),
+                Mock(stdout=last_batch),
             ]
         )
         output = Path(self.temporary.name) / "artifacts.zip"
         cache = set()
         _archive_tool(protocol_cache=cache)
-        with patch("subprocess.Popen", wraps=subprocess.Popen) as run:
+        sent = []
+        sendall = socket.socket.sendall
+
+        def record(connection, payload):
+            sent.append(payload)
+            return sendall(connection, payload)
+
+        with (
+            patch("subprocess.Popen", wraps=subprocess.Popen) as run,
+            patch.object(socket.socket, "sendall", record),
+        ):
             self.vm.collect_artifacts(directory, output, protocol_cache=cache)
         self.assertEqual(
-            [call.args[0][1] for call in run.call_args_list], ["--publish-windows-artifacts-v1"]
+            [call.args[0][1] for call in run.call_args_list], ["--publish-windows-artifacts-v2"]
         )
         self.assertEqual(
             run.call_args.args[0][3:], [output.name, str(len(data)), json.loads(metadata)["sha256"]]
         )
+        self.assertEqual(len(sent), 6)
+        self.assertEqual(sent[0], len(batch).to_bytes(8, "little"))
+        self.assertIs(sent[1], batch)
+        self.assertEqual(sent[2], len(last_batch).to_bytes(8, "little"))
+        self.assertIs(sent[3], last_batch)
+        self.assertEqual(sent[4:], [bytes(8), b"\n"])
         self.assertEqual(output.read_bytes(), data)
         for call, offsets in zip(
             self.vm.powershell.call_args_list[1:], (range(4), range(4, 5)), strict=True
@@ -2100,14 +2118,20 @@ class ParallelsTests(unittest.TestCase):
                 script,
             )
         output.unlink()
-        # Reject a missing terminator, extra data, or misplaced delimiter before another request.
-        for invalid in (batch[:-1], batch + b"\n", batch.replace(b"\n", b"", 1) + b"\n"):
-            self.vm.powershell = Mock(side_effect=[Mock(stdout=metadata), Mock(stdout=invalid)])
-            with self.assertRaisesRegex(RuntimeError, "truncated or malformed"):
-                self.vm.collect_artifacts(directory, output)
-            self.assertEqual(self.vm.powershell.call_count, 2)
-            self.assertFalse(output.exists())
-            self.assertEqual(list(output.parent.glob(".artifact-*")), [])
+        for invalid, error in (
+            (b"", "truncated or malformed"),
+            (batch[:-1], "truncated or malformed"),
+            (batch + b"\n", "encoded batch size limit"),
+            (batch.replace(b"\n", b"", 1) + b"\n", "truncated or malformed"),
+            (b"!" + batch[1:], "invalid Base64"),
+        ):
+            with self.subTest(error=error, response_size=len(invalid)):
+                self.vm.powershell = Mock(side_effect=[Mock(stdout=metadata), Mock(stdout=invalid)])
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.vm.collect_artifacts(directory, output)
+                self.assertEqual(self.vm.powershell.call_count, 2)
+                self.assertFalse(output.exists())
+                self.assertEqual(list(output.parent.glob(".artifact-*")), [])
 
     def test_artifact_transfer_only_publishes_verified_bytes_to_a_new_path(self):
         directory, _ = self.native_artifact_transfer()

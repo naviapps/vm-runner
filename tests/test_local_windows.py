@@ -30,7 +30,7 @@ from vm_runner import (
 from vm_runner import (
     windows_local_guest as guest,
 )
-from vm_runner.artifacts import TRANSFER_BYTES, store_windows_chunks
+from vm_runner.artifacts import TRANSFER_BYTES, store_windows_batches
 from vm_runner.config import load
 from vm_runner.local_windows import WindowsSession
 from vm_runner.parallels import WINDOWS_HELPER_PROTOCOL, Parallels
@@ -921,9 +921,9 @@ class WindowsSessionTests(unittest.TestCase):
             self.assertEqual(work, self.session.work)
             self.assertEqual(deadline, 310)
             self.assertEqual(path, self.root / "artifacts.zip")
-            return store_windows_chunks(
+            return store_windows_batches(
                 path,
-                [base64.b64encode(data)],
+                [base64.b64encode(data) + b"\n"],
                 size=len(data),
                 digest=hashlib.sha256(data).hexdigest(),
             )
@@ -944,12 +944,14 @@ class WindowsSessionTests(unittest.TestCase):
         self.vm.collect_artifacts.assert_called_once()
 
     def test_partial_collection_is_discarded_without_claiming_a_retained_archive(self):
-        def chunks():
-            yield base64.b64encode(b"partial")
+        def batches():
+            yield (base64.b64encode(b"x" * TRANSFER_BYTES) + b"\n") * 4
             raise KeyboardInterrupt("collection interrupted")
 
         def collect(work, path, *, deadline):
-            return store_windows_chunks(path, chunks(), size=16, digest="0" * 64)
+            return store_windows_batches(
+                path, batches(), size=4 * TRANSFER_BYTES + 1, digest="0" * 64
+            )
 
         self.vm.collect_artifacts.side_effect = collect
         with self.assertRaises(KeyboardInterrupt):
@@ -1516,6 +1518,8 @@ class WindowsJobTests(unittest.TestCase):
         def expire(connection, size):
             nonlocal clock
             ready = receive(connection, size)
+            if ready == b"+":
+                return ready
             self.assertEqual(ready, b"\n")
             clock = 15
             return ready

@@ -60,7 +60,7 @@ def staged_artifact_receipt(path, reply, limit, *, optional=False):
     return {"bytes": size, "sha256": digest}
 
 
-def store_windows_chunks(path, chunks, *, size, digest, deadline=None, protocol_cache=None):
+def store_windows_batches(path, batches, *, size, digest, deadline=None, protocol_cache=None):
     """Stream bounded Windows responses and approve publication of the verified ZIP."""
     timeout = "Windows artifact collection exceeded its deadline"
 
@@ -80,7 +80,7 @@ def store_windows_chunks(path, chunks, *, size, digest, deadline=None, protocol_
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".artifact-") as staging:
         command = [
             companion.path,
-            "--publish-windows-artifacts-v1",
+            "--publish-windows-artifacts-v2",
             Path(staging).resolve(strict=True),
             path.name,
             str(size),
@@ -100,30 +100,43 @@ def store_windows_chunks(path, chunks, *, size, digest, deadline=None, protocol_
                 ) as process:
                     try:
                         reader.close()
+                        approved = False
                         try:
-                            for chunk in chunks:
+                            for batch in batches:
+                                # Zero length marks the end of the transfer.
+                                if not batch:
+                                    raise RuntimeError(
+                                        "Guest artifact transfer truncated or malformed"
+                                    )
                                 writer.settimeout(remaining())
-                                writer.sendall(len(chunk).to_bytes(8, "little") + chunk)
-                            writer.settimeout(remaining())
-                            writer.sendall(bytes(8))
-                            ready = writer.recv(1) == b"\n"
-                            if ready:
-                                companion.verify()
+                                writer.sendall(len(batch).to_bytes(8, "little"))
                                 writer.settimeout(remaining())
-                                writer.sendall(b"\n")
+                                writer.sendall(batch)
+                                writer.settimeout(remaining())
+                                if writer.recv(1) != b"+":
+                                    break
+                            else:
+                                writer.settimeout(remaining())
+                                writer.sendall(bytes(8))
+                                writer.settimeout(remaining())
+                                if writer.recv(1) == b"\n":
+                                    companion.verify()
+                                    writer.settimeout(remaining())
+                                    writer.sendall(b"\n")
+                                    approved = True
                         except BrokenPipeError, ConnectionResetError:
                             # Read the native diagnostic when it rejects the stream early.
-                            ready = False
+                            pass
                         except TimeoutError as error:
                             raise TimeoutError(timeout) from error
                         writer.close()
                         # After approval, wait for the exclusive rename to finish.
-                        _, stderr = process.communicate(timeout=5 if ready else remaining())
+                        _, stderr = process.communicate(timeout=5 if approved else remaining())
                     except BaseException:
                         kill_process_group(process)
                         process.wait()
                         raise
-            if not ready or process.returncode:
+            if not approved or process.returncode:
                 companion.require_success(
                     process.returncode, stderr, failure="Guest artifact verification failed"
                 )

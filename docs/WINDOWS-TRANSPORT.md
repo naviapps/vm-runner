@@ -142,10 +142,12 @@ executable against writes and deletion while checking its SHA-256 and running
 the command. One helper invocation reads up to four consecutive artifact ranges
 from an aligned offset and holds the archive and its parent directories open
 for the whole batch. The helper checks the archive's size and reads at most
-1 MiB per range. The host checks the complete batch's Base64 line framing
-before passing the individual lines to its matching Rust companion. The
-companion checks each chunk's exact length and the complete ZIP's size and
-digest as it stages the decoded bytes. A transport retry repeats the same batch.
+1 MiB per range. The host forwards the complete LF-delimited Base64 response
+to its matching Rust companion with a byte length prefix. The companion checks
+the line framing and each chunk's exact length before acknowledging the batch,
+and verifies the complete ZIP's size and digest as it stages the decoded bytes.
+The host waits for acknowledgment before requesting more ranges.
+A transport retry repeats the same batch.
 The host publishes the synced archive only within the collection deadline.
 Actions recovery uses the recorded producer only if its digest still matches
 the host pin. Complete pending recoveries with

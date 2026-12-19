@@ -13,7 +13,7 @@ from itertools import batched
 from pathlib import Path, PureWindowsPath
 
 from .archive_tool import _archive_tool
-from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_windows_chunks
+from .artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_windows_batches
 from .guest_environment import (
     guest_environment,
     windows_path,
@@ -1293,7 +1293,7 @@ class Parallels:
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise RuntimeError("Unexpected Windows artifact collection checksum")
 
-        def chunks():
+        def batches():
             for offsets in batched(range(0, size, TRANSFER_BYTES), ARTIFACT_CHUNKS_PER_REQUEST):
                 command = _windows_helper_command(
                     "--read-artifact-chunks-windows-v1", job, size, offsets[0], len(offsets)
@@ -1303,21 +1303,11 @@ class Parallels:
                     f"$chunks=@({command});foreach($chunk in $chunks)"
                     "{[Console]::Out.Write($chunk);[Console]::Out.Write([char]10)}"
                 )
-                response = execute(_windows_helper_script(job, lease, helper_digest, script))
-                lengths = [
-                    4 * ((min(size - offset, TRANSFER_BYTES) + 2) // 3) for offset in offsets
-                ]
-                malformed = "Guest artifact transfer truncated or malformed"
-                if len(response) != sum(lengths) + len(offsets):
-                    raise RuntimeError(malformed)
-                frames = response.split(b"\n", len(offsets))
-                if [len(frame) for frame in frames] != [*lengths, 0]:
-                    raise RuntimeError(malformed)
-                yield from frames[:-1]
+                yield execute(_windows_helper_script(job, lease, helper_digest, script))
 
-        return store_windows_chunks(
+        return store_windows_batches(
             destination,
-            chunks(),
+            batches(),
             size=size,
             digest=digest,
             deadline=deadline,

@@ -106,7 +106,7 @@ def check_installation(run, work, environment, package, companion, runtime_files
 import base64, hashlib, importlib.metadata, json, sys, tempfile, zipfile
 from pathlib import Path
 import vm_runner
-from vm_runner.artifacts import store_windows_chunks
+from vm_runner.artifacts import store_windows_batches
 from vm_runner.archive_tool import _archive_tool
 from vm_runner.local_windows import prepare_owned_source_archive
 
@@ -115,7 +115,8 @@ assert _archive_tool().path == helper
 data = b"opaque guest artifact"
 digest = hashlib.sha256(data).hexdigest()
 artifact = Path("artifacts.zip")
-assert store_windows_chunks(artifact, [base64.b64encode(data)], size=len(data), digest=digest) == {
+batch = base64.b64encode(data) + b"\n"
+assert store_windows_batches(artifact, [batch], size=len(data), digest=digest) == {
     "path": str(artifact), "bytes": len(data), "sha256": digest,
 }
 assert artifact.read_bytes() == data

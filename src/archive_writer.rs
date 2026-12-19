@@ -7,6 +7,7 @@ use zip::write::{SimpleFileOptions, StreamWriter};
 
 pub(crate) const MAXIMUM_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const WINDOWS_ARTIFACT_CHUNK_BYTES: u64 = 1024 * 1024;
+pub(crate) const WINDOWS_ARTIFACT_CHUNKS_PER_REQUEST: u64 = 4;
 
 pub(crate) struct ArchiveStream<W> {
     output: W,

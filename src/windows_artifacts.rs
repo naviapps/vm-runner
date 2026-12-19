@@ -1,7 +1,9 @@
 //! Capture a job's Windows artifacts as one bounded, replayable ZIP and serve its bytes.
 
 use crate::Check;
-use crate::archive_writer::{MAXIMUM_BYTES, WINDOWS_ARTIFACT_CHUNK_BYTES, ZipWriter};
+use crate::archive_writer::{
+    MAXIMUM_BYTES, WINDOWS_ARTIFACT_CHUNK_BYTES, WINDOWS_ARTIFACT_CHUNKS_PER_REQUEST, ZipWriter,
+};
 use crate::digest::{DigestReader, hex_digest};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -19,8 +21,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
 };
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
-
-const MAX_CHUNKS_PER_REQUEST: u64 = 4;
 
 #[derive(Serialize)]
 pub(super) struct Archive {
@@ -389,7 +389,7 @@ pub(super) fn read_chunks(
     if !(1..=MAXIMUM_BYTES).contains(&size)
         || offset >= size
         || !offset.is_multiple_of(WINDOWS_ARTIFACT_CHUNK_BYTES)
-        || !(1..=MAX_CHUNKS_PER_REQUEST).contains(&count)
+        || !(1..=WINDOWS_ARTIFACT_CHUNKS_PER_REQUEST).contains(&count)
         || count > (size - offset).div_ceil(WINDOWS_ARTIFACT_CHUNK_BYTES)
     {
         return Err("Invalid guest artifact chunk range".into());

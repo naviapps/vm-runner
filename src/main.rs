@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 pub(crate) type Check<T> = Result<T, Box<dyn Error>>;
 
-const HOST_ARCHIVE_PROTOCOL: &str = "51";
+const HOST_ARCHIVE_PROTOCOL: &str = "52";
 
 const USAGE: &str = r#"Usage: vm-runner-receipt JOB_OR_RECEIPT [OPTIONS]
        vm-runner-receipt --result-root DIRECTORY [OPTIONS]
@@ -348,11 +348,11 @@ fn run() -> Check<()> {
             println!("{HOST_ARCHIVE_PROTOCOL}");
             return Ok(());
         }
-        Some("--publish-windows-artifacts-v1") => {
+        Some("--publish-windows-artifacts-v2") => {
             let args: Vec<_> = arguments.skip(1).collect();
             let [staging, name, size, expected] = args.as_slice() else {
                 return Err(
-                    "--publish-windows-artifacts-v1 requires STAGING NAME EXACT_BYTES SHA256"
+                    "--publish-windows-artifacts-v2 requires STAGING NAME EXACT_BYTES SHA256"
                         .into(),
                 );
             };

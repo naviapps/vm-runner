@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from tests._receipt_fixture import receipt_binary
 from vm_runner import archive_tool, local
-from vm_runner.artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_windows_chunks
+from vm_runner.artifacts import MAXIMUM_BYTES, TRANSFER_BYTES, store_windows_batches
 from vm_runner.tart import Tart
 from vm_runner.vm import Runtime
 from vm_runner.workspace_source import copy_with_digest
@@ -315,34 +315,35 @@ class RetainedArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "artifact.zip"
             data = b"opaque bytes"
-            encoded = base64.b64encode(data)
+            encoded = base64.b64encode(data) + b"\n"
             digest = hashlib.sha256(data).hexdigest()
             with self.assertRaisesRegex(RuntimeError, "checksum"):
-                store_windows_chunks(path, [encoded], size=len(data), digest="0" * 64)
-            for chunks, size, error in (
+                store_windows_batches(path, [encoded], size=len(data), digest="0" * 64)
+            for batches, size, error in (
                 ([encoded], len(data) + 1, "truncated"),
                 ([encoded], len(data) - 1, "truncated"),
-                ([encoded + b"AAAA"], len(data), "encoded chunk size limit"),
-                ([encoded[:-1] + b"\n"], len(data), "invalid Base64"),
+                ([encoded + b"AAAA"], len(data), "encoded batch size limit"),
+                ([encoded[:-2] + b"!\n"], len(data), "invalid Base64"),
+                ([encoded, b""], len(data), "truncated or malformed"),
                 ([encoded, encoded], len(data), "size or checksum"),
             ):
                 with (
                     self.subTest(error=error, size=size),
                     self.assertRaisesRegex(RuntimeError, error),
                 ):
-                    store_windows_chunks(path, chunks, size=size, digest=digest)
+                    store_windows_batches(path, batches, size=size, digest=digest)
             with self.assertRaisesRegex(RuntimeError, "size limit"):
-                store_windows_chunks(path, [encoded], size=MAXIMUM_BYTES + 1, digest=digest)
+                store_windows_batches(path, [encoded], size=MAXIMUM_BYTES + 1, digest=digest)
             self.assertEqual(list(Path(directory).iterdir()), [])
             self.assertEqual(
-                store_windows_chunks(path, [encoded], size=len(data), digest=digest)["bytes"],
+                store_windows_batches(path, [encoded], size=len(data), digest=digest)["bytes"],
                 len(data),
             )
             changed = b"changed"
             with self.assertRaisesRegex(RuntimeError, "replace"):
-                store_windows_chunks(
+                store_windows_batches(
                     path,
-                    [base64.b64encode(changed)],
+                    [base64.b64encode(changed) + b"\n"],
                     size=len(changed),
                     digest=hashlib.sha256(changed).hexdigest(),
                 )
@@ -355,9 +356,9 @@ class RetainedArtifactTests(unittest.TestCase):
             destination.symlink_to(foreign)
             data = b"verified guest artifact"
             with self.assertRaisesRegex(RuntimeError, "replace"):
-                store_windows_chunks(
+                store_windows_batches(
                     destination,
-                    [base64.b64encode(data)],
+                    [base64.b64encode(data) + b"\n"],
                     size=len(data),
                     digest=hashlib.sha256(data).hexdigest(),
                 )
@@ -373,6 +374,8 @@ class RetainedArtifactTests(unittest.TestCase):
 
             def replace(connection, size):
                 ready = receive(connection, size)
+                if ready == b"+":
+                    return ready
                 self.assertEqual(ready, b"\n")
                 self.assertFalse(destination.exists())
                 (pending,) = root.glob(".artifact-*/pending")
@@ -386,9 +389,9 @@ class RetainedArtifactTests(unittest.TestCase):
                 patch.object(socket.socket, "recv", replace),
                 self.assertRaisesRegex(RuntimeError, "changed before publication"),
             ):
-                store_windows_chunks(
+                store_windows_batches(
                     destination,
-                    [base64.b64encode(data)],
+                    [base64.b64encode(data) + b"\n"],
                     size=len(data),
                     digest=hashlib.sha256(data).hexdigest(),
                 )
@@ -413,25 +416,35 @@ class RetainedArtifactTests(unittest.TestCase):
             def spawn(command, **options):
                 nonlocal child, clock
                 process = start(command, **options)
-                if command[1] == "--publish-windows-artifacts-v1":
+                if command[1] == "--publish-windows-artifacts-v2":
                     child = process
                     clock = 0.9
                 return process
 
-            data = b"x" * TRANSFER_BYTES
-            with (
-                patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(executable)),
-                patch("subprocess.Popen", side_effect=spawn),
-                patch("vm_runner.artifacts.time.monotonic", side_effect=lambda: clock),
-                self.assertRaisesRegex(TimeoutError, "collection exceeded its deadline"),
-            ):
-                store_windows_chunks(
-                    root / "artifacts.zip",
-                    [base64.b64encode(data)],
-                    size=len(data),
-                    digest=hashlib.sha256(data).hexdigest(),
-                    deadline=1,
-                )
-            self.assertIsNotNone(child)
-            self.assertIsNotNone(child.returncode)
-            self.assertEqual(list(root.iterdir()), [executable])
+            for size in (1, TRANSFER_BYTES):
+                # The small write fits in the socket buffer and waits for an acknowledgment.
+                clock = 0
+                child = None
+                data = b"x" * size
+
+                def batches():
+                    yield base64.b64encode(data) + b"\n"
+                    self.fail("Requested another batch without acknowledgment")
+
+                with (
+                    self.subTest(size=size),
+                    patch.dict(os.environ, VM_RUNNER_RECEIPT_BIN=str(executable)),
+                    patch("subprocess.Popen", side_effect=spawn),
+                    patch("vm_runner.artifacts.time.monotonic", side_effect=lambda: clock),
+                    self.assertRaisesRegex(TimeoutError, "collection exceeded its deadline"),
+                ):
+                    store_windows_batches(
+                        root / "artifacts.zip",
+                        batches(),
+                        size=size,
+                        digest=hashlib.sha256(data).hexdigest(),
+                        deadline=1,
+                    )
+                self.assertIsNotNone(child)
+                self.assertIsNotNone(child.returncode)
+                self.assertEqual(list(root.iterdir()), [executable])

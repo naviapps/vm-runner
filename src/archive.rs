@@ -20,7 +20,7 @@ use crate::archive_policy::{
     regular_zip_member, supported_zip_compression, visit_windows_zip,
 };
 pub(crate) use crate::archive_writer::MAXIMUM_BYTES;
-use crate::archive_writer::WINDOWS_ARTIFACT_CHUNK_BYTES;
+use crate::archive_writer::{WINDOWS_ARTIFACT_CHUNK_BYTES, WINDOWS_ARTIFACT_CHUNKS_PER_REQUEST};
 pub(super) use crate::digest::hex_digest;
 use crate::digest::{DigestReader, require_exact_end};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -718,7 +718,7 @@ fn extract_tart_contents(input: impl Read, staging: &Path, root: &str, limit: u6
 
 pub(super) fn publish_windows_artifacts(
     mut input: impl Read,
-    mut ready: impl Write,
+    mut reply: impl Write,
     staging: &Path,
     name: &OsStr,
     size: u64,
@@ -744,7 +744,7 @@ pub(super) fn publish_windows_artifacts(
         return Err("Expected a private artifact staging directory".into());
     }
     let mut file = new_private_file(&stage, PENDING)?;
-    receive_windows_artifact(&mut input, &mut file, size, expected)?;
+    receive_windows_artifact(&mut input, &mut file, &mut reply, size, expected)?;
     fchmod(&file, Mode::RUSR | Mode::WUSR)?;
     file.sync_all()?;
     let before = fstat(&file)?;
@@ -758,8 +758,8 @@ pub(super) fn publish_windows_artifacts(
     let staged = fstat(&stage)?;
 
     // The controller verifies its deadline and executable before approving publication.
-    ready.write_all(b"\n")?;
-    ready.flush()?;
+    reply.write_all(b"\n")?;
+    reply.flush()?;
     let mut approval = [0];
     if input.read(&mut approval)? != 1 || approval != *b"\n" || input.read(&mut [0])? != 0 {
         return Err("Missing Windows artifact publication approval".into());
@@ -787,38 +787,58 @@ pub(super) fn publish_windows_artifacts(
 fn receive_windows_artifact(
     mut input: impl Read,
     output: &mut File,
+    mut reply: impl Write,
     size: u64,
     expected: &str,
 ) -> Result<()> {
     const TRUNCATED: &str = "Guest artifact transfer truncated";
+    const MALFORMED: &str = "Guest artifact transfer truncated or malformed";
     const MISMATCH: &str = "Guest artifact size or checksum differs";
+    let chunk_bytes = usize::try_from(WINDOWS_ARTIFACT_CHUNK_BYTES)?;
+    let maximum_batch_bytes =
+        usize::try_from(WINDOWS_ARTIFACT_CHUNK_BYTES * WINDOWS_ARTIFACT_CHUNKS_PER_REQUEST)?;
     let mut output = ArchiveStream::new(output, size, MISMATCH);
-    let mut remaining = size;
+    let mut remaining = usize::try_from(size)?;
     let mut encoded = Vec::new();
+    let mut decoded = vec![0; remaining.min(chunk_bytes).div_ceil(3) * 3];
+    let line_size = |bytes: usize| bytes.div_ceil(3) * 4 + 1;
     while remaining != 0 {
-        // Each response from the guest is one length-prefixed Base64 frame.
+        let batch_bytes = remaining.min(maximum_batch_bytes);
+        let chunks = (0..batch_bytes)
+            .step_by(chunk_bytes)
+            .map(|offset| (batch_bytes - offset).min(chunk_bytes));
+        let encoded_size = chunks.clone().map(line_size).sum::<usize>();
         let mut frame_size = [0; 8];
         input.read_exact(&mut frame_size).map_err(|_| TRUNCATED)?;
         let frame_size = u64::from_le_bytes(frame_size);
-        let count = remaining.min(WINDOWS_ARTIFACT_CHUNK_BYTES);
-        if frame_size > count.div_ceil(3) * 4 {
-            return Err("Guest artifact exceeds encoded chunk size limit".into());
+        if frame_size > encoded_size as u64 {
+            return Err("Guest artifact exceeds encoded batch size limit".into());
         }
-        encoded.resize(usize::try_from(frame_size)?, 0);
+        if frame_size != encoded_size as u64 {
+            return Err(MALFORMED.into());
+        }
+        encoded.resize(encoded_size, 0);
         input.read_exact(&mut encoded).map_err(|_| TRUNCATED)?;
-        let chunk = STANDARD
-            .decode(&encoded)
-            .map_err(|_| "Guest artifact contains invalid Base64")?;
-        if chunk.len() as u64 != count {
-            return Err(TRUNCATED.into());
+        for (line, count) in encoded.chunks(line_size(chunk_bytes)).zip(chunks) {
+            let Some((b'\n', line)) = line.split_last() else {
+                return Err(MALFORMED.into());
+            };
+            let length = STANDARD
+                .decode_slice(line, &mut decoded)
+                .map_err(|_| "Guest artifact contains invalid Base64")?;
+            if length != count {
+                return Err(MALFORMED.into());
+            }
+            output.write_all(&decoded[..length])?;
         }
-        output.write_all(&chunk)?;
-        remaining -= count;
+        remaining -= batch_bytes;
+        reply.write_all(b"+")?;
+        reply.flush()?;
     }
     let mut end = [0; 8];
     input.read_exact(&mut end).map_err(|_| TRUNCATED)?;
-    let (_, digest) = output.finish()?;
-    if end != [0; 8] || digest != expected {
+    let (bytes, digest) = output.finish()?;
+    if end != [0; 8] || bytes != size || digest != expected {
         return Err(MISMATCH.into());
     }
     Ok(())
