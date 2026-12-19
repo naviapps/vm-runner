@@ -199,13 +199,25 @@ enum Output {
 }
 
 fn run_command(
-    mut command: Command,
+    command: Command,
     log: &File,
     input: Option<File>,
     mode: Output,
     limit: Duration,
     action: &str,
 ) -> Check<Vec<u8>> {
+    let (status, output) = run_command_status(command, log, input, mode, limit)?;
+    success(status, action)?;
+    Ok(output)
+}
+
+fn run_command_status(
+    mut command: Command,
+    log: &File,
+    input: Option<File>,
+    mode: Output,
+    limit: Duration,
+) -> Check<(ExitStatus, Vec<u8>)> {
     let deadline = deadline(limit)?;
     command
         .process_group(0)
@@ -237,10 +249,7 @@ fn run_command(
         Ok((status, output))
     })();
     match result {
-        Ok((status, output)) => {
-            success(status, action)?;
-            Ok(output)
-        }
+        Ok(result) => Ok(result),
         Err(error) => {
             kill_group(&mut child);
             Err(error)

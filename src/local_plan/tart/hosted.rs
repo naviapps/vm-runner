@@ -13,27 +13,35 @@ expected=$2
 cache=$3
 archive=$directory/runner.tar.gz
 if [ "$4" = create ]; then
+    printf 'Runner installation: create directory\n' >&2
     (umask 077; /bin/mkdir "$directory")
 fi
 if [ -n "$cache" ]; then
+    printf 'Runner installation: inspect cache\n' >&2
     if [ -L "$cache" ]; then
+        printf 'Runner cache entry is a symbolic link\n' >&2
         exit 2
     elif [ -f "$cache" ]; then
+        printf 'Runner installation: copy cache\n' >&2
         /bin/cp "$cache" "$archive"
     elif [ -e "$cache" ]; then
+        printf 'Runner cache entry is not a regular file\n' >&2
         exit 2
     else
         printf 'missing\n'
         exit 0
     fi
 else
+    printf 'Runner installation: receive archive\n' >&2
     (umask 077; /bin/cat > "$archive")
 fi
+printf 'Runner installation: verify archive\n' >&2
 actual=$(/usr/bin/shasum -a 256 < "$archive")
 if [ "${actual%% *}" != "$expected" ]; then
     printf 'checksum-mismatch\n'
     exit 0
 fi
+printf 'Runner installation: extract archive\n' >&2
 /usr/bin/tar -xzf "$archive" -C "$directory" >&2
 printf 'installed\n'
 "#;
@@ -157,6 +165,123 @@ fn rewound(source: &File) -> Check<File> {
     Ok(stream)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallOutcome {
+    Installed,
+    Missing,
+    TransportLost,
+}
+
+const INSTALL_ATTEMPTS: u32 = 3;
+const INSTALL_DIAGNOSTIC_LIMIT: u64 = 64 * 1024;
+
+fn transport_lost(status: ExitStatus, diagnostic: &[u8]) -> bool {
+    status.code() == Some(1)
+        && String::from_utf8_lossy(diagnostic)
+            .lines()
+            .any(|line| line == "Error: unavailable (14): Transport became inactive")
+}
+
+fn install_attempt(
+    directory: &str,
+    cache: &str,
+    invoke: &mut impl FnMut(&str, &str, bool) -> Check<InstallOutcome>,
+) -> Check<Option<bool>> {
+    if !cache.is_empty() {
+        match invoke(directory, cache, true)? {
+            InstallOutcome::Installed => return Ok(Some(true)),
+            InstallOutcome::Missing => {}
+            InstallOutcome::TransportLost => return Ok(None),
+        }
+    }
+    match invoke(directory, "", cache.is_empty())? {
+        InstallOutcome::Installed => Ok(Some(false)),
+        InstallOutcome::TransportLost => Ok(None),
+        InstallOutcome::Missing => Err("Unknown runner upload state".into()),
+    }
+}
+
+fn install_retries(
+    directory: &str,
+    cache: &str,
+    mut invoke: impl FnMut(&str, &str, bool) -> Check<InstallOutcome>,
+    mut pause: impl FnMut() -> Check<()>,
+) -> Check<(String, bool)> {
+    for attempt in 1..=INSTALL_ATTEMPTS {
+        // A lost response does not establish whether the guest command ran.
+        // Each retry uses a fresh private directory. No runner was registered,
+        // and the disposable clone will remove every partial installation.
+        let path = if attempt == 1 {
+            directory.to_owned()
+        } else {
+            format!("{directory}-retry-{attempt}")
+        };
+        if let Some(cached) = install_attempt(&path, cache, &mut invoke)? {
+            return Ok((path, cached));
+        }
+        if attempt < INSTALL_ATTEMPTS {
+            pause()?;
+        }
+    }
+    Err("Tart runner installation lost its transport on every attempt; see vm.log".into())
+}
+
+impl HostedTart {
+    fn install_command(
+        &mut self,
+        job: &mut Job,
+        argv: &[String],
+        input: Option<File>,
+        timeout: Duration,
+    ) -> Check<InstallOutcome> {
+        let command = self.vm.guest_command(job, argv, input.is_some())?;
+        // This operation happens before registration. Its only input is the
+        // trusted runner archive. Retain bounded diagnostics for this operation
+        // without recording the command's environment or any JIT input.
+        let mut diagnostic = tempfile::tempfile()?;
+        let result = run_command_status(command, &diagnostic, input, Output::Capture, timeout);
+        diagnostic.rewind()?;
+        let mut stderr = Vec::new();
+        diagnostic
+            .take(INSTALL_DIAGNOSTIC_LIMIT + 1)
+            .read_to_end(&mut stderr)?;
+        let retained = stderr.len().min(INSTALL_DIAGNOSTIC_LIMIT as usize);
+        job.log.write_all(&stderr[..retained])?;
+        if retained < stderr.len() {
+            writeln!(job.log, "\nRunner installation diagnostic truncated")?;
+        }
+        let (status, stdout) = result?;
+        if !status.success() {
+            if !stdout.is_empty() {
+                writeln!(job.log, "\nRunner installation stdout:")?;
+                job.log
+                    .write_all(&stdout[..stdout.len().min(INSTALL_DIAGNOSTIC_LIMIT as usize)])?;
+                writeln!(job.log)?;
+            }
+            if transport_lost(status, &stderr) {
+                writeln!(
+                    job.log,
+                    "Runner installation transport lost; using a fresh directory if retried"
+                )?;
+                return Ok(InstallOutcome::TransportLost);
+            }
+            success(status, "runner installation")?;
+        }
+        match std::str::from_utf8(&stdout)?.trim() {
+            "installed" => Ok(InstallOutcome::Installed),
+            "missing" => Ok(InstallOutcome::Missing),
+            "checksum-mismatch" => Err("Guest runner archive checksum mismatch".into()),
+            _ => {
+                writeln!(job.log, "Unexpected runner installation response")?;
+                job.log
+                    .write_all(&stdout[..stdout.len().min(INSTALL_DIAGNOSTIC_LIMIT as usize)])?;
+                writeln!(job.log)?;
+                Err("Unknown runner cache state".into())
+            }
+        }
+    }
+}
+
 impl HostedProvider for HostedTart {
     fn work_folder(&self) -> String {
         "_work".into()
@@ -218,45 +343,45 @@ impl HostedProvider for HostedTart {
             .unwrap_or_default();
         let timeout = COMMAND_TIMEOUT * if cache.is_empty() { 4 } else { 5 };
         let until = deadline(timeout)?;
-        let mut install = |cache_path: &str, mode: &str, stream: Option<File>| -> Check<String> {
+        let install = |directory: &str, cache_path: &str, create: bool| -> Check<InstallOutcome> {
+            writeln!(
+                job.log,
+                "Runner installation: {} {}",
+                if cache_path.is_empty() {
+                    "upload"
+                } else {
+                    "cache"
+                },
+                directory
+            )?;
             let argv = strings(&[
                 "/bin/sh",
                 "-c",
                 INSTALL_RUNNER,
                 "ci",
-                &directory,
+                directory,
                 digest,
                 cache_path,
-                mode,
+                if create { "create" } else { "upload" },
             ]);
-            let output = self.vm.guest(
+            self.install_command(
                 job,
                 &argv,
-                stream,
-                Output::Capture,
+                if cache_path.is_empty() {
+                    Some(rewound(source)?)
+                } else {
+                    None
+                },
                 remaining(until)?,
-                "runner installation",
-            )?;
-            Ok(std::str::from_utf8(&output)?.trim().to_owned())
+            )
         };
-        let mut outcome = if cache.is_empty() {
-            "missing".into()
-        } else {
-            install(&cache, "create", None)?
-        };
-        let cached = outcome == "installed";
-        if outcome == "missing" {
-            outcome = install(
-                "",
-                if cache.is_empty() { "create" } else { "upload" },
-                Some(rewound(source)?),
-            )?;
-        }
-        match outcome.as_str() {
-            "checksum-mismatch" => return Err("Guest runner archive checksum mismatch".into()),
-            "installed" => {}
-            _ => return Err("Unknown runner cache state".into()),
-        }
+        let (directory, cached) = install_retries(&directory, &cache, install, || {
+            thread::sleep(remaining(until)?.min(Duration::from_secs(1)));
+            Ok(())
+        })?;
+        self.vm.paths.work = directory.clone();
+        self.vm.paths.workspace = directory.clone();
+        self.vm.paths.artifacts = format!("{directory}/artifacts");
         job.receipt["runnerArchiveCacheHit"] = json!(cached);
         job.save()?;
         Ok(())
@@ -466,6 +591,7 @@ mod tests {
         let mismatch = install("failed", &cache)?;
         assert!(mismatch.status.success());
         assert_eq!(mismatch.stdout, b"checksum-mismatch\n");
+        assert!(String::from_utf8_lossy(&mismatch.stderr).contains("verify archive"));
         assert!(!fixture.path().join("failed/run.sh").exists());
 
         let alias = fixture.path().join("alias.tar.gz");
@@ -475,6 +601,98 @@ mod tests {
         let missing = install("empty", &fixture.path().join("missing"))?;
         assert!(missing.status.success());
         assert_eq!(missing.stdout, b"missing\n");
+        Ok(())
+    }
+
+    #[test]
+    fn runner_install_retries_only_transport_loss_in_fresh_directories() -> Check<()> {
+        use InstallOutcome::{Installed, Missing, TransportLost};
+        let mut replies = [Missing, TransportLost, TransportLost, Missing, Installed].into_iter();
+        let mut calls = Vec::new();
+        let mut pauses = 0;
+        let result = install_retries(
+            "/tmp/runner",
+            "/tools/cache",
+            |directory, cache, create| {
+                calls.push((directory.to_owned(), cache.to_owned(), create));
+                replies
+                    .next()
+                    .ok_or_else(|| "Unexpected install attempt".into())
+            },
+            || {
+                pauses += 1;
+                Ok(())
+            },
+        )?;
+        assert_eq!(result, ("/tmp/runner-retry-3".into(), false));
+        assert_eq!(pauses, 2);
+        assert_eq!(
+            calls,
+            [
+                ("/tmp/runner".into(), "/tools/cache".into(), true),
+                ("/tmp/runner".into(), "".into(), false),
+                ("/tmp/runner-retry-2".into(), "/tools/cache".into(), true),
+                ("/tmp/runner-retry-3".into(), "/tools/cache".into(), true),
+                ("/tmp/runner-retry-3".into(), "".into(), false),
+            ]
+        );
+        assert!(replies.next().is_none());
+
+        let mut failures = 0;
+        assert!(
+            install_retries(
+                "/tmp/runner",
+                "",
+                |_, _, _| {
+                    failures += 1;
+                    Err("Guest checksum mismatch".into())
+                },
+                || Err("A guest failure must not be retried".into()),
+            )
+            .is_err()
+        );
+        assert_eq!(failures, 1);
+
+        let mut failures = 0;
+        assert!(
+            install_retries(
+                "/tmp/runner",
+                "",
+                |_, _, create| {
+                    assert!(create);
+                    failures += 1;
+                    Ok(TransportLost)
+                },
+                || Ok(()),
+            )
+            .is_err()
+        );
+        assert_eq!(failures, INSTALL_ATTEMPTS);
+        Ok(())
+    }
+
+    #[test]
+    fn runner_install_distinguishes_transport_loss_from_guest_failure() -> Check<()> {
+        let log = tempfile::tempfile()?;
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'Runner installation: receive archive\\n' >&2; \
+             printf 'Error: unavailable (14): Transport became inactive\\n' >&2; exit 1",
+        ]);
+        let (status, stdout) =
+            run_command_status(command, &log, None, Output::Capture, COMMAND_TIMEOUT)?;
+        let mut diagnostic = log;
+        diagnostic.rewind()?;
+        let mut bytes = Vec::new();
+        diagnostic.read_to_end(&mut bytes)?;
+        assert!(stdout.is_empty());
+        assert!(transport_lost(status, &bytes));
+        assert!(!transport_lost(
+            status,
+            b"Runner installation: mkdir failed\n"
+        ));
+        assert!(!transport_lost(ExitStatus::from_raw(2 << 8), &bytes));
         Ok(())
     }
 

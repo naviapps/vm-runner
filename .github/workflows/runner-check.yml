@@ -56,7 +56,7 @@ jobs:
           esac
       - name: Verify native Windows guest execution
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}
         run: |
           $ErrorActionPreference = 'Stop'
           $architecture = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
