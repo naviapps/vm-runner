@@ -129,8 +129,10 @@ VM Runner captures the pinned ARM64 executable on the host and installs those
 exact bytes in a private `.windows-helper` directory under the job's work root. The
 `windowsHelper` receipt records the job lease and executable SHA-256. It records
 protocol 10 only after the uploaded executable answers the native probe.
-A lost upload response permits inspection of the same files and lease. A partial
-or foreign installation requires baseline restoration.
+A lost upload response permits read-only inspection of the same job and one
+retry if the entire helper directory is absent. A caller deadline applies to
+both attempts and the inspection.
+A partial or foreign installation requires baseline restoration.
 
 Local jobs with artifact collection install the helper before the caller's
 operation. Local jobs with source upload alone capture the helper on first

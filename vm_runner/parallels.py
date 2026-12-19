@@ -381,23 +381,29 @@ def private_directory_acl(*directories, failure="Private job ACL failed"):
     )
 
 
-def _windows_helper_script(job, lease, digest, command, *, initialize=False):
+def _windows_helper_script(job, lease, digest, command, *, initialize=False, inspect=False):
     work = job / WINDOWS_HELPER_DIRECTORY
     owner = json.dumps({"lease": lease})
-    setup = (
-        f"if(-not(Test-RunnerPath {quote(job)} $true) -or (Test-RunnerPath {quote(work)} $true)){{"
-        "throw 'Windows helper requires an unused private job path'};"
-        f"New-Item -ItemType Directory -Path {quote(work)} -ErrorAction Stop|Out-Null;"
-        + private_directory_acl(work, failure="Private Windows helper ACL failed")
-        + "$f=[IO.File]::Open($l,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
-        "try {$b=[Text.Encoding]::UTF8.GetBytes($owner);$f.Write($b,0,$b.Length)}"
-        " finally {$f.Dispose()};"
-        "$f=[IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
-        "try {$b=[Convert]::FromBase64String([Console]::In.ReadToEnd());$f.Write($b,0,$b.Length)}"
-        " finally {$f.Dispose()};"
-        if initialize
-        else ""
-    )
+    setup = ""
+    if initialize:
+        setup = (
+            f"if(-not(Test-RunnerPath {quote(job)} $true) -or (Test-RunnerPath {quote(work)} $true)){{"
+            "throw 'Windows helper requires an unused private job path'};"
+            f"New-Item -ItemType Directory -Path {quote(work)} -ErrorAction Stop|Out-Null;"
+            + private_directory_acl(work, failure="Private Windows helper ACL failed")
+            + "$f=[IO.File]::Open($l,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
+            "try {$b=[Text.Encoding]::UTF8.GetBytes($owner);$f.Write($b,0,$b.Length)}"
+            " finally {$f.Dispose()};"
+            "$f=[IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);"
+            "try {$b=[Convert]::FromBase64String([Console]::In.ReadToEnd());$f.Write($b,0,$b.Length)}"
+            " finally {$f.Dispose()};"
+        )
+    elif inspect:
+        setup = (
+            f"if(-not(Test-RunnerPath {quote(work)} $true)){{"
+            f"if(-not(Test-RunnerPath {quote(job)} $true)){{throw 'Windows helper job path missing'}};"
+            "'absent';return};"
+        )
     # Keep the lease marker and executable open for reading until the process exits
     # so neither file can be changed or replaced between verification and use.
     return (
@@ -1099,30 +1105,40 @@ class Parallels:
         record = self.receipt["windowsHelper"] = {"lease": lease, "sha256": helper.sha256}
         self.save()
         args = job, lease, helper.sha256, _windows_helper_command("--source-pack-protocol")
-        try:
-            response = self.powershell(
-                _windows_helper_script(*args, initialize=True),
-                input=base64.b64encode(helper.program),
-                capture_output=True,
-                timeout=120,
-                deadline=deadline,
-                require_running=True,
-            )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            if isinstance(error, subprocess.CalledProcessError) and error.returncode != 255:
-                raise
-            # Only inspect after a lost reply. Never replay helper creation or replace a partial upload.
-            response = self._idempotent_powershell(
-                _windows_helper_script(*args),
-                "Windows helper inspection",
-                deadline=deadline,
-                require_running=True,
-            )
-            self.receipt["windowsHelperAcknowledgmentRecovered"] = True
+        install = _windows_helper_script(*args, initialize=True)
+        payload = base64.b64encode(helper.program)
+        acknowledgment_recovered = False
+        for attempt in range(2):
+            try:
+                response = self.powershell(
+                    install,
+                    input=payload,
+                    capture_output=True,
+                    deadline=deadline,
+                    require_running=True,
+                )
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                if isinstance(error, subprocess.CalledProcessError) and error.returncode != 255:
+                    raise
+                response = self._idempotent_powershell(
+                    _windows_helper_script(*args, inspect=True),
+                    "Windows helper inspection",
+                    deadline=deadline,
+                    require_running=True,
+                )
+                if response.stdout.strip() == b"absent":
+                    # Creation remains exclusive if the original request arrives late.
+                    if attempt == 0:
+                        continue
+                    raise
+                acknowledgment_recovered = True
+            break
         if response.stdout.strip() != str(WINDOWS_HELPER_PROTOCOL).encode():
             raise WindowsSourceHelperError(
                 f"Windows source helper must support protocol {WINDOWS_HELPER_PROTOCOL}"
             )
+        if acknowledgment_recovered:
+            self.receipt["windowsHelperAcknowledgmentRecovered"] = True
         record["protocol"] = WINDOWS_HELPER_PROTOCOL
         self.save()
 

@@ -690,24 +690,33 @@ class ParallelsTests(unittest.TestCase):
         self.helper = prepare_windows_source_helper(self.vm.host)
         self.guest_helper = None
         helper_path.write_bytes(b"different host executable after preflight")
+        helper_directory = self.guest_path(self.runner_directory) / WINDOWS_HELPER_DIRECTORY
+        lease_record = helper_directory / "lease.json"
 
         def transport(script, **options):
             if "input" not in options:  # Private ACL setup, no command payload.
                 if "--source-pack-protocol" in script:
                     self.assertNotIn("CreateNew", script)
-                    if self.guest_helper and self.guest_helper.read_bytes() == self.helper.program:
+                    if not helper_directory.exists() and helper_directory.parent.is_dir():
+                        return Mock(stdout=b"absent\r\n")
+                    if (
+                        lease_record.is_file()
+                        and lease_record.read_text() == json.dumps({"lease": lease})
+                        and self.guest_helper
+                        and self.guest_helper.read_bytes() == self.helper.program
+                    ):
                         return Mock(stdout=self.helper_protocol)
+                    raise subprocess.CalledProcessError(1, ["helper-inspect"])
                 return Mock(stdout=b"")
             if "Windows helper requires an unused private job path" in script:
                 self.source_calls.append(("source-helper", {}, options))
-                work = self.guest_path(self.runner_directory) / WINDOWS_HELPER_DIRECTORY
                 self.assertIn("icacls.exe", script)
                 self.assertIn("Get-FileHash", script)
                 self.assertIn("--source-pack-protocol", script)
                 self.assertIn(self.helper.sha256, script)
-                work.mkdir()
-                (work / "lease.json").write_text(json.dumps({"lease": lease}))
-                self.guest_helper = work / SOURCE_PACK_HELPER
+                helper_directory.mkdir()
+                lease_record.write_text(json.dumps({"lease": lease}))
+                self.guest_helper = helper_directory / SOURCE_PACK_HELPER
                 payload = base64.b64decode(options["input"], validate=True)
                 self.assertEqual(payload, self.helper.program)
                 self.guest_helper.write_bytes(payload)
@@ -895,6 +904,7 @@ class ParallelsTests(unittest.TestCase):
         self.vm.powershell.side_effect = fail
         with self.assertRaises(subprocess.CalledProcessError):
             self.vm.install_windows_helper(self.runner_directory, self.helper)
+        self.vm.powershell.assert_called_once()
         self.assertFalse(any(action == "setup" for action, _, _ in self.source_calls))
         self.assertNotIn("sourceTransfer", self.receipt)
         self.assertNotIn("protocol", self.receipt["windowsHelper"])
@@ -923,6 +933,93 @@ class ParallelsTests(unittest.TestCase):
         self.assertTrue(transfer["setupComplete"])
         self.assertEqual(self.receipt["windowsHelper"]["protocol"], WINDOWS_HELPER_PROTOCOL)
         self.assertEqual(self.receipt["windowsHelper"]["sha256"], self.helper.sha256)
+
+    def test_source_helper_replays_once_after_inspecting_an_absent_directory(self):
+        self.source_archive(install_helper=False)
+        transport = self.vm.powershell.side_effect
+
+        def lose_first_upload(script, **options):
+            if self.vm.powershell.call_count == 1:
+                raise subprocess.CalledProcessError(255, ["helper-not-delivered"])
+            return transport(script, **options)
+
+        self.vm.powershell.side_effect = lose_first_upload
+        with patch("vm_runner.parallels.time.monotonic", return_value=10):
+            self.vm.install_windows_helper(self.runner_directory, self.helper, deadline=130)
+        upload, inspection, replay = self.vm.powershell.call_args_list
+        self.assertEqual(upload, replay)
+        self.assertNotIn("input", inspection.kwargs)
+        self.assertTrue(
+            all(call.kwargs["require_running"] for call in (upload, inspection, replay))
+        )
+        self.assertTrue(
+            all(call.kwargs["deadline"] == 130 for call in (upload, inspection, replay))
+        )
+        self.assertIn(
+            f"if(-not(Test-RunnerPath '{self.runner_directory}\\{WINDOWS_HELPER_DIRECTORY}' $true)){{"
+            f"if(-not(Test-RunnerPath '{self.runner_directory}' $true))"
+            "{throw 'Windows helper job path missing'};'absent';return};",
+            inspection.args[0],
+        )
+        self.assertIn("ReadToEnd() -cne $owner", inspection.args[0])
+        self.assertIn(self.helper.sha256, inspection.args[0])
+        self.assertNotIn("windowsHelperAcknowledgmentRecovered", self.receipt)
+        self.assertEqual(self.receipt["windowsHelper"]["protocol"], WINDOWS_HELPER_PROTOCOL)
+
+    def test_source_helper_partial_directory_prevents_an_upload_replay(self):
+        self.source_archive(install_helper=False)
+        transport = self.vm.powershell.side_effect
+        partial = self.guest_path(self.runner_directory) / WINDOWS_HELPER_DIRECTORY
+
+        def lose_upload_after_directory_claim(script, **options):
+            if "input" in options:
+                partial.mkdir()
+                raise subprocess.CalledProcessError(255, ["helper-reply-lost"])
+            return transport(script, **options)
+
+        self.vm.powershell.side_effect = lose_upload_after_directory_claim
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.vm.install_windows_helper(self.runner_directory, self.helper)
+        self.assertEqual(error.exception.returncode, 1)
+        self.assertEqual(self.vm.powershell.call_count, 2)
+        self.assertEqual(list(partial.iterdir()), [])
+        self.assertNotIn("protocol", self.receipt["windowsHelper"])
+
+    def test_source_helper_retry_budget_is_one_even_when_both_uploads_are_absent(self):
+        self.source_archive(install_helper=False)
+        transport = self.vm.powershell.side_effect
+
+        def lose_upload(script, **options):
+            if "input" in options:
+                raise subprocess.CalledProcessError(255, ["helper-not-delivered"])
+            return transport(script, **options)
+
+        self.vm.powershell.side_effect = lose_upload
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.vm.install_windows_helper(self.runner_directory, self.helper)
+        self.assertEqual(error.exception.returncode, 255)
+        upload, inspection, replay, final_inspection = self.vm.powershell.call_args_list
+        self.assertEqual(upload, replay)
+        self.assertEqual(inspection, final_inspection)
+        self.assertNotIn("protocol", self.receipt["windowsHelper"])
+
+    def test_source_helper_timeout_consuming_deadline_prevents_an_upload_replay(self):
+        self.source_archive(install_helper=False)
+
+        with patch("vm_runner.parallels.time.monotonic", return_value=10) as clock:
+
+            def time_out(script, **options):
+                clock.return_value = 11
+                raise subprocess.TimeoutExpired(["helper-upload"], 1)
+
+            self.vm.powershell.side_effect = time_out
+            with self.assertRaisesRegex(
+                TimeoutError, "Windows helper inspection exceeded its deadline"
+            ):
+                self.vm.install_windows_helper(self.runner_directory, self.helper, deadline=11)
+        self.vm.powershell.assert_called_once()
+        self.assertEqual(self.vm.powershell.call_args.kwargs["deadline"], 11)
+        self.assertNotIn("protocol", self.receipt["windowsHelper"])
 
     def test_old_source_helper_protocol_does_not_start_source_setup(self):
         self.source_archive(install_helper=False)
